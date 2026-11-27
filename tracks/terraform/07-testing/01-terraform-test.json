@@ -1,0 +1,213 @@
+{
+  "title": "terraform test: plan runs and apply runs",
+  "summary": "Write .tftest.hcl files with run blocks and assertions, choose between command = plan and a real apply, and debug the test that fails with \"Unknown condition value\".",
+  "minutes": 20,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Tests for infrastructure code",
+      "body": [
+        "A module three teams use is code, and code without tests breaks its callers. `terraform test` (Terraform 1.6+,",
+        "OpenTofu as `tofu test`) runs **test files** next to the module: `*.tftest.hcl`, in the module folder or in",
+        "`tests/`.",
+        "",
+        "```hcl",
+        "# tests/naming.tftest.hcl",
+        "variables {                       # inputs for every run in the file",
+        "  app = \"shop\"",
+        "}",
+        "",
+        "run \"prod_file_name\" {",
+        "  command = plan                   # plan only: fast, creates nothing",
+        "  variables { env = \"prod\" }      # per-run inputs override the file's",
+        "",
+        "  assert {",
+        "    condition     = local_file.conf.filename == \"./out/prod.conf\"",
+        "    error_message = \"prod writes out/prod.conf\"",
+        "  }",
+        "}",
+        "```",
+        "",
+        "Each `run` is a plan or an apply (the default) of the module, followed by its `assert` blocks, which can read",
+        "resources, outputs, variables and locals. Runs in a file share one state, in order; at the end Terraform",
+        "**destroys** everything the file created. A failed run makes the rest of that file `skip`."
+      ],
+      "testviz": { "kind": "pyramid", "highlight": "unit" }
+    },
+    {
+      "type": "sort",
+      "prompt": "Infrastructure has a test pyramid too. Where does each check belong?",
+      "buckets": ["Static (no plan)", "Plan runs (fast, nothing created)", "Apply runs (real objects)"],
+      "items": [
+        ["`terraform fmt -check`, `terraform validate`, `tflint`", 0],
+        ["the prod config file is named `out/prod.conf`", 1],
+        ["`env = \"qa\"` is rejected by the variable's validation", 1],
+        ["the bucket policy really denies public reads (asked of the cloud)", 2],
+        ["the generated name has the right format, once the random suffix exists", 2]
+      ],
+      "explain": "Plan runs cost nothing and catch most logic: names, counts, conditions, validations. Apply runs prove what only exists after apply (generated IDs, what the cloud accepts) but create real, billable objects; keep them few and run them in a sandbox account."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "Write the first tests",
+      "prompt": [
+        "`~/infra/naming` is the team's naming module: `<app>-<env>-<pet>` and a config file `out/<env>.conf` with the",
+        "replica count (3 in prod, 1 elsewhere). It has no tests. Write `tests/naming.tftest.hcl` (with `app = \"shop\"`)",
+        "that pins down:",
+        "",
+        "1. in a **plan** run, prod's file is `./out/prod.conf`;",
+        "2. prod's file says `replicas=3` and its name starts with `shop-prod-`;",
+        "3. dev's file says `replicas=1`.",
+        "",
+        "`terraform test` must pass. The checks then plant bugs in a copy of `main.tf` and expect your tests to catch them."
+      ],
+      "setup": ["bash \"$DOJO_FILES/testing.sh\" write"],
+      "checks": [
+        { "name": "terraform test passes",
+          "cmd": "cd ~/infra/naming && terraform test -no-color 2>&1 | tail -n1 | grep -Eq '^Success! [1-9][0-9]* passed, 0 failed'",
+          "fail": "`terraform test` should end with *Success! N passed, 0 failed*." },
+        { "name": "at least one plan run",
+          "cmd": "cd ~/infra/naming && grep -Eq 'command *= *plan' tests/naming.tftest.hcl",
+          "fail": "The file name check should be a `command = plan` run in `tests/naming.tftest.hcl`." },
+        { "name": "catches a wrong prod replica count",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/? 3 : 1/? 2 : 1/'",
+          "fail": "With prod at 2 replicas your tests still pass: assert `replicas=3` for prod." },
+        { "name": "catches a wrong dev replica count",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/? 3 : 1/? 3 : 2/'",
+          "fail": "With dev at 2 replicas your tests still pass: assert `replicas=1` for dev." },
+        { "name": "catches a wrong file name",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/\\.conf\"/.cfg\"/'",
+          "fail": "With `out/prod.cfg` your tests still pass: assert the file name." },
+        { "name": "catches a wrong name format",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/${var.app}-${var.env}/${var.env}-${var.app}/'",
+          "fail": "With names like `prod-shop-...` your tests still pass: assert that the name starts with `shop-prod-`." }
+      ],
+      "hints": [
+        "The file name is known at plan time; the content is not (it contains the random pet). So: a `command = plan` run for the file name, apply runs (no `command`) for the content and the name.",
+        "`strcontains(local_file.conf.content, \"replicas=3\")` and `startswith(output.name, \"shop-prod-\")`.",
+        "Three runs: `prod_file_name` (plan, `env = \"prod\"`), `prod_content` (apply, `env = \"prod\"`), `dev_content` (apply, `env = \"dev\"`). Run `terraform test` after each."
+      ],
+      "solution": [
+        "cd ~/infra/naming",
+        "cat main.tf",
+        "cat > tests/naming.tftest.hcl <<'EOF'",
+        "variables {",
+        "  app = \"shop\"",
+        "}",
+        "",
+        "run \"prod_file_name\" {",
+        "  command = plan",
+        "",
+        "  variables {",
+        "    env = \"prod\"",
+        "  }",
+        "",
+        "  assert {",
+        "    condition     = local_file.conf.filename == \"./out/prod.conf\"",
+        "    error_message = \"prod should write ./out/prod.conf, not ${local_file.conf.filename}\"",
+        "  }",
+        "}",
+        "",
+        "run \"prod_content\" {",
+        "  variables {",
+        "    env = \"prod\"",
+        "  }",
+        "",
+        "  assert {",
+        "    condition     = strcontains(local_file.conf.content, \"replicas=3\")",
+        "    error_message = \"prod should run 3 replicas\"",
+        "  }",
+        "",
+        "  assert {",
+        "    condition     = startswith(output.name, \"shop-prod-\")",
+        "    error_message = \"name ${output.name} should start with shop-prod-\"",
+        "  }",
+        "}",
+        "",
+        "run \"dev_content\" {",
+        "  variables {",
+        "    env = \"dev\"",
+        "  }",
+        "",
+        "  assert {",
+        "    condition     = strcontains(local_file.conf.content, \"replicas=1\")",
+        "    error_message = \"dev should run 1 replica\"",
+        "  }",
+        "}",
+        "EOF",
+        "terraform test"
+      ],
+      "explain": "The checks just did **mutation testing**: plant a plausible bug, and a good test suite fails. A test that passes against broken code is worse than none, because it is trusted. Write the `error_message` with the actual value (`${output.name}`): in a CI log it saves a reproduction."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Your file has three runs. The first fails. What happens to the other two?",
+      "options": [
+        "They are skipped (`skip`), and Terraform still destroys whatever the file had created",
+        "They run anyway, against an empty state",
+        "Terraform stops and leaves the created objects for you to inspect",
+        "The whole `terraform test` command stops, other files included"
+      ],
+      "answer": 0,
+      "explain": "Runs in a file build on each other's state, so after a failure the rest of the file is skipped; other test files still run. Cleanup always happens at the end of each file. If the destroy itself fails (on a real cloud), Terraform prints what it could not delete: read that part of the log."
+    },
+    {
+      "type": "predict",
+      "lang": "text",
+      "verify": false,
+      "prompt": "A plan run asserts `strcontains(local_file.conf.content, \"replicas=3\")`, and the content contains `random_pet.suffix.id`. What is the first line of the error?",
+      "code": [
+        "run \"prod_has_three_replicas\" {",
+        "  command = plan",
+        "  variables { env = \"prod\" }",
+        "  assert {",
+        "    condition     = strcontains(local_file.conf.content, \"replicas=3\")",
+        "    error_message = \"prod should run 3 replicas\"",
+        "  }",
+        "}"
+      ],
+      "answer": "Error: Unknown condition value",
+      "accept": ["Unknown condition value", "Error: Unknown condition value."],
+      "explain": "In a plan the pet's ID is *(known after apply)*, so the whole content string is unknown and the condition cannot be evaluated. Terraform does not pass or fail it silently: it is an error, with the advice to drop the unknown value, use an apply run, or override the value during plan."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "CI: Unknown condition value",
+      "prompt": [
+        "A colleague added `tests/naming.tftest.hcl` to `~/infra/naming` and CI fails: `terraform test` reports",
+        "*Unknown condition value*. Make the tests pass **without changing `main.tf`** and without weakening them: they",
+        "must still check prod's `replicas=3` and dev's `replicas=1`."
+      ],
+      "setup": ["bash \"$DOJO_FILES/testing.sh\" unknown"],
+      "checks": [
+        { "name": "terraform test passes",
+          "cmd": "cd ~/infra/naming && terraform test -no-color 2>&1 | tail -n1 | grep -Eq '^Success! [1-9][0-9]* passed, 0 failed'",
+          "fail": "`terraform test` should end with *Success! N passed, 0 failed*." },
+        { "name": "main.tf is unchanged",
+          "cmd": "cd ~/infra/naming && test \"$(sha256sum main.tf | cut -d' ' -f1)\" = \"$(cat /opt/dojo/state/main)\"",
+          "fail": "Fix the tests, not the module: `main.tf` should be as it was." },
+        { "name": "still checks prod's replicas",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/? 3 : 1/? 2 : 1/'",
+          "fail": "With prod at 2 replicas your tests pass: keep the `replicas=3` assertion." },
+        { "name": "still checks dev's replicas",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/? 3 : 1/? 3 : 2/'",
+          "fail": "With dev at 2 replicas your tests pass: keep the `replicas=1` assertion." }
+      ],
+      "hints": [
+        "`terraform test` names the run and quotes the error: the content is not known in a plan.",
+        "Two honest fixes: let these runs apply (delete `command = plan`), or keep them as plan runs and give the pet a known value during plan (next lesson).",
+        "`sed -i '/command = plan/d' tests/naming.tftest.hcl`, then `terraform test`."
+      ],
+      "solution": [
+        "cd ~/infra/naming",
+        "terraform test",
+        "sed -i '/command = plan/d' tests/naming.tftest.hcl",
+        "terraform test"
+      ],
+      "explain": "Deleting the assertion would also have made CI green, which is why the checks re-plant the bug. An apply run on local files costs nothing; on a cloud it costs minutes and money, which is what the next lesson's mocks and overrides are for."
+    }
+  ]
+}

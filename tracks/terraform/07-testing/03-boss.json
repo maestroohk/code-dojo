@@ -1,0 +1,200 @@
+{
+  "title": "Boss: the naming module's CI",
+  "summary": "Get a red module pipeline green without weakening its tests, ship a v2 feature with the tests that prove it, and make CI check formatting and publish a JUnit report.",
+  "minutes": 25,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "PLAT-640",
+      "body": [
+        "*\"The naming module is used by eleven services and its CI has been red for a week, so people merge on red. Get",
+        "it green honestly, then ship v2 (regions), then make CI strict enough that this does not happen again.\"*",
+        "",
+        "`~/infra/naming` is a Git repository; `make ci` is what CI runs. Commit each step. Three steps."
+      ]
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "Green, honestly",
+      "prompt": [
+        "`make test` fails in `~/infra/naming`: two test files are wrong. Fix the **tests** (not `main.tf`): every",
+        "test keeps checking what it checks today (prod's 3 replicas, dev's 1, that `env = \"qa\"` is rejected by the",
+        "env validation, that long app names are rejected). Commit."
+      ],
+      "setup": ["bash \"$DOJO_FILES/boss.sh\" 1"],
+      "checks": [
+        { "name": "make test passes",
+          "cmd": "cd ~/infra/naming && make test 2>&1 | tail -n1 | grep -Eq '^Success! [1-9][0-9]* passed, 0 failed'",
+          "fail": "`make test` should end with *Success! N passed, 0 failed*." },
+        { "name": "main.tf is unchanged",
+          "cmd": "cd ~/infra/naming && test \"$(sha256sum main.tf | cut -d' ' -f1)\" = \"$(cat /opt/dojo/state/main)\"",
+          "fail": "Fix the tests, not the module." },
+        { "name": "qa is expected to fail the env validation",
+          "cmd": "cd ~/infra/naming && grep -Eq 'expect_failures *= *\\[ *var\\.env *\\]' tests/guards.tftest.hcl && grep -Eq 'expect_failures *= *\\[ *local_file\\.conf *\\]' tests/guards.tftest.hcl",
+          "fail": "`rejects_qa` should expect `var.env`; `rejects_long_app` still expects `local_file.conf`." },
+        { "name": "the replica tests still catch bugs",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/? 3 : 1/? 2 : 1/' && bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/? 3 : 1/? 3 : 2/'",
+          "fail": "With a wrong replica count your tests pass: keep the `replicas=3` and `replicas=1` assertions." },
+        { "name": "committed",
+          "cmd": "cd ~/infra/naming && test -z \"$(git status --porcelain)\" && test \"$(git rev-list --count HEAD)\" -ge 2",
+          "fail": "Commit your fix (`git add -A && git commit -m ...`)." }
+      ],
+      "hints": [
+        "Run `make test` and read each failing run: one is *Unknown condition value*, one is *Missing expected failure*.",
+        "The replica runs assert on content that contains the random pet: let them apply. `rejects_qa` fails the variable validation, not the precondition.",
+        "`sed -i '/command = plan/d' tests/naming.tftest.hcl`, and in `tests/guards.tftest.hcl` change the first `expect_failures = [local_file.conf]` to `[var.env]`."
+      ],
+      "solution": [
+        "cd ~/infra/naming",
+        "make test",
+        "sed -i '/command = plan/d' tests/naming.tftest.hcl",
+        "sed -i '0,/expect_failures = \\[local_file.conf\\]/s//expect_failures = [var.env]/' tests/guards.tftest.hcl",
+        "make test",
+        "git add -A",
+        "git commit -m \"Fix the tests: apply runs for content, qa is a validation failure\""
+      ],
+      "explain": "A red pipeline that people merge through is worse than no pipeline: it trains everyone to ignore it. Both bugs were in the tests, and both fixes kept every check, which the planted bugs proved."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "v2: regions, with tests",
+      "prompt": [
+        "v2 adds a `region` input to `~/infra/naming`:",
+        "",
+        "- `variable \"region\"`, a string, default `eu-west-1`, only `eu-west-1` or `eu-central-1` allowed (validation);",
+        "- the config file gets a third line, `region=<region>` (after `replicas=...`).",
+        "",
+        "Add `tests/region.tftest.hcl` proving, in **plan runs**, the exact file content for dev in `eu-central-1` (mock",
+        "or override the pet) and that `us-east-1` is rejected by the validation. `make test` must pass. Commit."
+      ],
+      "setup": ["bash \"$DOJO_FILES/boss.sh\" 2"],
+      "checks": [
+        { "name": "make test passes",
+          "cmd": "cd ~/infra/naming && make test 2>&1 | tail -n1 | grep -Eq '^Success! [1-9][0-9]* passed, 0 failed' && test -f tests/region.tftest.hcl",
+          "fail": "`make test` should pass, with `tests/region.tftest.hcl` in place." },
+        { "name": "us-east-1 is rejected",
+          "cmd": "cd ~/infra/naming && ! terraform plan -input=false -no-color -var app=shop -var env=dev -var region=us-east-1 >/tmp/r1 2>&1 && grep -q 'Invalid value for variable' /tmp/r1 && grep -Eq 'expect_failures *= *\\[ *var\\.region *\\]' tests/region.tftest.hcl",
+          "fail": "`terraform plan -var region=us-east-1 ...` should fail the `region` validation, and a test should expect `var.region`." },
+        { "name": "the file has the region, eu-west-1 by default",
+          "cmd": "w=$(mktemp -d) && cp -a ~/infra/naming/. $w/ && cd $w && rm -rf out terraform.tfstate* && terraform apply -auto-approve -input=false -no-color -var app=shop -var env=dev >/dev/null && sed -n 3p out/dev.conf | grep -qx 'region=eu-west-1' && test \"$(wc -l < out/dev.conf)\" -eq 3",
+          "fail": "Applied with defaults, `out/dev.conf` should have three lines, the third `region=eu-west-1`." },
+        { "name": "the tests check the region line",
+          "cmd": "bash /opt/dojo/files/mutant.sh ~/infra/naming main.tf 's/region=\\${var.region}/region=eu-west-1/'",
+          "fail": "With the region hard-coded to `eu-west-1` in the file your tests still pass: assert the exact content for `eu-central-1`." },
+        { "name": "committed",
+          "cmd": "cd ~/infra/naming && test -z \"$(git status --porcelain)\" && test \"$(git rev-list --count HEAD)\" -ge 2",
+          "fail": "Commit v2 (`git add -A && git commit -m ...`)." }
+      ],
+      "hints": [
+        "The variable: `type`, `default = \"eu-west-1\"` and a `validation` with `contains([\"eu-west-1\", \"eu-central-1\"], var.region)`.",
+        "The content becomes `\"name=${local.name}\\nreplicas=${var.env == \"prod\" ? 3 : 1}\\nregion=${var.region}\\n\"`.",
+        "In the test: `mock_provider \"random\" { override_during = plan  mock_resource \"random_pet\" { defaults = { id = \"otter\" } } }`, a plan run with `region = \"eu-central-1\"` asserting `\"name=shop-dev-otter\\nreplicas=1\\nregion=eu-central-1\\n\"`, and a plan run with `region = \"us-east-1\"` and `expect_failures = [var.region]`."
+      ],
+      "solution": [
+        "cd ~/infra/naming",
+        "cat > region.tf <<'EOF'",
+        "variable \"region\" {",
+        "  type        = string",
+        "  description = \"Where the app runs.\"",
+        "  default     = \"eu-west-1\"",
+        "",
+        "  validation {",
+        "    condition     = contains([\"eu-west-1\", \"eu-central-1\"], var.region)",
+        "    error_message = \"region must be eu-west-1 or eu-central-1.\"",
+        "  }",
+        "}",
+        "EOF",
+        "sed -i 's|replicas=${var.env == \"prod\" ? 3 : 1}\\\\n\"|replicas=${var.env == \"prod\" ? 3 : 1}\\\\nregion=${var.region}\\\\n\"|' main.tf",
+        "grep content main.tf",
+        "cat > tests/region.tftest.hcl <<'EOF'",
+        "mock_provider \"random\" {",
+        "  override_during = plan",
+        "",
+        "  mock_resource \"random_pet\" {",
+        "    defaults = {",
+        "      id = \"otter\"",
+        "    }",
+        "  }",
+        "}",
+        "",
+        "variables {",
+        "  app = \"shop\"",
+        "  env = \"dev\"",
+        "}",
+        "",
+        "run \"region_in_file\" {",
+        "  command = plan",
+        "",
+        "  variables {",
+        "    region = \"eu-central-1\"",
+        "  }",
+        "",
+        "  assert {",
+        "    condition     = local_file.conf.content == \"name=shop-dev-otter\\nreplicas=1\\nregion=eu-central-1\\n\"",
+        "    error_message = \"content is ${local_file.conf.content}\"",
+        "  }",
+        "}",
+        "",
+        "run \"rejects_us_east_1\" {",
+        "  command = plan",
+        "",
+        "  variables {",
+        "    region = \"us-east-1\"",
+        "  }",
+        "",
+        "  expect_failures = [var.region]",
+        "}",
+        "EOF",
+        "make test",
+        "git add -A",
+        "git commit -m \"v2: region input, validated and tested\""
+      ],
+      "explain": "A default keeps v2 backwards compatible: the eleven callers that do not pass a region get what they had plus one line. The exact-content test pins the file format, so the next change to it is a conscious one, reviewed with the test diff."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "Strict CI, with a report",
+      "prompt": [
+        "CI now also runs `fmt` (see the `Makefile`), and `make ci` fails: the v2 test file came in badly formatted.",
+        "Fix the formatting (do not remove the check), and make `make test` write a JUnit report to `out/junit.xml` so the",
+        "CI server shows each test. `make ci` must pass and leave a report with no failures. Commit."
+      ],
+      "setup": ["bash \"$DOJO_FILES/boss.sh\" 3"],
+      "checks": [
+        { "name": "make ci passes",
+          "cmd": "cd ~/infra/naming && rm -f out/junit.xml && make ci >/tmp/ci.log 2>&1",
+          "fail": "`make ci` should succeed: `fmt`, `validate` and `test`." },
+        { "name": "the fmt check is still there",
+          "cmd": "cd ~/infra/naming && grep -Eq 'fmt -recursive -check' Makefile && grep -Eq '^ci: *fmt' Makefile",
+          "fail": "Keep `fmt` (with `-recursive -check`) as the first part of `ci`: fix the files instead." },
+        { "name": "a JUnit report with no failures",
+          "cmd": "cd ~/infra/naming && grep -q '<testsuites' out/junit.xml && ! grep -Eq '(failures|errors)=\"[1-9]' out/junit.xml && test \"$(grep -c '<testcase' out/junit.xml)\" -ge 7",
+          "fail": "`make ci` should leave `out/junit.xml` (`terraform test -junit-xml=out/junit.xml`) listing every run, with no failures." },
+        { "name": "committed",
+          "cmd": "cd ~/infra/naming && test -z \"$(git status --porcelain)\" && test \"$(git rev-list --count HEAD)\" -ge 2 && ! git ls-files | grep -q '^out/'",
+          "fail": "Commit the Makefile and the formatted files (the report in `out/` stays ignored)." }
+      ],
+      "hints": [
+        "`make ci` stops at `fmt`; `terraform fmt -recursive -diff` shows and fixes what is wrong.",
+        "The `test` target becomes `$(TF) test -no-color -junit-xml=out/junit.xml` (make sure `out/` exists first).",
+        "`terraform fmt -recursive`, edit the Makefile's `test` line, `make ci`, `cat out/junit.xml`, then commit."
+      ],
+      "solution": [
+        "cd ~/infra/naming",
+        "make ci",
+        "terraform fmt -recursive",
+        "sed -i 's|\\$(TF) test -no-color$|mkdir -p out \\&\\& $(TF) test -no-color -junit-xml=out/junit.xml|' Makefile",
+        "cat Makefile",
+        "make ci",
+        "grep -c '<testcase' out/junit.xml",
+        "git add -A",
+        "git commit -m \"CI: check formatting, publish a JUnit report\""
+      ],
+      "explain": "CI checks are only useful when they are strict and visible: `fmt -check` keeps diffs reviewable, and a JUnit report puts *rejects_us_east_1 failed* on the pull request page instead of in line 400 of a log."
+    }
+  ]
+}
