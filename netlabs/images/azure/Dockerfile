@@ -8,6 +8,9 @@
 #   - Azurite 3.38 (the official storage emulator, from npm): Blob, Queue and Table endpoints on 127.0.0.1, so SAS
 #     tokens, shared keys, containers and blobs behave as the real service checks them. Scenarios start it with
 #     dojo-azurite.
+#   - dojo-arm FILE.bicep: the compiled resources as one flat JSON array (modules included), for the checks; dojo-lint:
+#     bicep lint that fails on any warning; dojo-azparse SCRIPT: does the real az accept each command (it stops at
+#     'Please run az login' only after parsing).
 #   - kql: a small KQL interpreter written for the dojo (dojo-kql.py), over sample Log Analytics tables. It runs a
 #     subset of the real language; it is not the Kusto engine (the Kusto emulator needs a separate EULA).
 # Built on first use, once.
@@ -62,10 +65,12 @@ RUN useradd -m -s /bin/bash -G sudo learner \
  && su learner -c 'az version -o none && az bicep version' \
  && bicep --version
 
-COPY dojo-bashrc dojo-linerc dojo-editor dojo-azurite dojo-kql.py azurite.env /usr/local/lib/dojo/
+COPY dojo-bashrc dojo-linerc dojo-editor dojo-azurite dojo-kql.py dojo-arm dojo-lint dojo-azparse azurite.env /usr/local/lib/dojo/
 RUN sed -i 's/\r$//' /usr/local/lib/dojo/dojo-* /usr/local/lib/dojo/azurite.env \
  && install -m 755 /usr/local/lib/dojo/dojo-editor /usr/local/bin/dojo-editor \
  && install -m 755 /usr/local/lib/dojo/dojo-azurite /usr/local/bin/dojo-azurite \
+ && install -m 755 /usr/local/lib/dojo/dojo-arm /usr/local/bin/dojo-arm && install -m 755 /usr/local/lib/dojo/dojo-lint /usr/local/bin/dojo-lint \
+ && install -m 755 /usr/local/lib/dojo/dojo-azparse /usr/local/bin/dojo-azparse \
  && printf '#!/bin/sh\nexec python3 /usr/local/lib/dojo/dojo-kql.py "$@"\n' > /usr/local/bin/kql && chmod 755 /usr/local/bin/kql \
  && for home in /root /home/learner; do echo '. /usr/local/lib/dojo/dojo-bashrc' >> $home/.bashrc; done \
  && python3 /usr/local/lib/dojo/dojo-kql.py --self-test

@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""dojo-arm: compile a Bicep file with the real Bicep CLI and print its resources as one flat JSON array.
+
+  dojo-arm main.bicep                 every resource, modules' resources included, as a JSON array
+  dojo-arm main.bicep --template      the whole compiled ARM template (what az deployment would send)
+  dojo-lint main.bicep                bicep lint; exit 1 on any warning or error (a clean file prints nothing)
+
+Each resource keeps its ARM JSON as Bicep compiled it (expressions stay as "[...]" strings) plus:
+  _symbol   the Bicep symbolic name (when the template uses symbolic names, languageVersion 2.0)
+  _module   the module deployment it came from ("" for the top-level file)
+Used by the Azure lessons' checks: `dojo-arm ~/infra/main.bicep | jq '.[] | select(.type == "Microsoft.KeyVault/vaults")'`.
+"""
+import json
+import subprocess
+import sys
+
+
+def flatten(template, module=""):
+    res = template.get("resources", [])
+    items = res.items() if isinstance(res, dict) else ((None, r) for r in res)
+    out = []
+    for sym, r in items:
+        if not isinstance(r, dict):
+            continue
+        r = dict(r)
+        r["_symbol"] = sym or ""
+        r["_module"] = module
+        out.append(r)
+        if r.get("type") == "Microsoft.Resources/deployments":
+            inner = (r.get("properties") or {}).get("template")
+            if isinstance(inner, dict):
+                name = r.get("name", "")
+                out.extend(flatten(inner, name if isinstance(name, str) else ""))
+    return out
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    path = argv[0]
+    p = subprocess.run(["bicep", "build", "--stdout", path], capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr)
+        return 1
+    template = json.loads(p.stdout)
+    if "--template" in argv:
+        print(json.dumps(template, indent=1))
+    else:
+        print(json.dumps(flatten(template), indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

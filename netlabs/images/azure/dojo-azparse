@@ -1,0 +1,30 @@
+#!/bin/bash
+# dojo-azparse SCRIPT : checks every `az ...` command in a script with the real Azure CLI, without a subscription.
+# There is no signed-in account here, so a command that needs Azure stops at "Please run 'az login'" (exit 1), but
+# only after az has parsed it: an unknown command, a missing required argument or a value az rejects fails earlier,
+# with az's own message (exit 2). So "stops at az login" means "az accepts this command exactly as written".
+# Lines are read as the shell would (one command per line; a trailing backslash continues it); variables are not
+# expanded, so write the values in. Commands that need no login (az bicep, az config, az storage --connection-string)
+# really run, against a throwaway config folder. Prints one line per command; exit 1 if any is rejected.
+[ -f "${1:-}" ] || { echo "usage: dojo-azparse SCRIPT" >&2; exit 2; }
+export AZURE_CONFIG_DIR=$(mktemp -d)
+trap 'rm -rf "$AZURE_CONFIG_DIR"' EXIT
+bad=0 n=0 cmd=""
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"
+  if [[ "$line" == *\\ ]]; then cmd+="${line%\\} "; continue; fi
+  cmd+="$line"
+  c="${cmd#"${cmd%%[![:space:]]*}"}"; cmd=""
+  [[ "$c" == az\ * ]] || continue
+  n=$((n + 1))
+  out=$(eval "$c" 2>&1 </dev/null); rc=$?
+  if [ $rc -eq 0 ] || printf '%s' "$out" | grep -q "Please run 'az login'"; then
+    echo "ok      $c"
+  else
+    bad=$((bad + 1))
+    echo "REJECTED $c"
+    printf '%s\n' "$out" | grep -E '^(ERROR|error)' | head -3 | sed 's/^/         /'
+  fi
+done < "$1"
+[ $n -gt 0 ] || { echo "no az commands in $1"; exit 1; }
+[ $bad -eq 0 ]
