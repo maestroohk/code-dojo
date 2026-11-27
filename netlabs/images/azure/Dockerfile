@@ -49,6 +49,12 @@ RUN printf '%s\n' 'path-exclude /usr/share/doc/*' 'path-include /usr/share/doc/*
 ENV AZURE_BICEP_USE_BINARY_FROM_PATH=true AZURE_BICEP_CHECK_VERSION=false AZURE_CORE_COLLECT_TELEMETRY=false \
     AZURE_CORE_SURVEY_MESSAGE=false AZURE_CORE_NO_COLOR=true AZURE_CORE_LOGIN_EXPERIENCE_V2=off \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 LANG=C.UTF-8 PAGER=cat GIT_PAGER=cat
+# Azurite's well-known development account (published by Microsoft, identical on every machine: not a secret), also in
+# azurite.env. As image variables they are set in every shell, setup script, check and solution line.
+ENV AZURITE_ACCOUNT=devstoreaccount1 \
+    AZURITE_ACCOUNT_KEY=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw== \
+    AZURITE_BLOB=http://127.0.0.1:10000/devstoreaccount1 \
+    AZURITE_CONNECTION_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;QueueEndpoint=http://127.0.0.1:10001/devstoreaccount1;TableEndpoint=http://127.0.0.1:10002/devstoreaccount1;"
 
 # The learner: a normal user with password-less sudo. Warm az once for both users (it compiles its command index
 # on first use), so the first command in a step is quick.
