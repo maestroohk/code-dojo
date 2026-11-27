@@ -1,0 +1,258 @@
+{
+  "title": "Key Vault: secrets, keys, certificates and RBAC",
+  "summary": "What goes in a vault, the RBAC permission model against access policies, soft delete and purge protection, and a production vault in Bicep with least-privilege role assignments.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Three kinds of object",
+      "body": [
+        "**Azure Key Vault** (`Microsoft.KeyVault/vaults`) holds three kinds of object, each versioned:",
+        "",
+        "- **Secrets**: any string up to 25 KB: an API key from a payment provider, a third-party password. Your code",
+        "  reads the value (`GET https://kv-shop-prod.vault.azure.net/secrets/PaymentsApiKey`).",
+        "- **Keys**: RSA or EC keys that **never leave the vault** (or its HSM). You ask the vault to sign, verify, wrap",
+        "  or unwrap: storage and SQL customer-managed keys, JWT signing.",
+        "- **Certificates**: an X.509 certificate with its private key, its policy and optional auto-renewal from a",
+        "  certificate authority; App Service and Application Gateway can import them straight from the vault.",
+        "",
+        "First ask whether you need a secret at all. Azure-to-Azure calls use **managed identities** (no secret). The",
+        "vault is for what is left: credentials issued by others, and keys and certificates.",
+        "",
+        "A vault is cheap, so the usual layout is **one vault per app and environment** (`kv-shop-prod`, `kv-shop-dev`):",
+        "access is granted per vault, and a dev identity can never read a production secret."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Secret, key, certificate, or no vault object at all?",
+      "buckets": [
+        "Secret",
+        "Key",
+        "Certificate",
+        "Not needed: use a managed identity"
+      ],
+      "items": [
+        [
+          "The payment provider's API key",
+          0
+        ],
+        [
+          "The key that encrypts the storage account (customer-managed key)",
+          1
+        ],
+        [
+          "The TLS certificate for shop.contoso.com",
+          2
+        ],
+        [
+          "The password for the app to reach Azure SQL",
+          3
+        ],
+        [
+          "A connection string for Service Bus",
+          3
+        ],
+        [
+          "The RSA key that signs the shop's webhook payloads",
+          1
+        ]
+      ],
+      "explain": "Azure SQL and Service Bus accept Entra tokens, so the app's identity replaces the password and the connection string entirely. Keep the vault for what nobody can replace with a token."
+    },
+    {
+      "type": "learn",
+      "title": "Who may read: RBAC or access policies",
+      "body": [
+        "A vault has one of two **permission models** (`enableRbacAuthorization`):",
+        "",
+        "- **Azure RBAC** (recommended): data-plane roles assigned at the vault (or one secret): **Key Vault Secrets",
+        "  User** (read secret values), **Secrets Officer** (manage secrets), **Crypto User**, **Certificates Officer**,",
+        "  **Administrator** (all data). Assignments show up in the same place as every other role, can be time-bound with",
+        "  Privileged Identity Management, and Contributor on the vault does **not** let anyone read secrets.",
+        "- **Access policies** (legacy): a list on the vault itself. Anyone who can change the vault (Contributor) can add",
+        "  a policy for themselves and read everything: a privilege escalation path.",
+        "",
+        "New vaults created with control-plane **API version 2026-02-01** or later default to RBAC; vaults created before",
+        "keep their model until you switch, and older API versions retire on 27 February 2027. In Bicep, write",
+        "`enableRbacAuthorization: true` explicitly whatever the API version.",
+        "",
+        "**Soft delete** (always on now) keeps a deleted vault or secret recoverable for 7-90 days. **Purge protection**",
+        "makes that period binding: nobody, not even an Owner, can purge early. Without it, an attacker or a mistake can",
+        "delete and purge the key that encrypts your data. Purge protection cannot be turned off once on."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A vault uses access policies. A developer has Contributor on the resource group. What can they do?",
+      "options": [
+        "Add an access policy for themselves and read every secret",
+        "Nothing on the data plane: Contributor has no data actions",
+        "Read secrets but not keys",
+        "Only see the vault's name"
+      ],
+      "answer": 0,
+      "explain": "With access policies, changing the vault (a control-plane action Contributor has) includes changing who can read it. Under RBAC, granting a data role needs `Microsoft.Authorization/roleAssignments/write` (Owner or User Access Administrator), which Contributor lacks."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each need to the smallest built-in role.",
+      "pairs": [
+        [
+          "The app reads the payment API key",
+          "Key Vault Secrets User"
+        ],
+        [
+          "A pipeline writes new secret versions",
+          "Key Vault Secrets Officer"
+        ],
+        [
+          "The storage account unwraps its encryption key",
+          "Key Vault Crypto Service Encryption User"
+        ],
+        [
+          "The platform team manages everything in the vault",
+          "Key Vault Administrator"
+        ]
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "A role assignment at vault scope in Bicep",
+      "body": [
+        "```bicep",
+        "var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'   // Key Vault Secrets User",
+        "",
+        "resource apiReadsSecrets 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: guid(kv.id, apiId.id, secretsUser)        // deterministic: redeploying does not duplicate it",
+        "  scope: kv                                       // the vault, not the resource group",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsUser)",
+        "    principalId: apiId.properties.principalId     // the identity's object id",
+        "    principalType: 'ServicePrincipal'              // avoids a race with Entra replication on new identities",
+        "  }",
+        "}",
+        "```",
+        "",
+        "The **name** must be a GUID and unique per scope: `guid()` over the scope, the principal and the role gives the",
+        "same value on every deployment. Role definitions are referenced by their fixed **ids**, not names."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Bring the production vault up to standard",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/main.bicep` is the 2023 vault: access policies, 7-day soft delete, no purge protection. Change it:",
+        "",
+        "1. the **RBAC** permission model, and no `accessPolicies` left;",
+        "2. **purge protection** on, soft delete retention **90** days;",
+        "3. a user-assigned identity `id-shop-api` for the API, with **Key Vault Secrets User** on the vault",
+        "   (`4633458b-17de-408a-b874-0445c86b69e6`, `principalType: 'ServicePrincipal'`);",
+        "4. the platform team group (`platformGroupObjectId`) gets **Key Vault Administrator** on the vault",
+        "   (`00482a5a-887f-4fb3-b363-3b7fe8e74483`, `principalType: 'Group'`), replacing its access policy.",
+        "",
+        "Both assignments are scoped to the vault and named with `guid(...)`. It must lint clean."
+      ],
+      "setup": [
+        "vault.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "RBAC, purge protection, 90 days, no access policies",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.KeyVault/vaults\") | .properties | \"\\(.enableRbacAuthorization) \\(.enablePurgeProtection) \\(.softDeleteRetentionInDays) \\((.accessPolicies // []) | length)\"'",
+          "expectOutput": "true true 90 0",
+          "fail": "On the vault: `enableRbacAuthorization: true`, `enablePurgeProtection: true`, `softDeleteRetentionInDays: 90`, and remove `accessPolicies`."
+        },
+{
+          "name": "the two role assignments, at the vault",
+          "cmd": "python3 /opt/dojo/files/roles.py ~/infra/main.bicep | cut -d' ' -f1-3",
+          "expectOutput": [
+            "00482a5a-887f-4fb3-b363-3b7fe8e74483 Group vault",
+            "4633458b-17de-408a-b874-0445c86b69e6 ServicePrincipal vault"
+          ],
+          "fail": "Two `Microsoft.Authorization/roleAssignments@2022-04-01` with `scope: kv`: Secrets User for the identity (ServicePrincipal) and Administrator for the group (Group). `python3 /opt/dojo/files/roles.py ~/infra/main.bicep` shows what yours compile to."
+        },
+        {
+          "name": "the right principals, deterministic names",
+          "cmd": "python3 /opt/dojo/files/roles.py ~/infra/main.bicep | cut -d' ' -f1,4,5",
+          "expectOutput": [
+            "00482a5a-887f-4fb3-b363-3b7fe8e74483 param named-by-role",
+            "4633458b-17de-408a-b874-0445c86b69e6 identity named-by-role"
+          ],
+          "fail": "Secrets User goes to `apiId.properties.principalId` (the object id, not the client id), Administrator to `platformGroupObjectId`, and each is named `guid(kv.id, <principal>, <role id>)`."
+        }
+      ],
+      "hints": [
+        "Vault properties: replace `enableRbacAuthorization: false` with `true`, add `enablePurgeProtection: true`, set the retention to 90 and delete the whole `accessPolicies: [ ... ]` block.",
+        "`resource apiId 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = { name: 'id-shop-api'` `location: location }`.",
+        "Two blocks like the card's, one with `principalId: apiId.properties.principalId` and `'ServicePrincipal'`, one with `principalId: platformGroupObjectId` and `'Group'`."
+      ],
+      "solution": [
+        "cat > ~/infra/main.bicep <<'EOF'",
+        "param location string = resourceGroup().location",
+        "",
+        "@description('Object id of the platform team group')",
+        "param platformGroupObjectId string = '22222222-2222-2222-2222-222222222222'",
+        "",
+        "var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'",
+        "var vaultAdmin = '00482a5a-887f-4fb3-b363-3b7fe8e74483'",
+        "",
+        "resource kv 'Microsoft.KeyVault/vaults@2024-11-01' = {",
+        "  name: 'kv-shop-prod'",
+        "  location: location",
+        "  properties: {",
+        "    tenantId: tenant().tenantId",
+        "    sku: { family: 'A', name: 'standard' }",
+        "    enableRbacAuthorization: true",
+        "    enableSoftDelete: true",
+        "    softDeleteRetentionInDays: 90",
+        "    enablePurgeProtection: true",
+        "  }",
+        "}",
+        "",
+        "resource apiId 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {",
+        "  name: 'id-shop-api'",
+        "  location: location",
+        "}",
+        "",
+        "resource apiReadsSecrets 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: guid(kv.id, apiId.id, secretsUser)",
+        "  scope: kv",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsUser)",
+        "    principalId: apiId.properties.principalId",
+        "    principalType: 'ServicePrincipal'",
+        "  }",
+        "}",
+        "",
+        "resource platformAdmins 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: guid(kv.id, platformGroupObjectId, vaultAdmin)",
+        "  scope: kv",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', vaultAdmin)",
+        "    principalId: platformGroupObjectId",
+        "    principalType: 'Group'",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | select(.type == \"Microsoft.Authorization/roleAssignments\") | {scope, role: .properties.roleDefinitionId}'"
+      ],
+      "explain": "Switching an existing vault from access policies to RBAC is a change of who can read it: create the role assignments first (in the same deployment, as here), then flip the model, or the apps lose access for the minutes in between. Purge protection plus 90 days is what Microsoft's security baseline and Defender for Cloud ask for on production vaults."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "policies-to-rbac",
+      "title": "Build it: from access policies to RBAC",
+      "prompt": "In the **Azure builder**, the vault uses access policies and the app's role assignment does nothing. Move the vault to Azure RBAC and remove the old policy.",
+      "explain": "On an access-policy vault, role assignments are ignored for data access. After the switch the same Key Vault Secrets User assignment is exactly what the app needs, and the legacy policy for an old app registration is gone."
+    }
+  ]
+}

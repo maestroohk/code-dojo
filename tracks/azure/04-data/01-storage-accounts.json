@@ -1,0 +1,246 @@
+{
+  "title": "Storage accounts: redundancy, tiers and lifecycle",
+  "summary": "What a storage account is, LRS to GZRS, hot, cool, cold and archive tiers and what rehydration costs, and a lifecycle policy in Bicep.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "One account, four services",
+      "body": [
+        "A **storage account** (`Microsoft.Storage/storageAccounts`, kind `StorageV2`) is a namespace with four services:",
+        "**Blob** (files of any size: `https://stshopdocs.blob.core.windows.net/invoices/2026/inv-0042.pdf`), **Queue**",
+        "(simple messages), **Table** (key-value rows) and **Files** (SMB/NFS shares). Its name is part of a global DNS",
+        "name: 3-24 lowercase letters and digits, unique worldwide.",
+        "",
+        "Redundancy is chosen per account (`sku.name`):",
+        "",
+        "| SKU | Copies | Survives |",
+        "|---|---|---|",
+        "| `Standard_LRS` | 3 in one datacenter | a disk or a server |",
+        "| `Standard_ZRS` | 3 across availability zones | a datacenter or a zone |",
+        "| `Standard_GRS` | LRS here + LRS in the paired region | a region (after a failover) |",
+        "| `Standard_GZRS` | ZRS here + LRS in the paired region | a zone at once, a region after a failover |",
+        "",
+        "Add `RA-` (`RAGRS`, `RAGZRS`) to read the secondary copy at any time. Geo-replication is **asynchronous**:",
+        "the last minutes of writes can be missing after a regional failover. Regions without a pair cannot use GRS."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Invoices must survive a zone outage with no data loss, and the company has no regional-disaster requirement. Which SKU?",
+      "options": [
+        "Standard_ZRS",
+        "Standard_LRS",
+        "Standard_GRS",
+        "Premium_LRS"
+      ],
+      "answer": 0,
+      "explain": "ZRS writes synchronously to three zones: a zone can go and nothing is lost. GRS would add a second region, but its primary copy is LRS: one datacenter."
+    },
+    {
+      "type": "learn",
+      "title": "Access tiers and rehydration",
+      "body": [
+        "Each blob has an **access tier**. Cheaper storage means dearer access:",
+        "",
+        "| Tier | Storage price | Reading | Minimum stay |",
+        "|---|---|---|---|",
+        "| Hot | highest | cheapest | none |",
+        "| Cool | lower | per-GB read charge | 30 days |",
+        "| Cold | lower still | higher read charge | 90 days |",
+        "| Archive | lowest | **offline**: rehydrate first | 180 days |",
+        "",
+        "An **archived** blob cannot be read at all. You **rehydrate** it to Hot or Cool (`az storage blob set-tier --tier",
+        "Hot --rehydrate-priority Standard`), which takes **hours** (Standard, up to about 15) or less with High priority",
+        "at a higher price. Moving a blob out of Cool, Cold or Archive before its minimum stay costs an early-deletion",
+        "charge for the remaining days.",
+        "",
+        "Nobody moves blobs by hand: a **lifecycle management policy** does it on a schedule, by age and prefix."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which tier fits?",
+      "buckets": [
+        "Hot",
+        "Cool or Cold",
+        "Archive"
+      ],
+      "items": [
+        [
+          "Product images shown on every page",
+          0
+        ],
+        [
+          "Invoices older than a month, opened a few times a year",
+          1
+        ],
+        [
+          "Invoices kept 7 years for tax law, almost never read",
+          2
+        ],
+        [
+          "Today's order exports, read by three systems",
+          0
+        ],
+        [
+          "Last quarter's backups, restored only after an incident (needed within minutes)",
+          1
+        ]
+      ],
+      "explain": "Archive is only right when hours of rehydration are acceptable. A backup you may need in minutes belongs in Cool or Cold."
+    },
+    {
+      "type": "learn",
+      "title": "A lifecycle policy in Bicep",
+      "body": [
+        "```bicep",
+        "resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2024-01-01' = {",
+        "  parent: docs",
+        "  name: 'default'                      // an account has one policy, always named default",
+        "  properties: {",
+        "    policy: {",
+        "      rules: [",
+        "        {",
+        "          name: 'invoices-ageing'",
+        "          enabled: true",
+        "          type: 'Lifecycle'",
+        "          definition: {",
+        "            filters: { blobTypes: [ 'blockBlob' ], prefixMatch: [ 'invoices/' ] }",
+        "            actions: {",
+        "              baseBlob: {",
+        "                tierToCool: { daysAfterModificationGreaterThan: 30 }",
+        "                tierToArchive: { daysAfterModificationGreaterThan: 180 }",
+        "                delete: { daysAfterModificationGreaterThan: 2555 }",
+        "              }",
+        "            }",
+        "          }",
+        "        }",
+        "      ]",
+        "    }",
+        "  }",
+        "}",
+        "```",
+        "",
+        "`prefixMatch` starts with the **container name**. The policy runs about once a day, so new rules take up to a day",
+        "or two to act."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Delete exports a week after their last change.",
+      "code": [
+        "definition: {",
+        "  filters: { blobTypes: [ 'blockBlob' ], __1__: [ 'exports/' ] }",
+        "  actions: {",
+        "    __2__: {",
+        "      __3__: { daysAfterModificationGreaterThan: 7 }",
+        "    }",
+        "  }",
+        "}"
+      ],
+      "blanks": [
+        "prefixMatch",
+        "baseBlob",
+        "delete"
+      ],
+      "bank": [
+        "path",
+        "snapshot",
+        "tierToArchive",
+        "expire"
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Harden the documents account and age its invoices",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/main.bicep` deploys `stshopdocs`, which holds invoices. Change it so that:",
+        "",
+        "1. it survives a zone outage (`Standard_ZRS`);",
+        "2. no container can ever be made public (`allowBlobPublicAccess: false`) and the account keys are refused",
+        "   (`allowSharedKeyAccess: false`: apps use their managed identity);",
+        "3. a lifecycle policy (`managementPolicies`, name `default`) moves blobs under `invoices/` to **Cool after 30**",
+        "   days, **Archive after 180** days, and **deletes** them after **2555** days (7 years), by last modification.",
+        "",
+        "It must lint clean (`dojo-lint ~/infra/main.bicep`)."
+      ],
+      "setup": [
+        "storage.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "zone-redundant, private, no shared keys",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Storage/storageAccounts\") | \"\\(.sku.name) \\(.properties.allowBlobPublicAccess) \\(.properties.allowSharedKeyAccess)\"'",
+          "expectOutput": "Standard_ZRS false false",
+          "fail": "Set `sku: { name: 'Standard_ZRS' }`, `allowBlobPublicAccess: false` and `allowSharedKeyAccess: false`."
+        },
+        {
+          "name": "a lifecycle policy named default",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Storage/storageAccounts/managementPolicies\") | .name'",
+          "expectContains": "default",
+          "fail": "Add `resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2024-01-01'` with `parent: docs` and `name: 'default'`."
+        },
+        {
+          "name": "invoices age 30 / 180 / 2555 days",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Storage/storageAccounts/managementPolicies\") | .properties.policy.rules[] | select(.definition.filters.prefixMatch | index(\"invoices/\")) | .definition.actions.baseBlob | \"\\(.tierToCool.daysAfterModificationGreaterThan) \\(.tierToArchive.daysAfterModificationGreaterThan) \\(.delete.daysAfterModificationGreaterThan)\"'",
+          "expectOutput": "30 180 2555",
+          "fail": "One rule with `prefixMatch: [ 'invoices/' ]` and `baseBlob: { tierToCool: { daysAfterModificationGreaterThan: 30 }, tierToArchive: { ... 180 }, delete: { ... 2555 } }`."
+        }
+      ],
+      "hints": [
+        "`sed -i \"s/Standard_LRS/Standard_ZRS/; s/allowBlobPublicAccess: true/allowBlobPublicAccess: false/; s/allowSharedKeyAccess: true/allowSharedKeyAccess: false/\" ~/infra/main.bicep`",
+        "Append the policy with `cat >> ~/infra/main.bicep <<'EOF'` ... `EOF`, using the shape on the card.",
+        "Each rule needs `name`, `enabled: true`, `type: 'Lifecycle'` and a `definition` with `filters` and `actions`."
+      ],
+      "solution": [
+        "sed -i \"s/Standard_LRS/Standard_ZRS/; s/allowBlobPublicAccess: true/allowBlobPublicAccess: false/; s/allowSharedKeyAccess: true/allowSharedKeyAccess: false/\" ~/infra/main.bicep",
+        "cat >> ~/infra/main.bicep <<'EOF'",
+        "",
+        "resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2024-01-01' = {",
+        "  parent: docs",
+        "  name: 'default'",
+        "  properties: {",
+        "    policy: {",
+        "      rules: [",
+        "        {",
+        "          name: 'invoices-ageing'",
+        "          enabled: true",
+        "          type: 'Lifecycle'",
+        "          definition: {",
+        "            filters: { blobTypes: [ 'blockBlob' ], prefixMatch: [ 'invoices/' ] }",
+        "            actions: {",
+        "              baseBlob: {",
+        "                tierToCool: { daysAfterModificationGreaterThan: 30 }",
+        "                tierToArchive: { daysAfterModificationGreaterThan: 180 }",
+        "                delete: { daysAfterModificationGreaterThan: 2555 }",
+        "              }",
+        "            }",
+        "          }",
+        "        }",
+        "      ]",
+        "    }",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | {type, name}'"
+      ],
+      "explain": "Two controls in the account settings close two classic leaks for good: no public containers, no account keys. And the lifecycle policy is a cost control: most invoice storage sits in Archive at a fraction of the Hot price, and the delete rule enforces the retention period instead of keeping data forever."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "storage-nokeys",
+      "title": "Build it: storage without account keys",
+      "prompt": "In the **Azure builder**, turn off shared key access on the storage account and keep the app's uploads working with its managed identity and the smallest role that can write blobs.",
+      "explain": "With `allowSharedKeyAccess: false` the account key and every SAS signed with it stop working. The app needs **Storage Blob Data Contributor** on the account (Reader cannot write; Owner adds ACL rights it does not need)."
+    }
+  ]
+}

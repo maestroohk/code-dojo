@@ -1,0 +1,236 @@
+{
+  "title": "Azure SQL, PostgreSQL and Cosmos DB",
+  "summary": "Relational databases with Entra sign-in, serverless and point-in-time restore; Cosmos DB partition keys, request units, throttling and consistency; which messaging service fits.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Relational: Azure SQL and PostgreSQL Flexible Server",
+      "body": [
+        "**Azure SQL Database** is SQL Server as a service; **Azure Database for PostgreSQL Flexible Server** is",
+        "PostgreSQL (the older Single Server was retired in March 2025). For both:",
+        "",
+        "- Sign in with **Microsoft Entra ID**, ideally **Entra-only** (no SQL logins, no passwords). An app's managed",
+        "  identity becomes a **user inside the database**: `CREATE USER [app-shop-api] FROM EXTERNAL PROVIDER;` then",
+        "  `ALTER ROLE db_datareader ADD MEMBER [app-shop-api];` (PostgreSQL: `pgaadauth_create_principal`). Azure RBAC",
+        "  roles manage the server; they do not grant access to tables.",
+        "- Connection string without a secret: `Server=tcp:sql-shop-prod.database.windows.net;Database=shopdb;Authentication=Active Directory Default;`",
+        "  (`Microsoft.Data.SqlClient` gets the token through `DefaultAzureCredential`).",
+        "- **Point-in-time restore** (PITR) from automatic backups, 7 days by default and up to 35, into a **new**",
+        "  database: restoring is never an in-place undo.",
+        "- **Serverless** (Azure SQL General Purpose) scales vCores with load and can **auto-pause** when idle: cheap for",
+        "  dev, but the first query after a pause waits for a resume (expect error 40613 and retry).",
+        "- **Failover groups** (SQL) and **read replicas** (PostgreSQL) give a second region or read scale."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Someone ran `DELETE FROM Orders` without a WHERE at 14:02. Azure SQL, PITR retention 7 days. What do you do?",
+      "options": [
+        "Restore the database to 14:01 as a new database, then copy the missing rows back into the live one",
+        "Restore over the live database in place",
+        "Open a support ticket: backups are Microsoft's",
+        "Nothing can be done after a commit"
+      ],
+      "answer": 0,
+      "explain": "PITR always creates a new database (`az sql db restore --dest-name shopdb-restore --time 2026-11-20T14:01:00Z`). Copying rows back keeps everything else that changed after 14:02."
+    },
+    {
+      "type": "learn",
+      "title": "Cosmos DB: the partition key is the design",
+      "body": [
+        "**Azure Cosmos DB** (for NoSQL) stores JSON items in containers, and spreads each container over physical",
+        "partitions by the **partition key** you choose at creation (it cannot be changed later without copying the",
+        "data). All items with one key value form a **logical partition**, capped at **20 GB**.",
+        "",
+        "A good key has **many distinct values**, spreads **writes evenly**, and is in the filter of your most common",
+        "queries, so they hit one partition. For orders: `/customerId` is usually good; `/status` is terrible (five",
+        "values, all today's writes in `new`); `/orderDate` makes today one hot partition. **Hierarchical partition keys**",
+        "(up to three levels, such as `/tenantId` then `/customerId`) help when one tenant is huge.",
+        "",
+        "Cost is **request units (RU)**: a 1 KB point read by id and partition key is 1 RU; queries and writes cost more.",
+        "Throughput is **provisioned** (RU/s, manual or **autoscale** between 10% and 100% of a maximum) or **serverless**",
+        "(pay per RU, for small or spiky workloads). Go over and Cosmos answers **429 Too Many Requests** with a",
+        "`x-ms-retry-after-ms` header. A hot partition throttles even when the container's total RU/s looks unused."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "An order service: 2 million customers, queries are \"orders of customer X\", writes all day. Which partition keys are good?",
+      "buckets": [
+        "Good key",
+        "Bad key"
+      ],
+      "items": [
+        [
+          "`/customerId`",
+          0
+        ],
+        [
+          "`/status`",
+          1
+        ],
+        [
+          "`/orderDate` (the day)",
+          1
+        ],
+        [
+          "`/id` for a pure key-value lookup by order id",
+          0
+        ],
+        [
+          "`/country`",
+          1
+        ]
+      ],
+      "explain": "`/id` spreads perfectly and is right when every read is by id; it is wrong when you query by customer (every such query fans out to all partitions). Few-valued keys like country or status create hot partitions."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each Cosmos DB consistency level to what a reader is guaranteed.",
+      "pairs": [
+        [
+          "Strong",
+          "always the latest committed write"
+        ],
+        [
+          "Bounded staleness",
+          "at most K versions or T seconds behind"
+        ],
+        [
+          "Session (the default)",
+          "your own writes, in order, within your session"
+        ],
+        [
+          "Consistent prefix",
+          "no gaps or reordering, but possibly old"
+        ],
+        [
+          "Eventual",
+          "it will converge, in no promised order"
+        ]
+      ],
+      "explain": "Stronger levels cost more RU per read and latency across regions. Session suits most apps: a user sees their own changes."
+    },
+    {
+      "type": "learn",
+      "title": "Service Bus, Event Hubs or Event Grid?",
+      "body": [
+        "| | Service Bus | Event Hubs | Event Grid |",
+        "|---|---|---|---|",
+        "| Shape | messages (commands), queues and topics | an append-only stream of events | notifications that something happened |",
+        "| Consumers | compete for messages; settle, retry, dead-letter | read by offset, replay, consumer groups | pushed to handlers (webhooks, functions, queues) |",
+        "| Typical | \"process this order\" | telemetry, clickstreams, Kafka clients | \"a blob was created\", \"a resource changed\" |",
+        "",
+        "The **Messaging** topic covers queues, streams, delivery guarantees and dead-letter handling in depth; here, pick",
+        "by shape, and authenticate with managed identities (**Azure Service Bus Data Sender / Receiver**, **Azure Event",
+        "Hubs Data Sender / Receiver**)."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Every time an invoice PDF lands in storage, three different systems must react. Which service delivers the notification?",
+      "options": [
+        "Event Grid (BlobCreated events to several subscribers)",
+        "One Service Bus queue that all three read from",
+        "Event Hubs with a 7-day retention",
+        "Cosmos DB change feed"
+      ],
+      "answer": 0,
+      "explain": "Event Grid fans one event out to many handlers. A single queue would give each message to only one of the three consumers (they compete); a Service Bus topic with three subscriptions would also work if the events must be buffered and retried per consumer."
+    },
+    {
+      "type": "code",
+      "title": "Retry on 429 the way the service asks",
+      "prompt": [
+        "Your repository wrapper calls a throttled data service (Cosmos DB, Storage, Azure SQL under load). Write",
+        "",
+        "`static async Task<T> WithThrottleRetry<T>(Func<Task<T>> call, Func<TimeSpan, Task> delay, int maxAttempts)`",
+        "",
+        "- call `call()`; if it succeeds, return its result;",
+        "- if it throws `ThrottledException` (the tests define it: a 429 with an optional `TimeSpan? RetryAfter`), wait and",
+        "  try again, **up to `maxAttempts` calls in total**, then let the last exception escape;",
+        "- wait **exactly `RetryAfter`** when the service sent one (but never more than **5 seconds**); without it, back",
+        "  off **100 ms, 200 ms, 400 ms, ...** (doubling from the first retry);",
+        "- wait by calling `delay(...)` (the tests pass a fake that records the waits instead of sleeping);",
+        "- any other exception is **not** retried.",
+        "",
+        "Example: two 429s with `RetryAfter` 250 ms, then success: waits `[250 ms, 250 ms]`, returns the value."
+      ],
+      "starter": [
+        "static async Task<T> WithThrottleRetry<T>(Func<Task<T>> call, Func<TimeSpan, Task> delay, int maxAttempts)",
+        "{",
+        "    return await call();",
+        "}"
+      ],
+      "solution": [
+        "static async Task<T> WithThrottleRetry<T>(Func<Task<T>> call, Func<TimeSpan, Task> delay, int maxAttempts)",
+        "{",
+        "    var backoff = TimeSpan.FromMilliseconds(100);",
+        "    for (var attempt = 1; ; attempt++)",
+        "    {",
+        "        try",
+        "        {",
+        "            return await call();",
+        "        }",
+        "        catch (ThrottledException e) when (attempt < maxAttempts)",
+        "        {",
+        "            var wait = e.RetryAfter ?? backoff;",
+        "            if (wait > TimeSpan.FromSeconds(5)) wait = TimeSpan.FromSeconds(5);",
+        "            await delay(wait);",
+        "            backoff *= 2;",
+        "        }",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoWaits = new List<TimeSpan>();",
+        "Func<TimeSpan, Task> dojoRecord = d => { dojoWaits.Add(d); return Task.CompletedTask; };",
+        "var ms = (int x) => TimeSpan.FromMilliseconds(x);",
+        "",
+        "int calls = 0;",
+        "var r = await WithThrottleRetry(async () => { calls++; await Task.Yield(); if (calls < 3) throw new ThrottledException(ms(250)); return \"saved\"; }, dojoRecord, 5);",
+        "Dojo.Eq(\"two 429s, then success: returns the value\", \"saved\", r);",
+        "Dojo.Eq(\"waits exactly what Retry-After said\", new List<TimeSpan> { ms(250), ms(250) }, dojoWaits);",
+        "",
+        "dojoWaits.Clear(); calls = 0;",
+        "var r2 = await WithThrottleRetry(async () => { calls++; await Task.Yield(); if (calls < 4) throw new ThrottledException(null); return 42; }, dojoRecord, 5);",
+        "Dojo.Eq(\"no Retry-After: returns after backing off\", 42, r2);",
+        "Dojo.Eq(\"no Retry-After: backs off 100, 200, 400 ms\", new List<TimeSpan> { ms(100), ms(200), ms(400) }, dojoWaits);",
+        "",
+        "dojoWaits.Clear(); calls = 0;",
+        "await Dojo.ThrowsAsync<ThrottledException>(\"gives up after maxAttempts calls\", async () => await WithThrottleRetry<int>(async () => { calls++; await Task.Yield(); throw new ThrottledException(ms(10)); }, dojoRecord, 3));",
+        "Dojo.Eq(\"maxAttempts 3 means 3 calls in total\", 3, calls);",
+        "Dojo.Eq(\"and 2 waits between them\", 2, dojoWaits.Count);",
+        "",
+        "dojoWaits.Clear(); calls = 0;",
+        "await WithThrottleRetry(async () => { calls++; await Task.Yield(); if (calls < 2) throw new ThrottledException(TimeSpan.FromMinutes(3)); return 1; }, dojoRecord, 5);",
+        "Dojo.Eq(\"never waits more than 5 seconds\", new List<TimeSpan> { TimeSpan.FromSeconds(5) }, dojoWaits);",
+        "",
+        "dojoWaits.Clear(); calls = 0;",
+        "await Dojo.ThrowsAsync<InvalidOperationException>(\"does not retry other errors\", async () => await WithThrottleRetry<int>(async () => { calls++; await Task.Yield(); throw new InvalidOperationException(\"bad request\"); }, dojoRecord, 5));",
+        "Dojo.Eq(\"called once for a non-429 error\", 1, calls);",
+        "",
+        "class ThrottledException(TimeSpan? retryAfter) : Exception(\"429 Too Many Requests\")",
+        "{",
+        "    public TimeSpan? RetryAfter { get; } = retryAfter;",
+        "}"
+      ],
+      "hints": [
+        "A `for` loop with `try { return await call(); }` and a `catch (ThrottledException e) when (attempt < maxAttempts)` filter: on the last attempt the filter is false, so the exception escapes by itself.",
+        "`var wait = e.RetryAfter ?? backoff;` then clamp it to 5 seconds, `await delay(wait);`, and double `backoff`.",
+        "Other exceptions are never caught, so they are never retried."
+      ],
+      "explain": "The service knows how long it needs: `Retry-After` (or `x-ms-retry-after-ms` on Cosmos DB) is better than any guess, and retrying sooner only earns another 429. The Azure SDKs already do this (`CosmosClientOptions.MaxRetryAttemptsOnRateLimitedRequests`, `ClientOptions.Retry`); write your own only around calls the SDK does not cover, and cap the total time so a request does not hang."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "sql-entra",
+      "title": "Build it: SQL without passwords",
+      "prompt": "In the **Azure builder**, switch `sql-shop-prod` to Microsoft Entra-only authentication, let the app sign in with its managed identity, and give it only the database rights it needs.",
+      "explain": "Entra-only refuses every SQL login, so no password can leak. The identity still needs a contained database user (`CREATE USER ... FROM EXTERNAL PROVIDER`) in db_datareader and db_datawriter: Azure RBAC does not reach inside the database."
+    }
+  ]
+}

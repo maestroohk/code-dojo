@@ -1,0 +1,241 @@
+{
+  "title": "Boss: a leaked token and a hot partition",
+  "summary": "Contain a leaked account SAS, fix a Cosmos DB container that throttles at a fifth of its throughput, and replace long-lived links with user delegation SAS in code.",
+  "kind": "boss",
+  "minutes": 30,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Two alerts and a design change",
+      "body": [
+        "Secret scanning found a storage token in a public gist, and the orders API is slow because Cosmos DB answers 429",
+        "while its dashboard shows a quarter of the throughput used. Work from the artefacts in `~/incident`, write the",
+        "commands for the live fix (`dojo-azparse` checks them with the real `az`), fix the Bicep, and change the code so",
+        "it cannot happen again."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Ticket 1: a storage token in a public gist",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/ticket.md`. The URL carries a real **account SAS** (generated with the Azure CLI).",
+        "",
+        "1. Decode what it allows: write its permissions (the `sp` value) to `~/answers/permissions.txt` and its expiry",
+        "   **date** (`YYYY-MM-DD`, from `se`) to `~/answers/expiry.txt`.",
+        "2. Write `~/contain.sh` with the two commands that end it on `stshopdocs` in `rg-shop-prod`: renew the key it",
+        "   was signed with (`az storage account keys renew ... --key primary`: key1 is the primary key), and turn shared",
+        "   key access off for good (`az storage account update ... --allow-shared-key-access false`), which is safe",
+        "   because the apps use their managed identities. `dojo-azparse ~/contain.sh` must accept both."
+      ],
+      "setup": [
+        "boss-leak.sh"
+      ],
+      "checks": [
+        {
+          "name": "the permissions",
+          "cmd": "cat ~/answers/permissions.txt",
+          "expectOutput": "rwdlacup",
+          "fail": "The `sp=` field of the token, as it is (each letter is one permission: read, write, delete, list, add, create, update, process)."
+        },
+        {
+          "name": "the expiry date",
+          "cmd": "cat ~/answers/expiry.txt",
+          "expectOutput": "2027-12-31",
+          "fail": "The `se=` field is URL-encoded (`%3A` is `:`). Write only the date part."
+        },
+        {
+          "name": "az accepts the containment",
+          "cmd": "dojo-azparse ~/contain.sh",
+          "fail": "`dojo-azparse ~/contain.sh` shows which line az rejects."
+        },
+        {
+          "name": "rotate key1, then refuse shared keys",
+          "cmd": "grep -E '^az storage account keys renew' ~/contain.sh | grep -q -- '--key primary' && grep -E '^az storage account update' ~/contain.sh | grep -q -- '--allow-shared-key-access false' && grep -c stshopdocs ~/contain.sh",
+          "expectOutput": "2",
+          "fail": "One `az storage account keys renew -g rg-shop-prod -n stshopdocs --key primary` and one `az storage account update -g rg-shop-prod -n stshopdocs --allow-shared-key-access false`."
+        }
+      ],
+      "hints": [
+        "`grep -o 'https://[^ ]*' ~/incident/ticket.md | tr '&?' '\\n\\n'` puts each field on its own line.",
+        "`... | grep '^sp=' | cut -d= -f2 > ~/answers/permissions.txt`, and for `se` also cut at `T` (or `%3A`) to keep the date.",
+        "`az storage account keys renew -g rg-shop-prod -n stshopdocs --key primary` and `az storage account update -g rg-shop-prod -n stshopdocs --allow-shared-key-access false`."
+      ],
+      "solution": [
+        "grep -o 'https://[^ ]*' ~/incident/ticket.md | tr '&?' '\\n\\n'",
+        "grep -o 'https://[^ ]*' ~/incident/ticket.md | tr '&?' '\\n\\n' | grep '^sp=' | cut -d= -f2 > ~/answers/permissions.txt",
+        "grep -o 'https://[^ ]*' ~/incident/ticket.md | tr '&?' '\\n\\n' | grep '^se=' | cut -d= -f2 | cut -dT -f1 > ~/answers/expiry.txt",
+        "cat > ~/contain.sh <<'EOF'",
+        "az storage account keys renew -g rg-shop-prod -n stshopdocs --key primary",
+        "az storage account update -g rg-shop-prod -n stshopdocs --allow-shared-key-access false",
+        "EOF",
+        "dojo-azparse ~/contain.sh"
+      ],
+      "explain": "Read, write, delete, list on blobs, files, queues and tables until the end of 2027: the whole account. An account SAS cannot be revoked on its own; renewing key1 invalidates every SAS signed with it, and turning shared key access off means no key-signed token can ever work again. Then check the diagnostic logs for what the token did since 18 November."
+    },
+    {
+      "type": "terminal",
+      "title": "Ticket 2: 429s at a quarter of the throughput",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/normalized-ru.json`, `~/incident/throttled-requests.json` and `~/incident/queries.md`.",
+        "",
+        "1. Write the **partition key value** that every throttled request hit to `~/answers/hot-value.txt`.",
+        "2. A partition key cannot be changed in place. In `~/infra/main.bicep`, add a new container `orders-v2` in the",
+        "   same database, partitioned on the key the queries filter on, with **autoscale** up to 4000 RU/s",
+        "   (`options: { autoscaleSettings: { maxThroughput: 4000 } }`). Keep `orders` for now (the data is copied over,",
+        "   then the old container is removed). It must lint clean."
+      ],
+      "setup": [
+        "boss-cosmos.sh"
+      ],
+      "checks": [
+        {
+          "name": "the hot value",
+          "cmd": "cat ~/answers/hot-value.txt",
+          "expectOutput": "new",
+          "fail": "Every 429 in `throttled-requests.json` names the same `partitionKey` value: all new orders share one logical partition."
+        },
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "orders-v2 is partitioned by customer",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers\" and .properties.resource.id == \"orders-v2\") | .properties.resource.partitionKey.paths | join(\",\")'",
+          "expectOutput": "/customerId",
+          "fail": "93% of the queries filter on `customerId`, and it has millions of values: `partitionKey: { paths: [ '/customerId' ], kind: 'Hash' }` on a container with `id: 'orders-v2'`."
+        },
+        {
+          "name": "autoscale to 4000 RU/s, old container kept",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '[.[] | select(.type == \"Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers\")] | (map(.properties.resource.id) | sort | join(\",\")), (.[] | select(.properties.resource.id == \"orders-v2\") | .properties.options.autoscaleSettings.maxThroughput)'",
+          "expectOutput": [
+            "orders,orders-v2",
+            "4000"
+          ],
+          "fail": "Keep `orders`, and give `orders-v2` `options: { autoscaleSettings: { maxThroughput: 4000 } }` (no fixed `throughput`)."
+        }
+      ],
+      "hints": [
+        "`jq -r '.[].partitionKey' ~/incident/throttled-requests.json | sort | uniq -c`",
+        "Copy the `orders` resource block, rename the symbol to `ordersV2`, and change `id`, `name` and `paths`.",
+        "`options: { autoscaleSettings: { maxThroughput: 4000 } }` replaces `options: { throughput: 4000 }` in the new block."
+      ],
+      "solution": [
+        "jq -r '.[].partitionKey' ~/incident/throttled-requests.json | sort | uniq -c",
+        "echo new > ~/answers/hot-value.txt",
+        "cat >> ~/infra/main.bicep <<'EOF'",
+        "",
+        "resource ordersV2 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {",
+        "  parent: db",
+        "  name: 'orders-v2'",
+        "  properties: {",
+        "    resource: {",
+        "      id: 'orders-v2'",
+        "      partitionKey: { paths: [ '/customerId' ], kind: 'Hash' }",
+        "    }",
+        "    options: { autoscaleSettings: { maxThroughput: 4000 } }",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | select(.type | endswith(\"containers\")) | .properties'"
+      ],
+      "explain": "4000 RU/s are split across physical partitions, and every new order went to the one holding `status = \"new\"`: that partition hit 100% while the account used 27%. More RU/s would not have helped much. `/customerId` spreads writes over millions of values and keeps the main query in one partition; the back-office \"all new orders\" view becomes a cross-partition query, or reads the change feed into its own store."
+    },
+    {
+      "type": "code",
+      "framework": "xunit",
+      "title": "Short-lived links signed with an identity",
+      "prompt": [
+        "Replace key-signed links with **user delegation SAS**: signed with a key the app gets *with its managed",
+        "identity* (`BlobServiceClient.GetUserDelegationKeyAsync`), so they work with shared key access off.",
+        "",
+        "Write `public static class InvoiceLinks` with",
+        "`public static Uri ReadLink(BlobClient blob, UserDelegationKey key, DateTimeOffset now)` that returns the",
+        "blob's URL with a SAS that:",
+        "",
+        "- is for **that blob** (`BlobContainerName`, `BlobName`, `Resource = \"b\"`) and **read only**;",
+        "- starts **5 minutes before** `now` (clock skew) and expires **15 minutes after** `now`;",
+        "- is **HTTPS only** (`Protocol = SasProtocol.Https`).",
+        "",
+        "Use `BlobSasBuilder`, `ToSasQueryParameters(key, blob.AccountName)` and `BlobUriBuilder`. The tests use the real",
+        "`Azure.Storage.Blobs` library and read the query string you produce."
+      ],
+      "starter": [
+        "using Azure.Storage.Blobs;",
+        "using Azure.Storage.Blobs.Models;",
+        "using Azure.Storage.Sas;",
+        "",
+        "public static class InvoiceLinks",
+        "{",
+        "    public static Uri ReadLink(BlobClient blob, UserDelegationKey key, DateTimeOffset now)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Azure.Storage.Blobs;",
+        "using Azure.Storage.Blobs.Models;",
+        "using Azure.Storage.Sas;",
+        "",
+        "public static class InvoiceLinks",
+        "{",
+        "    public static Uri ReadLink(BlobClient blob, UserDelegationKey key, DateTimeOffset now)",
+        "    {",
+        "        var sas = new BlobSasBuilder",
+        "        {",
+        "            BlobContainerName = blob.BlobContainerName,",
+        "            BlobName = blob.Name,",
+        "            Resource = \"b\",",
+        "            StartsOn = now.AddMinutes(-5),",
+        "            ExpiresOn = now.AddMinutes(15),",
+        "            Protocol = SasProtocol.Https,",
+        "        };",
+        "        sas.SetPermissions(BlobSasPermissions.Read);",
+        "        return new BlobUriBuilder(blob.Uri) { Sas = sas.ToSasQueryParameters(key, blob.AccountName) }.ToUri();",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "",
+        "public class InvoiceLinksTests",
+        "{",
+        "    static readonly System.DateTimeOffset Now = new(2026, 11, 20, 10, 0, 0, System.TimeSpan.Zero);",
+        "",
+        "    static System.Collections.Generic.Dictionary<string, string> Query()",
+        "    {",
+        "        var blob = new Azure.Storage.Blobs.BlobClient(new System.Uri(\"https://stshopdocs.blob.core.windows.net/invoices/2026/inv-0042.pdf\"));",
+        "        var key = Azure.Storage.Blobs.Models.BlobsModelFactory.UserDelegationKey(\"11111111-2222-3333-4444-555555555555\", \"00000000-0000-0000-0000-000000000000\",",
+        "            Now.AddMinutes(-10), Now.AddHours(1), \"b\", \"2025-01-05\", System.Convert.ToBase64String(new byte[32]));",
+        "        var uri = InvoiceLinks.ReadLink(blob, key, Now);",
+        "        Assert.Equal(\"https://stshopdocs.blob.core.windows.net/invoices/2026/inv-0042.pdf\", uri.GetLeftPart(System.UriPartial.Path));",
+        "        var q = new System.Collections.Generic.Dictionary<string, string>();",
+        "        foreach (var part in uri.Query.TrimStart('?').Split('&', System.StringSplitOptions.RemoveEmptyEntries))",
+        "        {",
+        "            var kv = part.Split('=', 2);",
+        "            q[kv[0]] = System.Uri.UnescapeDataString(kv.Length > 1 ? kv[1] : \"\");",
+        "        }",
+        "        return q;",
+        "    }",
+        "",
+        "    [Fact] public void Read_only() => Assert.Equal(\"r\", Query()[\"sp\"]);",
+        "    [Fact] public void For_one_blob() => Assert.Equal(\"b\", Query()[\"sr\"]);",
+        "    [Fact] public void Https_only() => Assert.Equal(\"https\", Query()[\"spr\"]);",
+        "    [Fact] public void Expires_15_minutes_from_now() => Assert.Equal(\"2026-11-20T10:15:00Z\", Query()[\"se\"]);",
+        "    [Fact] public void Starts_5_minutes_early_for_clock_skew() => Assert.Equal(\"2026-11-20T09:55:00Z\", Query()[\"st\"]);",
+        "    [Fact] public void Signed_with_the_user_delegation_key() { var q = Query(); Assert.Equal(\"11111111-2222-3333-4444-555555555555\", q[\"skoid\"]); Assert.False(string.IsNullOrEmpty(q[\"sig\"])); }",
+        "}"
+      ],
+      "hints": [
+        "`new BlobSasBuilder { BlobContainerName = blob.BlobContainerName, BlobName = blob.Name, Resource = \"b\", StartsOn = ..., ExpiresOn = ..., Protocol = SasProtocol.Https }`",
+        "`sas.SetPermissions(BlobSasPermissions.Read);`",
+        "`new BlobUriBuilder(blob.Uri) { Sas = sas.ToSasQueryParameters(key, blob.AccountName) }.ToUri()`"
+      ],
+      "explain": "The `skoid`/`sktid` fields name the identity that requested the key: the link is traceable, it can be revoked by revoking user delegation keys (`az storage account revoke-delegation-keys`), it cannot outlive the 7-day key, and it works with `allowSharedKeyAccess: false`. In the app, get the key once per hour or so with `GetUserDelegationKeyAsync` and reuse it."
+    }
+  ]
+}

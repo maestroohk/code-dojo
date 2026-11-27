@@ -1,0 +1,294 @@
+{
+  "title": "Container Apps and Functions",
+  "summary": "Container Apps environments, revisions, traffic splitting and KEDA scale rules; Functions triggers and bindings on the isolated worker; the Flex Consumption plan.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Container Apps: Kubernetes without the cluster",
+      "body": [
+        "**Azure Container Apps** runs your containers on a Kubernetes cluster that Microsoft operates. You never see",
+        "nodes or `kubectl`; you get the parts most apps need:",
+        "",
+        "- an **environment** (`Microsoft.App/managedEnvironments`): the shared boundary, one VNet and one Log Analytics",
+        "  workspace, for a group of apps that talk to each other by name;",
+        "- **revisions**: every change to the template (image, env vars, scale) creates an immutable revision. In",
+        "  `Single` mode the new one replaces the old; in `Multiple` mode several stay active and `ingress.traffic` splits",
+        "  requests between them (`90` / `10` for a canary);",
+        "- **scale rules** powered by **KEDA**: HTTP concurrency, a Service Bus queue's length, a cron, CPU, and dozens",
+        "  more. `minReplicas: 0` scales to zero when idle (you pay nothing for it) at the price of a **cold start**;",
+        "- **Dapr** as an option (service invocation, pub/sub and state behind a sidecar) and **jobs** for run-to-completion",
+        "  work (scheduled, manual, or event-driven).",
+        "",
+        "Plans: the **Consumption** profile bills per second of vCPU and memory used; **dedicated workload profiles** give",
+        "reserved machines (GPU too) in the same environment."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The shop's API on Container Apps has `minReplicas: 0`. The first customer every morning waits about 8 seconds. What is the usual fix?",
+      "options": [
+        "`minReplicas: 1` for the API, so one replica is always warm; keep scale-to-zero for background workers",
+        "A bigger CPU per replica",
+        "Set `maxReplicas` to 30",
+        "Switch the revision mode to Multiple"
+      ],
+      "answer": 0,
+      "explain": "Scale to zero is great for queue workers and internal tools, where a delay does not matter. User-facing APIs usually keep at least one replica (and two or more across zones for production)."
+    },
+    {
+      "type": "learn",
+      "title": "Scale rules in Bicep",
+      "body": [
+        "```bicep",
+        "scale: {",
+        "  minReplicas: 1",
+        "  maxReplicas: 10",
+        "  rules: [",
+        "    { name: 'http', http: { metadata: { concurrentRequests: '50' } } }        // a replica per 50 requests in flight",
+        "  ]",
+        "}",
+        "```",
+        "",
+        "```bicep",
+        "rules: [",
+        "  {",
+        "    name: 'orders-queue'",
+        "    custom: {",
+        "      type: 'azure-servicebus'                 // a KEDA scaler",
+        "      metadata: { namespace: 'sb-shop-prod', queueName: 'orders', messageCount: '20' }",
+        "      identity: 'system'                       // KEDA reads the queue length as the app's managed identity",
+        "    }",
+        "  }",
+        "]",
+        "```",
+        "",
+        "Metadata values are **strings**, even numbers. Older templates give the scaler a connection string through",
+        "`auth: [ { secretRef: ..., triggerParameter: 'connection' } ]`: that is a full Service Bus key stored in the app.",
+        "With `identity` (`'system'` or a user-assigned identity's resource id), the app's identity needs a role that can",
+        "read the queue, such as **Azure Service Bus Data Receiver** on the namespace."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Scale the worker on its Service Bus queue, with its managed identity.",
+      "code": [
+        "rules: [",
+        "  {",
+        "    name: 'orders-queue'",
+        "    custom: {",
+        "      type: '__1__'",
+        "      metadata: { namespace: 'sb-shop-prod', queueName: 'orders', messageCount: '__2__' }",
+        "      __3__: 'system'",
+        "    }",
+        "  }",
+        "]"
+      ],
+      "blanks": [
+        "azure-servicebus",
+        "20",
+        "identity"
+      ],
+      "bank": [
+        "servicebus-queue",
+        "auth",
+        "secretRef"
+      ],
+      "explain": "`messageCount` is the target per replica: 200 waiting messages and a target of 20 ask for 10 replicas (capped by `maxReplicas`)."
+    },
+    {
+      "type": "learn",
+      "title": "Functions: triggers, bindings and the isolated worker",
+      "body": [
+        "**Azure Functions** runs code when something happens. A **trigger** starts a function (an HTTP request, a",
+        "queue message, a timer, a blob, an Event Grid event); **bindings** read or write other services without",
+        "client code. For .NET, the **isolated worker model** is the one to use: your functions run in their own process",
+        "with your own .NET version and normal dependency injection and middleware. The old **in-process model reached end",
+        "of support on 10 November 2026**; migrate any app still on it.",
+        "",
+        "```csharp",
+        "public class OrderFunctions(ILogger<OrderFunctions> log)",
+        "{",
+        "    [Function(\"ProcessOrder\")]",
+        "    [BlobOutput(\"receipts/{OrderId}.json\", Connection = \"Receipts\")]",
+        "    public Receipt Run([ServiceBusTrigger(\"orders\", Connection = \"ServiceBus\")] Order order)",
+        "    {",
+        "        log.LogInformation(\"Order {OrderId}\", order.OrderId);",
+        "        return new Receipt(order.OrderId, order.Total);",
+        "    }",
+        "}",
+        "```",
+        "",
+        "With identity-based connections, `ServiceBus__fullyQualifiedNamespace = sb-shop-prod.servicebus.windows.net` in",
+        "app settings replaces a connection string.",
+        "",
+        "**Plans.** **Flex Consumption** is the serverless plan to choose now: Linux only, scales per function up to 1,000",
+        "instances, VNet integration, optional **always-ready** instances to avoid cold starts, billed per execution and",
+        "per GB-second. The old **Linux Consumption** plan retires on 30 September 2028. **Premium** (EP1-EP3) keeps",
+        "pre-warmed instances; a **Dedicated** App Service plan runs functions next to your web apps."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each event to its trigger.",
+      "pairs": [
+        [
+          "Every night at 02:00",
+          "`[TimerTrigger(\"0 0 2 * * *\")]`"
+        ],
+        [
+          "A message lands in the `orders` queue",
+          "`[ServiceBusTrigger(\"orders\")]`"
+        ],
+        [
+          "A webhook call from the payment provider",
+          "`[HttpTrigger(AuthorizationLevel.Function, \"post\")]`"
+        ],
+        [
+          "A file is uploaded to the `imports` container",
+          "`[BlobTrigger(\"imports/{name}\")]`"
+        ]
+      ],
+      "explain": "Timer schedules have six fields (seconds first) in NCRONTAB format. For blob events at scale, an Event Grid based blob trigger is faster and cheaper than polling."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A team moves its order processor from Linux Consumption to **Flex Consumption**. Which change does Flex need?",
+      "options": [
+        "Runtime and scale settings move into `functionAppConfig` (and `FUNCTIONS_WORKER_RUNTIME` no longer goes in app settings)",
+        "It must switch back to the in-process model",
+        "It needs a Windows plan",
+        "It must use a connection string for its storage account"
+      ],
+      "answer": 0,
+      "explain": "On Flex, `properties.functionAppConfig` holds the runtime (`dotnet-isolated`, `10.0`), the deployment storage (which can use the app's managed identity) and `scaleAndConcurrency` (maximum instances, instance memory, always-ready). `az functionapp flex-migration` helps find and move eligible apps."
+    },
+    {
+      "type": "terminal",
+      "title": "Fix the scaling of two container apps",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/main.bicep` runs the shop's API and order worker on Container Apps. Two problems: the API scales to",
+        "zero and never beyond one replica (slow mornings, timeouts at peak), and the worker's scale rule reads the",
+        "queue with a **Service Bus connection string** kept as an app secret.",
+        "",
+        "1. API: `minReplicas: 1`, `maxReplicas: 10`, and an `http` scale rule with `concurrentRequests: '50'`.",
+        "2. Worker: give it a system-assigned identity (`identity: { type: 'SystemAssigned' }`, beside `properties`),",
+        "   make its `azure-servicebus` rule use `identity: 'system'` instead of `auth`, set `messageCount: '20'`, and",
+        "   remove the `sb-connection` secret and the now-unused `serviceBusConnection` parameter. Keep scale to zero for",
+        "   the worker.",
+        "",
+        "It must lint clean (`dojo-lint ~/infra/main.bicep`)."
+      ],
+      "setup": [
+        "containerapps.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix (an unused parameter is a warning too)."
+        },
+        {
+          "name": "the API keeps a replica and scales on HTTP",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"ca-shop-api\") | .properties.template.scale | \"\\(.minReplicas) \\(.maxReplicas) \\(.rules[]? | select(.http) | .http.metadata.concurrentRequests)\"'",
+          "expectOutput": "1 10 50",
+          "fail": "On `ca-shop-api`: `scale: { minReplicas: 1, maxReplicas: 10, rules: [ { name: 'http', http: { metadata: { concurrentRequests: '50' } } } ] }`."
+        },
+        {
+          "name": "the worker reads the queue as itself",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"ca-shop-worker\") | [.identity.type, (.properties.template.scale.rules[0].custom | .type, .identity, .metadata.messageCount, (has(\"auth\") | tostring))] | join(\" \")'",
+          "expectOutput": "SystemAssigned azure-servicebus system 20 false",
+          "fail": "On `ca-shop-worker`: a SystemAssigned identity, and in the rule's `custom`: `identity: 'system'`, `messageCount: '20'`, no `auth`."
+        },
+        {
+          "name": "no Service Bus secret is left",
+          "cmd": "test -z \"$(dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"ca-shop-worker\") | .properties.configuration.secrets[]?.name')\" && ! grep -q serviceBusConnection ~/infra/main.bicep",
+          "fail": "Remove the `secrets` entry `sb-connection` from the worker and the `serviceBusConnection` parameter."
+        },
+        {
+          "name": "the worker still scales to zero",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"ca-shop-worker\") | .properties.template.scale.minReplicas'",
+          "expectOutput": "0",
+          "fail": "Keep `minReplicas: 0` on the worker: a queue processor does not need a warm replica overnight."
+        }
+      ],
+      "hints": [
+        "The API's `scale` becomes `{ minReplicas: 1, maxReplicas: 10, rules: [ { name: 'http', http: { metadata: { concurrentRequests: '50' } } } ] }`.",
+        "On the worker, replace the `auth: [...]` line with `identity: 'system'`, and add `identity: { type: 'SystemAssigned' }` at the resource level (beside `location`).",
+        "Delete `secrets: [...]` from the worker's `configuration` and the `@secure() param serviceBusConnection string` lines at the top."
+      ],
+      "solution": [
+        "cat > ~/infra/main.bicep <<'EOF'",
+        "param location string = resourceGroup().location",
+        "",
+        "resource env 'Microsoft.App/managedEnvironments@2025-01-01' = {",
+        "  name: 'cae-shop-prod'",
+        "  location: location",
+        "  properties: {",
+        "    workloadProfiles: [ { name: 'Consumption', workloadProfileType: 'Consumption' } ]",
+        "  }",
+        "}",
+        "",
+        "resource api 'Microsoft.App/containerApps@2025-01-01' = {",
+        "  name: 'ca-shop-api'",
+        "  location: location",
+        "  properties: {",
+        "    environmentId: env.id",
+        "    workloadProfileName: 'Consumption'",
+        "    configuration: {",
+        "      activeRevisionsMode: 'Single'",
+        "      ingress: { external: true, targetPort: 8080 }",
+        "    }",
+        "    template: {",
+        "      containers: [",
+        "        { name: 'api', image: 'crshop.azurecr.io/shop-api:1.4.2', resources: { cpu: json('0.5'), memory: '1Gi' } }",
+        "      ]",
+        "      scale: {",
+        "        minReplicas: 1",
+        "        maxReplicas: 10",
+        "        rules: [ { name: 'http', http: { metadata: { concurrentRequests: '50' } } } ]",
+        "      }",
+        "    }",
+        "  }",
+        "}",
+        "",
+        "resource worker 'Microsoft.App/containerApps@2025-01-01' = {",
+        "  name: 'ca-shop-worker'",
+        "  location: location",
+        "  identity: { type: 'SystemAssigned' }",
+        "  properties: {",
+        "    environmentId: env.id",
+        "    workloadProfileName: 'Consumption'",
+        "    configuration: {",
+        "      activeRevisionsMode: 'Single'",
+        "    }",
+        "    template: {",
+        "      containers: [",
+        "        { name: 'worker', image: 'crshop.azurecr.io/shop-worker:1.4.2', resources: { cpu: json('0.5'), memory: '1Gi' } }",
+        "      ]",
+        "      scale: {",
+        "        minReplicas: 0",
+        "        maxReplicas: 5",
+        "        rules: [",
+        "          {",
+        "            name: 'orders-queue'",
+        "            custom: {",
+        "              type: 'azure-servicebus'",
+        "              metadata: { namespace: 'sb-shop-prod', queueName: 'orders', messageCount: '20' }",
+        "              identity: 'system'",
+        "            }",
+        "          }",
+        "        ]",
+        "      }",
+        "    }",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | select(.type == \"Microsoft.App/containerApps\") | {name, scale: .properties.template.scale}'"
+      ],
+      "explain": "Two habits: user-facing apps keep warm replicas and scale on load; background workers scale on their backlog and may sleep at zero. And the scaler should authenticate like the app does, with its identity, plus a Service Bus Data Receiver role on the namespace (a role assignment the next module writes)."
+    }
+  ]
+}

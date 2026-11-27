@@ -1,0 +1,261 @@
+{
+  "title": "Boss: the Key Vault reference that stopped resolving",
+  "summary": "After an identity change the payment key reaches the app as literal text. Diagnose it from the CLI output, fix it live and in Bicep, and make the app refuse to start with an unresolved reference.",
+  "kind": "boss",
+  "minutes": 28,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "\"Payments fail with 401 since yesterday\"",
+      "body": [
+        "Since the platform team moved `app-shop-api` to a user-assigned identity, every payment fails: the payment",
+        "provider answers 401, and its logs show the shop sending the API key `@Microsoft.KeyVault(SecretUri=...)`.",
+        "Everything the team could collect is in `~/incident`: the app settings, the reference status from the",
+        "`configreferences` API, the app's identity and the vault's role assignments. Read them before you change",
+        "anything: there is more than one fault."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Diagnose, and fix the live app",
+      "image": "azure",
+      "prompt": [
+        "1. Write the reference's current **status** to `~/answers/status.txt`.",
+        "2. Fixing only that would not be enough. Write the status the reference would show **next** (once the",
+        "   platform can use `id-shop-api`, with the roles the vault has today) to `~/answers/next-status.txt`.",
+        "3. Write `~/fix.sh` with three commands, using the exact ids from the JSON files:",
+        "   - give `id-shop-api` (by its **principal id**) **Key Vault Secrets User** on the vault",
+        "     (`az role assignment create --assignee-object-id ... --assignee-principal-type ServicePrincipal --role",
+        "     \"Key Vault Secrets User\" --scope <vault id>`);",
+        "   - point the app's `keyVaultReferenceIdentity` at the identity's **resource id**",
+        "     (`az resource update --ids <app id> --set properties.keyVaultReferenceIdentity=<identity id>`; the app id is",
+        "     the vault id with `Microsoft.KeyVault/vaults/kv-shop-prod` replaced by `Microsoft.Web/sites/app-shop-api`);",
+        "   - delete the **orphaned** assignment of the old system-assigned identity (`az role assignment delete --ids ...`).",
+        "",
+        "`dojo-azparse ~/fix.sh` must accept every line."
+      ],
+      "setup": [
+        "boss-ref.sh"
+      ],
+      "checks": [
+        {
+          "name": "the current status",
+          "cmd": "cat ~/answers/status.txt",
+          "expectOutput": "MSINotEnabled",
+          "fail": "`jq -r '.value[0].properties.status' ~/incident/configreferences.json`"
+        },
+        {
+          "name": "the next fault",
+          "cmd": "cat ~/answers/next-status.txt",
+          "expectOutput": "AccessToKeyVaultDenied",
+          "fail": "Look at the role `id-shop-api` has on the vault in `role-assignments.json`: does it allow reading secret values?"
+        },
+        {
+          "name": "az accepts the fix",
+          "cmd": "dojo-azparse ~/fix.sh",
+          "fail": "`dojo-azparse ~/fix.sh` shows which line az rejects."
+        },
+        {
+          "name": "the right ids in the right places",
+          "cmd": "python3 /opt/dojo/files/check.py fix",
+          "expectOutput": "ok",
+          "fail": "Principal id for the role, resource id for keyVaultReferenceIdentity, the vault as the scope, and the orphan's assignment id."
+        }
+      ],
+      "hints": [
+        "`jq . ~/incident/configreferences.json` says why; `jq '.[] | {roleDefinitionName, principalName, principalId}' ~/incident/role-assignments.json` shows who has what.",
+        "Key Vault Reader sees the vault's metadata, not secret values: the next status is the one for \"no access\".",
+        "`jq -r '.userAssignedIdentities | to_entries[0] | .key, .value.principalId' ~/incident/identity.json` gives the identity's resource id and principal id."
+      ],
+      "solution": [
+        "jq -r '.value[0].properties.status' ~/incident/configreferences.json > ~/answers/status.txt",
+        "jq '.[] | {roleDefinitionName, principalName, principalId}' ~/incident/role-assignments.json",
+        "echo AccessToKeyVaultDenied > ~/answers/next-status.txt",
+        "uami=$(jq -r '.userAssignedIdentities | keys[0]' ~/incident/identity.json)",
+        "pid=$(jq -r '.userAssignedIdentities[].principalId' ~/incident/identity.json)",
+        "vault=$(jq -r '.[0].scope' ~/incident/role-assignments.json)",
+        "orphan=$(jq -r '.[] | select(.principalName == \"\") | .id' ~/incident/role-assignments.json)",
+        "app=$(echo \"$vault\" | sed 's#Microsoft.KeyVault/vaults/kv-shop-prod#Microsoft.Web/sites/app-shop-api#')",
+        "echo \"az role assignment create --assignee-object-id $pid --assignee-principal-type ServicePrincipal --role \\\"Key Vault Secrets User\\\" --scope $vault\" > ~/fix.sh",
+        "echo \"az resource update --ids $app --set properties.keyVaultReferenceIdentity=$uami\" >> ~/fix.sh",
+        "echo \"az role assignment delete --ids $orphan\" >> ~/fix.sh",
+        "cat ~/fix.sh",
+        "dojo-azparse ~/fix.sh"
+      ],
+      "explain": "Two faults hid behind one symptom. MSINotEnabled: references default to the system-assigned identity, which was removed. Behind it, AccessToKeyVaultDenied: the new identity only had Key Vault Reader, which shows that a secret exists but never its value. `--assignee-object-id` with `--assignee-principal-type` avoids a lookup in Entra ID (and works for a brand-new identity). Then restart the app or wait for the platform's refresh, and check the status says Resolved."
+    },
+    {
+      "type": "terminal",
+      "title": "Fix it in the Bicep, so the next deployment does not undo it",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/main.bicep` deploys the app, its identity and its vault access, and has both faults. Fix it:",
+        "",
+        "1. the site's `properties.keyVaultReferenceIdentity` is the identity's resource id (`apiId.id`);",
+        "2. the role assignment grants **Key Vault Secrets User** (`4633458b-17de-408a-b874-0445c86b69e6`) instead of",
+        "   Key Vault Reader, still at the vault, still named with `guid(...)` over the role it grants.",
+        "",
+        "It must lint clean."
+      ],
+      "setup": [
+        "boss-ref.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix (a variable you no longer use is a warning)."
+        },
+        {
+          "name": "references use the user-assigned identity",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Web/sites\") | .properties.keyVaultReferenceIdentity'",
+          "expectMatch": "userAssignedIdentities.*id-shop-api",
+          "fail": "Add `keyVaultReferenceIdentity: apiId.id` to the site's `properties` (beside `serverFarmId`)."
+        },
+        {
+          "name": "the identity can read secret values, at the vault",
+          "cmd": "python3 /opt/dojo/files/roles.py ~/infra/main.bicep | cut -d' ' -f1-4",
+          "expectOutput": "4633458b-17de-408a-b874-0445c86b69e6 ServicePrincipal vault identity",
+          "fail": "One assignment of Key Vault Secrets User (`4633458b-17de-408a-b874-0445c86b69e6`) to `apiId.properties.principalId`, `scope: kv`, and no Reader. `python3 /opt/dojo/files/roles.py ~/infra/main.bicep` shows what yours compile to."
+        },
+        {
+          "name": "named by the role it grants",
+          "cmd": "python3 /opt/dojo/files/roles.py ~/infra/main.bicep | cut -d' ' -f1,5",
+          "expectOutput": "4633458b-17de-408a-b874-0445c86b69e6 named-by-role",
+          "fail": "Name it `guid(kv.id, apiId.id, <the Secrets User role id>)`, so a new role gives a new assignment."
+        }
+      ],
+      "hints": [
+        "Rename the variable too: `var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'`, and use it in `name` and `roleDefinitionId`.",
+        "`sed -i \"s/var vaultReader = '21090545-7ca7-4776-b22c-e363652d74d2'/var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'/; s/vaultReader/secretsUser/g\" ~/infra/main.bicep`",
+        "`sed -i 's/    serverFarmId: plan.id/    serverFarmId: plan.id\\n    keyVaultReferenceIdentity: apiId.id/' ~/infra/main.bicep`"
+      ],
+      "solution": [
+        "sed -i \"s/var vaultReader = '21090545-7ca7-4776-b22c-e363652d74d2'/var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'/; s/vaultReader/secretsUser/g\" ~/infra/main.bicep",
+        "sed -i 's/    serverFarmId: plan.id/    serverFarmId: plan.id\\n    keyVaultReferenceIdentity: apiId.id/' ~/infra/main.bicep",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | select(.type == \"Microsoft.Web/sites\") | .properties.keyVaultReferenceIdentity'"
+      ],
+      "explain": "Role assignments cannot be updated in place: changing the role means a new assignment (and with `guid()` over the role id, a new name), and the old Reader assignment is removed when nothing declares it any more (or with a deployment stack). Putting the role id in the name is what makes that clean."
+    },
+    {
+      "type": "code",
+      "framework": "xunit+web",
+      "title": "Refuse to start with an unresolved reference",
+      "prompt": [
+        "The outage lasted a day because the app started happily with a garbage key. Make it fail fast.",
+        "",
+        "Write `public sealed class PaymentsOptions { public string ApiKey { get; set; } = \"\"; }` and",
+        "`public static class PaymentsSetup` with",
+        "`public static IServiceCollection AddPayments(this IServiceCollection services, IConfiguration config)` that binds",
+        "`PaymentsOptions` to the `Payments` section and **validates on start**:",
+        "",
+        "- `ApiKey` must not be empty: message `Payments:ApiKey is missing.`;",
+        "- `ApiKey` must not start with `@Microsoft.KeyVault(`: message",
+        "  `Payments:ApiKey is an unresolved Key Vault reference: check its status in the app's Environment variables.`",
+        "",
+        "Use `AddOptions<PaymentsOptions>().Bind(...)`, `.Validate(..., message)` and `.ValidateOnStart()`. The tests",
+        "build a service provider with in-memory configuration and read `IOptions<PaymentsOptions>`. Add",
+        "`using Microsoft.Extensions.Configuration;`, `using Microsoft.Extensions.DependencyInjection;`."
+      ],
+      "starter": [
+        "using Microsoft.Extensions.Configuration;",
+        "using Microsoft.Extensions.DependencyInjection;",
+        "",
+        "public sealed class PaymentsOptions",
+        "{",
+        "    public string ApiKey { get; set; } = \"\";",
+        "}",
+        "",
+        "public static class PaymentsSetup",
+        "{",
+        "    public static IServiceCollection AddPayments(this IServiceCollection services, IConfiguration config)",
+        "    {",
+        "        services.Configure<PaymentsOptions>(config.GetSection(\"Payments\"));",
+        "        return services;",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Microsoft.Extensions.Configuration;",
+        "using Microsoft.Extensions.DependencyInjection;",
+        "",
+        "public sealed class PaymentsOptions",
+        "{",
+        "    public string ApiKey { get; set; } = \"\";",
+        "}",
+        "",
+        "public static class PaymentsSetup",
+        "{",
+        "    public static IServiceCollection AddPayments(this IServiceCollection services, IConfiguration config)",
+        "    {",
+        "        services.AddOptions<PaymentsOptions>()",
+        "            .Bind(config.GetSection(\"Payments\"))",
+        "            .Validate(o => !string.IsNullOrWhiteSpace(o.ApiKey), \"Payments:ApiKey is missing.\")",
+        "            .Validate(o => !o.ApiKey.StartsWith(\"@Microsoft.KeyVault(\", StringComparison.OrdinalIgnoreCase),",
+        "                \"Payments:ApiKey is an unresolved Key Vault reference: check its status in the app's Environment variables.\")",
+        "            .ValidateOnStart();",
+        "        return services;",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "",
+        "public class PaymentsSetupTests",
+        "{",
+        "    static System.IServiceProvider Make(string? key)",
+        "    {",
+        "        var values = new System.Collections.Generic.Dictionary<string, string?>();",
+        "        if (key is not null) values[\"Payments:ApiKey\"] = key;",
+        "        var config = new Microsoft.Extensions.Configuration.ConfigurationBuilder().AddInMemoryCollection(values).Build();",
+        "        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();",
+        "        services.AddPayments(config);",
+        "        return Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services);",
+        "    }",
+        "",
+        "    static PaymentsOptions Read(System.IServiceProvider sp) => Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<Microsoft.Extensions.Options.IOptions<PaymentsOptions>>(sp).Value;",
+        "",
+        "    [Fact] public void A_resolved_key_is_bound() => Assert.Equal(\"pk_live_example\", Read(Make(\"pk_live_example\")).ApiKey);",
+        "",
+        "    [Fact]",
+        "    public void An_unresolved_reference_is_refused()",
+        "    {",
+        "        var e = Assert.Throws<Microsoft.Extensions.Options.OptionsValidationException>(() => Read(Make(\"@Microsoft.KeyVault(SecretUri=https://kv-shop-prod.vault.azure.net/secrets/PaymentsApiKey/)\")));",
+        "        Assert.Contains(\"Payments:ApiKey is an unresolved Key Vault reference: check its status in the app's Environment variables.\", e.Failures);",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public void A_missing_key_is_refused()",
+        "    {",
+        "        var e = Assert.Throws<Microsoft.Extensions.Options.OptionsValidationException>(() => Read(Make(null)));",
+        "        Assert.Contains(\"Payments:ApiKey is missing.\", e.Failures);",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public void Validation_runs_at_start_up()",
+        "    {",
+        "        var sp = Make(\"@Microsoft.KeyVault(SecretUri=https://kv-shop-prod.vault.azure.net/secrets/PaymentsApiKey/)\");",
+        "        var validators = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetServices<Microsoft.Extensions.Options.IStartupValidator>(sp);",
+        "        Assert.NotEmpty(validators);",
+        "        Assert.Throws<Microsoft.Extensions.Options.OptionsValidationException>(() => { foreach (var v in validators) v.Validate(); });",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "`services.AddOptions<PaymentsOptions>().Bind(config.GetSection(\"Payments\"))` replaces `Configure`.",
+        "Chain one `.Validate(o => ..., \"message\")` per rule; the message is what operators read in the start-up error.",
+        "End with `.ValidateOnStart()`, so the host stops before serving a single request."
+      ],
+      "explain": "With `ValidateOnStart` the deployment fails visibly (the new instances never become healthy, a slot swap aborts at warm-up) instead of the app running for a day with a garbage key. The same check catches a missing setting after a slot swap."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "one-identity",
+      "title": "Build it: one identity for two apps",
+      "prompt": "In the **Azure builder**, give the web app and the order worker one shared user-assigned identity with a single role assignment on the vault, and tell each app which identity to use.",
+      "explain": "A user-assigned identity can be granted before any app exists, survives rebuilds, and is one assignment to review. Each app must be told its client id (`AZURE_CLIENT_ID`), and for Key Vault references its resource id (`keyVaultReferenceIdentity`)."
+    }
+  ]
+}
