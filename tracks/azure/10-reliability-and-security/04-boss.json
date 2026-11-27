@@ -1,0 +1,172 @@
+{
+  "title": "Boss: the production readiness review",
+  "summary": "Defender for Cloud recommendations, policy compliance and the Bicep as deployed: triage the findings, close the resilience gaps in code, and write the remediation, the exemption and the Defender plan as az commands.",
+  "kind": "boss",
+  "minutes": 25,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Before the shop goes multi-country",
+      "body": [
+        "The shop is about to launch in three more countries, and the architecture board wants a production readiness",
+        "review first. You have what a reviewer really gets:",
+        "",
+        "- `~/review/recommendations.json`: Defender for Cloud's assessments (`az security assessment list -o json`);",
+        "- `~/review/compliance.json`: the non-compliant policy states (`az policy state list --filter \"complianceState eq",
+        "  'NonCompliant'\" -o json`);",
+        "- `~/infra/main.bicep`: rg-shop-prod's template as deployed.",
+        "",
+        "Triage from the data, fix the template, and write the commands for what cannot live in this template. As before,",
+        "`dojo-arm`, `dojo-lint` and `dojo-azparse` check your work with the real Bicep and az."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Triage the findings",
+      "image": "azure",
+      "prompt": [
+        "1. `~/answers/high.txt`: the **names** of the resources with at least one **High** severity recommendation that",
+        "   is `Unhealthy` (the last segment of `resourceDetails.Id`), unique, sorted.",
+        "2. `~/answers/top-assignment.txt`: the policy assignment with the most non-compliant resources.",
+        "3. `~/answers/remediable.txt`: the assignment(s) whose non-compliant resources a **remediation task** can fix,",
+        "   sorted (remediation works for `modify` and `deployIfNotExists` effects: see `policyDefinitionAction`)."
+      ],
+      "setup": [
+        "boss-review.sh"
+      ],
+      "checks": [
+        {
+          "name": "the resources with high-severity findings",
+          "cmd": "diff <(printf '%s\\n' sql-shop-prod vm-shop-jumpbox) ~/answers/high.txt",
+          "fail": "Select `metadata.severity == \"High\"` and `status.code == \"Unhealthy\"`, take `resourceDetails.Id | split(\"/\") | last`, then `sort -u`."
+        },
+        {
+          "name": "the noisiest assignment",
+          "cmd": "cat ~/answers/top-assignment.txt",
+          "expectOutput": "inherit-costcenter-tag",
+          "fail": "Count states per `policyAssignmentName` (`jq 'group_by(.policyAssignmentName) | map({a: .[0].policyAssignmentName, n: length})'`)."
+        },
+        {
+          "name": "what a remediation task can fix",
+          "cmd": "cat ~/answers/remediable.txt",
+          "expectOutput": "inherit-costcenter-tag",
+          "fail": "Only assignments whose `policyDefinitionAction` is `modify` or `deployifnotexists` can be remediated; `audit` ones only report."
+        }
+      ],
+      "hints": [
+        "`jq '.[0]' ~/review/recommendations.json` and `jq '.[0]' ~/review/compliance.json` show the fields.",
+        "`jq -r '.[] | select(.metadata.severity == \"High\" and .status.code == \"Unhealthy\") | .resourceDetails.Id | split(\"/\") | last' ~/review/recommendations.json | sort -u`",
+        "`jq -r '[.[] | select(.policyDefinitionAction == \"modify\" or .policyDefinitionAction == \"deployifnotexists\") | .policyAssignmentName] | unique[]' ~/review/compliance.json`"
+      ],
+      "solution": [
+        "jq -r '.[] | select(.metadata.severity == \"High\" and .status.code == \"Unhealthy\") | .resourceDetails.Id | split(\"/\") | last' ~/review/recommendations.json | sort -u > ~/answers/high.txt",
+        "jq -r 'group_by(.policyAssignmentName) | max_by(length) | .[0].policyAssignmentName' ~/review/compliance.json > ~/answers/top-assignment.txt",
+        "jq -r '[.[] | select(.policyDefinitionAction == \"modify\" or .policyDefinitionAction == \"deployifnotexists\") | .policyAssignmentName] | unique[]' ~/review/compliance.json > ~/answers/remediable.txt",
+        "cat ~/answers/*.txt"
+      ],
+      "explain": "Triage by severity and by what can be fixed in bulk. The jump box and the SQL server carry the High findings (open management ports, unpatched vulnerabilities): those go first. The tag assignment is noisy but cheap: one remediation task fixes every existing resource, and its Modify effect handles new ones."
+    },
+    {
+      "type": "terminal",
+      "title": "Close the resilience and data-protection gaps in Bicep",
+      "image": "azure",
+      "prompt": [
+        "Fix `~/infra/main.bicep` so the review's findings on these resources go away for good:",
+        "",
+        "1. the plan `asp-shop-prod`: zone-redundant with at least **2** instances;",
+        "2. the vault: `enableSoftDelete: true`, `softDeleteRetentionInDays: 90`, `enablePurgeProtection: true`",
+        "   (\"Key vaults should have deletion protection enabled\");",
+        "3. the storage account `stshopexports`: zone-redundant (`Standard_ZRS` or GZRS), no public blob access, no",
+        "   shared key access.",
+        "",
+        "It must lint clean."
+      ],
+      "setup": [
+        "boss-review.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "the plan survives a zone",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -e '.[] | select(.type == \"Microsoft.Web/serverfarms\") | .properties.zoneRedundant == true and .sku.capacity >= 2'",
+          "fail": "`zoneRedundant: true` in the plan's `properties` and `capacity` of 2 or more."
+        },
+        {
+          "name": "the vault has deletion protection",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -e '.[] | select(.type == \"Microsoft.KeyVault/vaults\") | .properties | .enableSoftDelete == true and .softDeleteRetentionInDays == 90 and .enablePurgeProtection == true'",
+          "fail": "On the vault: `enableSoftDelete: true`, `softDeleteRetentionInDays: 90`, `enablePurgeProtection: true`."
+        },
+        {
+          "name": "the exports account is zone-redundant and closed",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -e '.[] | select(.name == \"stshopexports\") | (.sku.name | test(\"^Standard_(ZRS|GZRS|RAGZRS)$\")) and .properties.allowBlobPublicAccess == false and .properties.allowSharedKeyAccess == false'",
+          "fail": "On `stshopexports`: a ZRS or GZRS sku, `allowBlobPublicAccess: false` and `allowSharedKeyAccess: false`."
+        }
+      ],
+      "hints": [
+        "Everything is a one-line change except the new properties; `sed -i` with `\\n` in the replacement adds lines.",
+        "Or rewrite the file with `cat > ~/infra/main.bicep <<'EOF'`: three resources.",
+        "The plan needs both `capacity: 2` (or 3) in `sku` and `zoneRedundant: true` in `properties`."
+      ],
+      "solution": [
+        "sed -i \"s/capacity: 1/capacity: 3/; s/Standard_LRS/Standard_ZRS/; s/allowBlobPublicAccess: true/allowBlobPublicAccess: false\\n    allowSharedKeyAccess: false/\" ~/infra/main.bicep",
+        "sed -i \"s/    reserved: true/    reserved: true\\n    zoneRedundant: true/\" ~/infra/main.bicep",
+        "sed -i \"s/    publicNetworkAccess: 'Disabled'/    publicNetworkAccess: 'Disabled'\\n    enableSoftDelete: true\\n    softDeleteRetentionInDays: 90\\n    enablePurgeProtection: true/\" ~/infra/main.bicep",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | {name, sku: .sku.name, capacity: .sku.capacity, props: .properties}'"
+      ],
+      "explain": "Fixing findings in the template, not the portal, is what keeps the secure score from sliding back on the next deployment. Two of these need care when applied to existing resources: purge protection can never be turned off again, and LRS to ZRS is a storage conversion with its own process."
+    },
+    {
+      "type": "terminal",
+      "title": "Remediate, exempt and protect",
+      "image": "azure",
+      "prompt": [
+        "Write `~/review.sh` with the three `az` commands that are not part of the template:",
+        "",
+        "1. a **remediation task** for the assignment `inherit-costcenter-tag`, so the existing resources get the tag;",
+        "2. an **exemption** for the legacy SFTP storage account `stshopsftp` (rg-shop-legacy) from the benchmark",
+        "   assignment `mcsb`: category `Waiver` (a partner still needs its key until migration), **scoped to that one",
+        "   account's id**, expiring on `2027-03-31T00:00:00Z`;",
+        "3. turn on the **Defender for Storage** plan for the subscription (pricing `StorageAccounts`, tier `Standard`).",
+        "",
+        "Take ids from `~/review/compliance.json`. `dojo-azparse ~/review.sh` must accept every line."
+      ],
+      "setup": [
+        "boss-review.sh"
+      ],
+      "checks": [
+        {
+          "name": "az accepts every command",
+          "cmd": "dojo-azparse ~/review.sh",
+          "fail": "`dojo-azparse ~/review.sh` shows which line az rejects and why."
+        },
+        {
+          "name": "remediation, a narrow expiring waiver, and Defender for Storage",
+          "cmd": "python3 /opt/dojo/files/check.py review",
+          "expectOutput": "ok",
+          "fail": "One az policy remediation create (inherit-costcenter-tag), one az policy exemption create (scope: the stshopsftp id, Waiver, --expires-on), one az security pricing create -n StorageAccounts --tier Standard."
+        }
+      ],
+      "hints": [
+        "`az policy remediation create -n remediate-costcenter --policy-assignment inherit-costcenter-tag`",
+        "`az policy exemption create -n stshopsftp-waiver --policy-assignment <the mcsb assignment id> --exemption-category Waiver --scope <the stshopsftp id> --expires-on 2027-03-31T00:00:00Z`",
+        "`az security pricing create -n StorageAccounts --tier Standard`"
+      ],
+      "solution": [
+        "jq -r '.[] | select(.resourceId | endswith(\"stshopsftp\")) | .resourceId, .policyAssignmentId' ~/review/compliance.json",
+        "sftp=$(jq -r '[.[] | select(.resourceId | endswith(\"stshopsftp\"))][0].resourceId' ~/review/compliance.json)",
+        "mcsb=$(jq -r '[.[] | select(.policyAssignmentName == \"mcsb\")][0].policyAssignmentId' ~/review/compliance.json)",
+        "echo 'az policy remediation create -n remediate-costcenter --policy-assignment inherit-costcenter-tag' > ~/review.sh",
+        "echo \"az policy exemption create -n stshopsftp-waiver --policy-assignment $mcsb --exemption-category Waiver --scope $sftp --expires-on 2027-03-31T00:00:00Z --description 'Partner SFTP needs its key until the March migration'\" >> ~/review.sh",
+        "echo 'az security pricing create -n StorageAccounts --tier Standard' >> ~/review.sh",
+        "cat ~/review.sh",
+        "dojo-azparse ~/review.sh"
+      ],
+      "explain": "An exemption is a decision with an owner and an end date, scoped as narrowly as possible: one resource, one assignment (narrow it further to one rule with `--policy-definition-reference-ids`). Without `--expires-on` it quietly becomes permanent. Remediation tasks are how Modify and DeployIfNotExists fix what existed before the policy; Audit and Deny never change existing resources."
+    }
+  ]
+}

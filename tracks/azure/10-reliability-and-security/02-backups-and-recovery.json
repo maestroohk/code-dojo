@@ -1,0 +1,226 @@
+{
+  "title": "Backups and recovery",
+  "summary": "Zone redundancy does not protect you from yourself: SQL point-in-time restore and long-term retention, Key Vault soft delete and purge protection, blob soft delete, versioning and point-in-time restore, in Bicep, and a real restore command.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Redundancy copies your mistakes",
+      "body": [
+        "ZRS and zone-redundant SQL replicate **every write**, including `DROP TABLE Discounts` and a script that deletes",
+        "the wrong container. Redundancy handles hardware; **backups and soft delete** handle people and bugs (and",
+        "ransomware). You need both, and the question for each data store is: *if someone deletes or corrupts this at",
+        "09:16, how do I get 09:15 back, and how long does it take?*",
+        "",
+        "| Store | Built-in protection | You configure |",
+        "|---|---|---|",
+        "| Azure SQL | automatic backups; **point-in-time restore** to any second in the retention window | short-term retention 1-35 days (default 7), **long-term retention** (weekly, monthly, yearly copies for years) |",
+        "| Key Vault | **soft delete** (deleted vaults and secrets kept 7-90 days, default 90) | **purge protection**: nobody, not even an Owner, can purge before the period ends |",
+        "| Blob storage | none by default | **blob soft delete**, **container soft delete**, **versioning**, **point-in-time restore** (needs soft delete, versioning and the change feed) |",
+        "",
+        "A restore always goes to a **new** database or a restored container state: never overwrite the evidence."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A release script deleted the container `invoices` in a ZRS storage account. Which setting would have let you get it back?",
+      "options": [
+        "Container soft delete (with a retention period)",
+        "GZRS instead of ZRS",
+        "A CanNotDelete lock on the resource group",
+        "Blob versioning only"
+      ],
+      "answer": 0,
+      "explain": "Replication copies the delete to every zone and region. Container soft delete keeps a deleted container restorable for its retention period. A CanNotDelete lock protects the account resource from ARM deletes, not data operations inside it; versioning protects overwritten and deleted blobs, not a deleted container."
+    },
+    {
+      "type": "learn",
+      "title": "In Bicep",
+      "body": [
+        "```bicep",
+        "resource blob 'Microsoft.Storage/storageAccounts/blobServices@2024-01-01' = {",
+        "  parent: st",
+        "  name: 'default'",
+        "  properties: {",
+        "    deleteRetentionPolicy: { enabled: true, days: 30 }",
+        "    containerDeleteRetentionPolicy: { enabled: true, days: 30 }",
+        "    isVersioningEnabled: true",
+        "    changeFeed: { enabled: true }",
+        "    restorePolicy: { enabled: true, days: 29 }     // must be less than the soft delete days",
+        "  }",
+        "}",
+        "",
+        "resource str 'Microsoft.Sql/servers/databases/backupShortTermRetentionPolicies@2023-08-01' = {",
+        "  parent: db",
+        "  name: 'default'",
+        "  properties: { retentionDays: 14 }",
+        "}",
+        "",
+        "resource ltr 'Microsoft.Sql/servers/databases/backupLongTermRetentionPolicies@2023-08-01' = {",
+        "  parent: db",
+        "  name: 'default'",
+        "  properties: { weeklyRetention: 'P4W', monthlyRetention: 'P12M', yearlyRetention: 'P5Y', weekOfYear: 1 }",
+        "}",
+        "```",
+        "",
+        "On the vault: `enableSoftDelete: true`, `softDeleteRetentionInDays: 90`, `enablePurgeProtection: true`. Purge",
+        "protection **cannot be turned off** once on, and a protected vault's name stays taken until its retention ends:",
+        "that is the point (an attacker with Owner cannot destroy your keys), and it is why test vaults often leave it off."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which protection answers which accident?",
+      "buckets": [
+        "SQL point-in-time restore",
+        "Blob versioning / soft delete",
+        "Key Vault soft delete + purge protection"
+      ],
+      "items": [
+        [
+          "A migration dropped a table at 09:16",
+          0
+        ],
+        [
+          "A bug overwrote 3,000 invoice PDFs with empty files",
+          1
+        ],
+        [
+          "Someone deleted the vault holding the TLS certificate",
+          2
+        ],
+        [
+          "An attacker with Owner tries to purge the encryption keys",
+          2
+        ],
+        [
+          "A script deleted last month's exports",
+          1
+        ],
+        [
+          "UPDATE without a WHERE clause on the orders table",
+          0
+        ]
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Restore the database as it was at 09:15 UTC, into a new database on the same server.",
+      "code": [
+        "az sql db __1__ -g rg-shop-prod -s sql-shop-prod -n shopdb \\",
+        "  --dest-name __2__ --time __3__"
+      ],
+      "blanks": [
+        "restore",
+        "shopdb-restored",
+        "2026-11-20T09:15:00Z"
+      ],
+      "bank": [
+        "copy",
+        "shopdb",
+        "2026-11-20T09:16:00Z"
+      ],
+      "explain": "Restore to a new name, then copy the lost rows back (or swap names after checking). 09:16 would include the drop."
+    },
+    {
+      "type": "mcq",
+      "prompt": "The business says: \"we can lose at most 5 minutes of orders, and must be back within an hour, even if West Europe is lost\". Which is closest?",
+      "options": [
+        "A zone-redundant primary plus a geo-replica in another region (an auto-failover group), with a practised failover runbook",
+        "Daily backups copied to another region",
+        "Zone redundancy alone",
+        "Long-term retention set to five years"
+      ],
+      "answer": 0,
+      "explain": "RPO 5 minutes rules out daily backups; losing the region rules out zone redundancy alone. Asynchronous geo-replication typically lags seconds behind, and a rehearsed failover meets the hour."
+    },
+    {
+      "type": "terminal",
+      "title": "Protect the data, then restore it",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/recover.bicep` holds the vault, the storage account and (as `existing`) the order database, with only",
+        "the defaults. Add:",
+        "",
+        "1. on the vault: `enableSoftDelete: true`, `softDeleteRetentionInDays: 90`, `enablePurgeProtection: true`;",
+        "2. on the storage account's `blobServices` (`name: 'default'`): blob and container soft delete for **30 days**,",
+        "   versioning, the change feed, and point-in-time restore for **29 days**;",
+        "3. on the database: short-term retention of **14 days**, and long-term retention keeping weekly backups 4 weeks",
+        "   (`P4W`), monthly 12 months (`P12M`) and yearly 5 years (`P5Y`, `weekOfYear: 1`).",
+        "",
+        "It must lint clean. Then read `~/incident/note.txt` and write `~/restore.sh` with the one `az sql db restore`",
+        "command it asks for; `dojo-azparse ~/restore.sh` must accept it."
+      ],
+      "setup": [
+        "recover.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/recover.bicep",
+          "fail": "`dojo-lint ~/infra/recover.bicep` shows what to fix (an `existing` database nobody uses is a warning)."
+        },
+        {
+          "name": "the vault cannot be purged",
+          "cmd": "dojo-arm ~/infra/recover.bicep | jq -e '.[] | select(.type == \"Microsoft.KeyVault/vaults\") | .properties | .enableSoftDelete == true and .softDeleteRetentionInDays == 90 and .enablePurgeProtection == true'",
+          "fail": "On the vault's `properties`: `enableSoftDelete: true`, `softDeleteRetentionInDays: 90`, `enablePurgeProtection: true`."
+        },
+        {
+          "name": "blobs and containers are recoverable",
+          "cmd": "dojo-arm ~/infra/recover.bicep | jq -e '.[] | select(.type == \"Microsoft.Storage/storageAccounts/blobServices\") | .properties | .deleteRetentionPolicy.enabled == true and .deleteRetentionPolicy.days == 30 and .containerDeleteRetentionPolicy.enabled == true and .containerDeleteRetentionPolicy.days == 30 and .isVersioningEnabled == true and .changeFeed.enabled == true and .restorePolicy.enabled == true and .restorePolicy.days == 29'",
+          "fail": "Add `blobServices` (parent: st, name: 'default') with both soft deletes at 30 days, `isVersioningEnabled`, `changeFeed` and `restorePolicy` at 29 days."
+        },
+        {
+          "name": "SQL keeps 14 days of point-in-time backups and long-term copies",
+          "cmd": "dojo-arm ~/infra/recover.bicep | jq -e '([.[] | select(.type == \"Microsoft.Sql/servers/databases/backupShortTermRetentionPolicies\") | .properties.retentionDays] == [14]) and ([.[] | select(.type == \"Microsoft.Sql/servers/databases/backupLongTermRetentionPolicies\") | .properties | [.weeklyRetention, .monthlyRetention, .yearlyRetention]] == [[\"P4W\", \"P12M\", \"P5Y\"]])'",
+          "fail": "Add `backupShortTermRetentionPolicies` (retentionDays: 14) and `backupLongTermRetentionPolicies` (P4W, P12M, P5Y, weekOfYear: 1), both `parent: db`, `name: 'default'`."
+        },
+        {
+          "name": "the restore command",
+          "cmd": "dojo-azparse ~/restore.sh >/dev/null && python3 /opt/dojo/files/check.py restore",
+          "expectOutput": "ok",
+          "fail": "One `az sql db restore -g rg-shop-prod -s sql-shop-prod -n shopdb --dest-name shopdb-restored --time 2026-11-20T09:15:00Z` in `~/restore.sh`."
+        }
+      ],
+      "hints": [
+        "Append the new resources at the end of the file with `cat >> ~/infra/recover.bicep <<'EOF'` and edit the vault's properties with `sed -i` (or the editor).",
+        "The vault: `sed -i \"s/    publicNetworkAccess: 'Disabled'/    publicNetworkAccess: 'Disabled'\\n    enableSoftDelete: true\\n    softDeleteRetentionInDays: 90\\n    enablePurgeProtection: true/\" ~/infra/recover.bicep`",
+        "The restore: `az sql db restore -g rg-shop-prod -s sql-shop-prod -n shopdb --dest-name shopdb-restored --time 2026-11-20T09:15:00Z`"
+      ],
+      "solution": [
+        "sed -i \"s/    publicNetworkAccess: 'Disabled'/    publicNetworkAccess: 'Disabled'\\n    enableSoftDelete: true\\n    softDeleteRetentionInDays: 90\\n    enablePurgeProtection: true/\" ~/infra/recover.bicep",
+        "cat >> ~/infra/recover.bicep <<'EOF'",
+        "",
+        "resource blob 'Microsoft.Storage/storageAccounts/blobServices@2024-01-01' = {",
+        "  parent: st",
+        "  name: 'default'",
+        "  properties: {",
+        "    deleteRetentionPolicy: { enabled: true, days: 30 }",
+        "    containerDeleteRetentionPolicy: { enabled: true, days: 30 }",
+        "    isVersioningEnabled: true",
+        "    changeFeed: { enabled: true }",
+        "    restorePolicy: { enabled: true, days: 29 }",
+        "  }",
+        "}",
+        "",
+        "resource str 'Microsoft.Sql/servers/databases/backupShortTermRetentionPolicies@2023-08-01' = {",
+        "  parent: db",
+        "  name: 'default'",
+        "  properties: { retentionDays: 14 }",
+        "}",
+        "",
+        "resource ltr 'Microsoft.Sql/servers/databases/backupLongTermRetentionPolicies@2023-08-01' = {",
+        "  parent: db",
+        "  name: 'default'",
+        "  properties: { weeklyRetention: 'P4W', monthlyRetention: 'P12M', yearlyRetention: 'P5Y', weekOfYear: 1 }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/recover.bicep",
+        "cat ~/incident/note.txt",
+        "echo 'az sql db restore -g rg-shop-prod -s sql-shop-prod -n shopdb --dest-name shopdb-restored --time 2026-11-20T09:15:00Z' > ~/restore.sh",
+        "dojo-azparse ~/restore.sh"
+      ],
+      "explain": "Every one of these is off or short by default, and you find out during the incident. Test restores regularly (a restore you never tried is a hope, not a backup), and write the RTO you measured into the runbook. Long-term retention backups also survive the database being deleted; point-in-time backups of a deleted database are kept only for its retention window."
+    }
+  ]
+}

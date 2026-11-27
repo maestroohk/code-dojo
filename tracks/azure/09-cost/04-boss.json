@@ -1,0 +1,219 @@
+{
+  "title": "Boss: the surprise bill",
+  "summary": "The subscription's forecast doubled in a week. Find the two causes in the cost export, put a price on them, write the fixes, and add the guardrails that would have caught it.",
+  "kind": "boss",
+  "minutes": 25,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "\"Why is the forecast 11,000 euros over?\"",
+      "body": [
+        "Finance forwards an anomaly alert: the shop's subscription normally costs about 65 euros a day (example prices);",
+        "this week it is over 400. Nobody changed \"anything big\". You have the Cost Management export for 1 to 26",
+        "November in `~/exports/costs-2026-11.csv` (FOCUS columns, `EffectiveCost` in EUR).",
+        "",
+        "Work like an on-call engineer: find **what** changed and **when** from the data, put a number on it, fix the",
+        "cause, then add the guardrail that pages someone next time. There is no subscription here: write the `az`",
+        "commands (`dojo-azparse` checks az accepts them) and the Bicep (`dojo-arm` and `dojo-lint` check it)."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "What jumped, and when",
+      "image": "azure",
+      "prompt": [
+        "1. Compare each resource's daily `EffectiveCost` in the first week (1 to 7 November) with the last three days",
+        "   (24 to 26 November). Two resources explain almost all of the increase. For each, find the **first day** its",
+        "   cost jumped. Write `~/answers/culprits.txt`: one line per resource, `ResourceName,YYYY-MM-DD`, sorted.",
+        "2. `~/answers/extra.txt`: what the two cost **extra** per 30-day month at their new daily rate, compared with",
+        "   their old one, as a number of euros (rounding is fine).",
+        "",
+        "Look at the `ConsumedQuantity` and `ConsumedUnit` of those rows too: they say *why* (hours of how many",
+        "instances, GB of what)."
+      ],
+      "setup": [
+        "export.sh"
+      ],
+      "checks": [
+        {
+          "name": "the two culprits and their first expensive day",
+          "cmd": "python3 /opt/dojo/files/check.py culprits",
+          "expectOutput": "ok",
+          "fail": "Group `EffectiveCost` by `ResourceName` and day; compare 1-7 Nov with 24-26 Nov; then find the first day each culprit's cost rose."
+        },
+        {
+          "name": "the extra cost per month",
+          "cmd": "python3 /opt/dojo/files/check.py extra",
+          "expectOutput": "ok",
+          "fail": "(new daily cost - old daily cost) for each culprit, added together, times 30."
+        }
+      ],
+      "hints": [
+        "Build `daily[(name, day)] += cost` with `collections.defaultdict(float)`, using `r['ChargePeriodStart'][:10]` as the day and only `ChargeCategory == 'Usage'` rows.",
+        "Old rate: the average of days 01-07; new rate: the average of 24-26. Sort resources by the difference.",
+        "For the first expensive day, walk the days in order and stop at the first one whose cost is well above the old rate (say, over twice)."
+      ],
+      "solution": [
+        "python3 - <<'EOF'",
+        "import csv, collections",
+        "rows = [r for r in csv.DictReader(open('/home/learner/exports/costs-2026-11.csv')) if r['ChargeCategory'] == 'Usage']",
+        "daily = collections.defaultdict(float)",
+        "for r in rows: daily[(r['ResourceName'], r['ChargePeriodStart'][:10])] += float(r['EffectiveCost'])",
+        "names = {n for n, d in daily}",
+        "days = sorted({d for n, d in daily})",
+        "old = {n: sum(daily[(n, d)] for d in days[:7]) / 7 for n in names}",
+        "new = {n: sum(daily[(n, d)] for d in days[-3:]) / 3 for n in names}",
+        "top = sorted(names, key=lambda n: new[n] - old[n], reverse=True)[:2]",
+        "lines = []",
+        "for n in sorted(top):",
+        "    first = next(d for d in days if daily[(n, d)] > 2 * old[n])",
+        "    lines.append(f'{n},{first}')",
+        "    print(n, round(old[n], 2), '->', round(new[n], 2), 'from', first)",
+        "open('/home/learner/answers/culprits.txt', 'w').write('\\n'.join(lines) + '\\n')",
+        "extra = sum((new[n] - old[n]) * 30 for n in top)",
+        "open('/home/learner/answers/extra.txt', 'w').write(f'{extra:.0f}\\n')",
+        "print('extra per month', round(extra))",
+        "EOF",
+        "grep -E 'asp-shop-batch|log-shop-prod' ~/exports/costs-2026-11.csv | grep -E '2026-11-(17|18|19|20)T' | cut -d, -f1,6,13,17,18"
+      ],
+      "explain": "Two ordinary mistakes, about 10,800 euros a month at these example prices: `asp-shop-batch` went from 24 to 240 instance-hours a day on 18 November (a load test scaled to 10 instances and left there), and `log-shop-prod` from 2 to 58 GB a day on 20 November (the release that day logged at Debug). Neither changed \"anything big\" in code review; both are one setting."
+    },
+    {
+      "type": "terminal",
+      "title": "Write the fix",
+      "image": "azure",
+      "prompt": [
+        "Write `~/fix.sh` with the three `az` commands a teammate will run against `rg-shop-prod`:",
+        "",
+        "1. scale the plan `asp-shop-batch` back to **1 instance**;",
+        "2. set the app setting `Logging__LogLevel__Default` of `app-shop-api` back to `Information` (the release set it",
+        "   to `Debug`; the double underscore is how ASP.NET Core reads `Logging:LogLevel:Default` from an environment",
+        "   variable);",
+        "3. put a **daily ingestion cap** of at most 10 GB on the workspace `log-shop-prod`, as a safety net.",
+        "",
+        "`dojo-azparse ~/fix.sh` must accept every line. The toolkit card has the commands."
+      ],
+      "setup": [
+        "export.sh"
+      ],
+      "checks": [
+        {
+          "name": "az accepts every command",
+          "cmd": "dojo-azparse ~/fix.sh",
+          "fail": "`dojo-azparse ~/fix.sh` shows which line az rejects and why."
+        },
+        {
+          "name": "the three fixes are there",
+          "cmd": "python3 /opt/dojo/files/check.py fix",
+          "expectOutput": "ok",
+          "fail": "One az appservice plan update (--number-of-workers 1), one az webapp config appsettings set (--settings Logging__LogLevel__Default=Information) and one az monitor log-analytics workspace update (--quota), all with -g rg-shop-prod."
+        }
+      ],
+      "hints": [
+        "`az appservice plan update -g rg-shop-prod -n asp-shop-batch --number-of-workers 1`",
+        "`az webapp config appsettings set -g rg-shop-prod -n app-shop-api --settings Logging__LogLevel__Default=Information`",
+        "`az monitor log-analytics workspace update -g rg-shop-prod -n log-shop-prod --quota 10`"
+      ],
+      "solution": [
+        "cat > ~/fix.sh <<'EOF'",
+        "az appservice plan update -g rg-shop-prod -n asp-shop-batch --number-of-workers 1",
+        "az webapp config appsettings set -g rg-shop-prod -n app-shop-api --settings Logging__LogLevel__Default=Information",
+        "az monitor log-analytics workspace update -g rg-shop-prod -n log-shop-prod --quota 10",
+        "EOF",
+        "dojo-azparse ~/fix.sh"
+      ],
+      "explain": "Fix the cause first (scale back, log level), then add the safety net (the cap). The cap alone would have hidden the problem as missing logs. Follow up in code: the log level belongs in the Bicep or the app's configuration, reviewed like any other change, not in a hand-set app setting."
+    },
+    {
+      "type": "terminal",
+      "title": "Add the guardrails",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/guardrails.bicep` defines the workspace and refers to the existing action group `ag-shop-oncall`.",
+        "Make the next surprise impossible to miss:",
+        "",
+        "1. give the workspace a daily cap of **10 GB** (`properties.workspaceCapping.dailyQuotaGb`);",
+        "2. add a monthly **budget** `budget-shop-prod` of **2500** (`Microsoft.Consumption/budgets@2023-11-01`, start date",
+        "   `2026-12-01`) with an `Actual` 80% notification and a `Forecasted` 100% notification, both sent to `contactEmails`",
+        "   (budget notifications need at least one address) and to the action group (`contactGroups: [ oncall.id ]`).",
+        "",
+        "It must lint clean: `dojo-lint ~/infra/guardrails.bicep` prints nothing."
+      ],
+      "setup": [
+        "boss-guard.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/guardrails.bicep",
+          "fail": "`dojo-lint ~/infra/guardrails.bicep` shows what to fix (an `existing` resource nobody uses is a warning: use it)."
+        },
+        {
+          "name": "the workspace has a daily cap of at most 10 GB",
+          "cmd": "dojo-arm ~/infra/guardrails.bicep | jq -e '.[] | select(.type == \"Microsoft.OperationalInsights/workspaces\") | .properties.workspaceCapping.dailyQuotaGb | . > 0 and . <= 10'",
+          "fail": "Add `workspaceCapping: { dailyQuotaGb: 10 }` inside the workspace's `properties`."
+        },
+        {
+          "name": "a monthly budget of 2500",
+          "cmd": "dojo-arm ~/infra/guardrails.bicep | jq -e '.[] | select(.type == \"Microsoft.Consumption/budgets\") | .name == \"budget-shop-prod\" and .properties.amount == 2500 and .properties.timeGrain == \"Monthly\" and .properties.category == \"Cost\"'",
+          "fail": "Add `resource budget 'Microsoft.Consumption/budgets@2023-11-01'` named `budget-shop-prod` with `amount: 2500`, `timeGrain: 'Monthly'` and `category: 'Cost'`."
+        },
+        {
+          "name": "actual 80% and forecasted 100%, both to the on-call action group",
+          "cmd": "dojo-arm ~/infra/guardrails.bicep | jq -e '[.[] | select(.type == \"Microsoft.Consumption/budgets\") | .properties.notifications[] | select(.enabled == true and ((.contactGroups // []) | tostring | test(\"actionGroups\"; \"i\"))) | \"\\(.thresholdType):\\(.threshold)\"] | sort == [\"Actual:80\", \"Forecasted:100\"]'",
+          "fail": "Two notifications, `Actual` at 80 and `Forecasted` at 100, each with `contactGroups: [ oncall.id ]`."
+        }
+      ],
+      "hints": [
+        "The cap: `properties: { sku: { name: 'PerGB2018' }, retentionInDays: 30, workspaceCapping: { dailyQuotaGb: 10 } }`.",
+        "The budget goes in the same file (its scope is the resource group the file deploys to).",
+        "`contactGroups: [ oncall.id ]` uses the `existing` action group, which also clears the lint warning."
+      ],
+      "solution": [
+        "cat > ~/infra/guardrails.bicep <<'EOF'",
+        "param location string = resourceGroup().location",
+        "param contactEmails array = [",
+        "  'shop-oncall@contoso.com'",
+        "]",
+        "",
+        "resource oncall 'Microsoft.Insights/actionGroups@2023-01-01' existing = {",
+        "  name: 'ag-shop-oncall'",
+        "}",
+        "",
+        "resource log 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {",
+        "  name: 'log-shop-prod'",
+        "  location: location",
+        "  properties: {",
+        "    sku: {",
+        "      name: 'PerGB2018'",
+        "    }",
+        "    retentionInDays: 30",
+        "    workspaceCapping: {",
+        "      dailyQuotaGb: 10",
+        "    }",
+        "  }",
+        "}",
+        "",
+        "resource budget 'Microsoft.Consumption/budgets@2023-11-01' = {",
+        "  name: 'budget-shop-prod'",
+        "  properties: {",
+        "    category: 'Cost'",
+        "    amount: 2500",
+        "    timeGrain: 'Monthly'",
+        "    timePeriod: {",
+        "      startDate: '2026-12-01'",
+        "    }",
+        "    notifications: {",
+        "      actual80: { enabled: true, operator: 'GreaterThan', threshold: 80, thresholdType: 'Actual', contactEmails: contactEmails, contactGroups: [ oncall.id ] }",
+        "      forecast100: { enabled: true, operator: 'GreaterThan', threshold: 100, thresholdType: 'Forecasted', contactEmails: contactEmails, contactGroups: [ oncall.id ] }",
+        "    }",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/guardrails.bicep",
+        "dojo-arm ~/infra/guardrails.bicep | jq '.[] | {type, name, cap: .properties.workspaceCapping, notifications: .properties.notifications}'"
+      ],
+      "explain": "With these in place, 18 November would have produced a forecasted-over-budget page within about a day, and 20 November's log flood would have stopped at 10 GB. Add a cost anomaly alert on the subscription too, and the post-incident action item that matters most: load tests scale down in the same pipeline that scaled them up."
+    }
+  ]
+}

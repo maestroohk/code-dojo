@@ -1,0 +1,186 @@
+{
+  "title": "What drives the bill, and reading a cost export",
+  "summary": "The meter behind each service (plan instances, vCores, GB ingested, hours, egress) and a Cost Management FOCUS export read with python3: top services, untagged spend, billed against effective cost.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Every service has a meter",
+      "body": [
+        "Before you can cut a bill you need to know **what is counted**. The ones that surprise people:",
+        "",
+        "| Service | You pay for | The trap |",
+        "|---|---|---|",
+        "| App Service | **plan instances** per hour | apps are free on a plan; an idle plan scaled to 10 still costs 10 |",
+        "| Azure SQL | vCores (provisioned per hour, serverless per vCore-second) + storage | serverless only pauses if nothing connects (health probes keep it awake) |",
+        "| Storage | GB stored per tier + **transactions** + data read from Cool/Cold/Archive + egress | millions of tiny writes cost more than the data |",
+        "| Log Analytics | **GB ingested** (Analytics, Basic or Auxiliary plan) + retention past the free period | one release logging at Debug can ingest 30x more |",
+        "| Networking | private endpoints, public IPs, NAT gateways **per hour**, plus data processed | they bill even when nothing uses them |",
+        "| Bandwidth | data leaving a region (to the internet or another region) | a Service Bus in East US for an app in West Europe |",
+        "",
+        "Rules of thumb: anything **per hour** costs money while idle; anything **per GB** grows with traffic and",
+        "verbosity; anything **cross-region** costs twice (latency and egress)."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Does it cost money while nothing uses it?",
+      "buckets": [
+        "Yes: billed per hour",
+        "No: billed per use"
+      ],
+      "items": [
+        [
+          "An App Service plan with no apps",
+          0
+        ],
+        [
+          "A Standard public IP address",
+          0
+        ],
+        [
+          "A private endpoint",
+          0
+        ],
+        [
+          "A Flex Consumption function app at zero instances (no always-ready)",
+          1
+        ],
+        [
+          "A serverless SQL database while auto-paused (compute)",
+          1
+        ],
+        [
+          "Log Analytics ingestion",
+          1
+        ]
+      ],
+      "explain": "Serverless options bill per use, but watch the fine print: a paused serverless database still pays for its storage, and always-ready instances on Flex Consumption bill a baseline."
+    },
+    {
+      "type": "learn",
+      "title": "A cost export, read like a FinOps engineer",
+      "body": [
+        "Cost Management can export cost and usage daily to a storage account, in the **FOCUS** format (an open",
+        "standard shared with other clouds). The columns that answer most questions:",
+        "",
+        "- `ChargePeriodStart`: the day (or hour) the cost belongs to.",
+        "- `ServiceName`, `ResourceName`, `ResourceId`, `x_ResourceGroupName`: what it was for (`x_` columns are Microsoft",
+        "  extensions to FOCUS).",
+        "- `BilledCost`: what the invoice says. A commitment's purchase appears here in full on the purchase day, and the",
+        "  usage it covers shows `0`.",
+        "- `EffectiveCost`: the **amortised** cost: the purchase spread over the days that used it. Use it to compare",
+        "  services, teams and days fairly.",
+        "- `PricingCategory`: `Standard` (pay-as-you-go), `Committed` (covered by a reservation or savings plan), `Dynamic`",
+        "  (spot).",
+        "- `Tags`: the resource's tags as a JSON object, the basis of showback and chargeback.",
+        "",
+        "```bash",
+        "python3 - <<'EOF'",
+        "import csv, collections",
+        "rows = list(csv.DictReader(open('/home/learner/exports/costs-2026-11.csv')))",
+        "by = collections.Counter()",
+        "for r in rows: by[r['ServiceName']] += float(r['EffectiveCost'])",
+        "for name, cost in by.most_common(3): print(f'{name},{cost:.2f}')",
+        "EOF",
+        "```"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "On 1 November the team bought a one-month compute savings plan. The CSV shows BilledCost 252.00 on its purchase row, and `0.00` BilledCost on the App Service plan rows it covers. To compare the App Service plan's cost with other services, which column do you sum?",
+      "options": [
+        "EffectiveCost: it spreads the purchase over the usage it covered",
+        "BilledCost: it is what the invoice says",
+        "ListCost: it ignores discounts",
+        "ConsumedQuantity: hours are fairer than money"
+      ],
+      "answer": 0,
+      "explain": "BilledCost answers \"what will finance pay this month\"; EffectiveCost answers \"what did each thing really cost\". With BilledCost the covered plan looks free and the purchase looks like one huge charge on day 1."
+    },
+    {
+      "type": "match",
+      "prompt": "Match the question to the column that answers it.",
+      "pairs": [
+        [
+          "Which team pays for this?",
+          "`Tags`"
+        ],
+        [
+          "What will the invoice say?",
+          "`BilledCost`"
+        ],
+        [
+          "Was this covered by a commitment?",
+          "`PricingCategory`"
+        ],
+        [
+          "On which day did it jump?",
+          "`ChargePeriodStart`"
+        ]
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Answer three questions from the November export",
+      "image": "azure",
+      "prompt": [
+        "`~/exports/costs-2026-11.csv` is the subscription's Cost Management export for 1 to 26 November, in FOCUS",
+        "columns (example prices, in EUR). The `Tags` column is JSON, and the CSV quotes it, so read the file with",
+        "`python3` and its `csv` module rather than `cut` or `awk -F,`.",
+        "",
+        "1. `~/answers/top-services.txt`: the three `ServiceName`s with the highest total `EffectiveCost`, highest first,",
+        "   one per line as `Service name,amount` with two decimals (`Azure App Service,2817.60`).",
+        "2. `~/answers/untagged.txt`: the total `EffectiveCost` of rows whose tags have **no `costCenter`** (the money",
+        "   finance cannot allocate), two decimals.",
+        "3. `~/answers/billed-effective.txt`: two lines, the total `BilledCost` and the total `EffectiveCost` of the whole",
+        "   file, two decimals each. Then think about why they differ."
+      ],
+      "setup": [
+        "export.sh"
+      ],
+      "checks": [
+        {
+          "name": "the top three services",
+          "cmd": "python3 /opt/dojo/files/check.py top",
+          "expectOutput": "ok",
+          "fail": "Sum `EffectiveCost` per `ServiceName` and write the top three as `Name,amount`, highest first."
+        },
+        {
+          "name": "the untagged spend",
+          "cmd": "python3 /opt/dojo/files/check.py untagged",
+          "expectOutput": "ok",
+          "fail": "Parse each row's `Tags` with `json.loads` and sum `EffectiveCost` where `costCenter` is missing."
+        },
+        {
+          "name": "billed against effective",
+          "cmd": "python3 /opt/dojo/files/check.py billed",
+          "expectOutput": "ok",
+          "fail": "Two lines: `sum(BilledCost)` then `sum(EffectiveCost)` over every row."
+        }
+      ],
+      "hints": [
+        "`head -3 ~/exports/costs-2026-11.csv` shows the columns and how the Tags JSON is quoted.",
+        "`rows = list(csv.DictReader(open('/home/learner/exports/costs-2026-11.csv')))`, then a `collections.Counter` keyed by `r['ServiceName']`.",
+        "Untagged: `sum(float(r['EffectiveCost']) for r in rows if 'costCenter' not in json.loads(r['Tags']))`."
+      ],
+      "solution": [
+        "head -3 ~/exports/costs-2026-11.csv",
+        "python3 - <<'EOF'",
+        "import csv, json, collections",
+        "rows = list(csv.DictReader(open('/home/learner/exports/costs-2026-11.csv')))",
+        "by = collections.Counter()",
+        "for r in rows: by[r['ServiceName']] += float(r['EffectiveCost'])",
+        "open('/home/learner/answers/top-services.txt', 'w').write(''.join(f'{n},{c:.2f}\\n' for n, c in by.most_common(3)))",
+        "untagged = sum(float(r['EffectiveCost']) for r in rows if 'costCenter' not in json.loads(r['Tags']))",
+        "open('/home/learner/answers/untagged.txt', 'w').write(f'{untagged:.2f}\\n')",
+        "billed = sum(float(r['BilledCost']) for r in rows)",
+        "effective = sum(float(r['EffectiveCost']) for r in rows)",
+        "open('/home/learner/answers/billed-effective.txt', 'w').write(f'{billed:.2f}\\n{effective:.2f}\\n')",
+        "EOF",
+        "cat ~/answers/*.txt"
+      ],
+      "explain": "BilledCost is higher because the whole month's savings plan was invoiced on 1 November, while EffectiveCost has only spread 26 of its 30 days so far. The untagged rows are real findings: a Service Bus namespace (and its egress) in East US, a function app, and the orphaned disk and public IP of a deleted VM. On a live subscription, `az costmanagement export create` schedules the same export to a storage account."
+    }
+  ]
+}
