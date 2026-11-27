@@ -1,0 +1,207 @@
+{
+  "title": "From symptom to cause, then an alert",
+  "summary": "Join requests to the dependencies they called to find the cause, then turn the query into a log search alert with an action group, written in Bicep.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "operation_Id ties it together",
+      "body": [
+        "Every request Application Insights records gets an **operation id** (the W3C trace id), and every dependency call",
+        "and log line made while serving it carries the same id (`OperationId` in the workspace tables). Join on it and",
+        "you see what a failing request was doing when it failed:",
+        "",
+        "```kql",
+        "AppRequests",
+        "| where TimeGenerated > ago(1h) and Success == false",
+        "| join kind=inner (AppDependencies | where Success == false) on OperationId",
+        "| summarize Failures = count() by Target, ResultCode1",
+        "```",
+        "",
+        "- When both sides have a column with the same name, the right side's copy is renamed with a `1`: `ResultCode1`,",
+        "  `DurationMs1`, `TimeGenerated1`.",
+        "- The default join kind is `innerunique` (it keeps one left row per key). Say `kind=inner` when you mean every",
+        "  match; `leftanti` keeps the left rows with **no** match (requests that never called the database).",
+        "- Put the smaller, filtered table on the left and filter both sides *before* the join."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "You join `AppRequests` to `AppDependencies` on `OperationId`. Both tables have `DurationMs`. What is the dependency's duration called in the result?",
+      "options": [
+        "DurationMs1",
+        "DurationMs_right",
+        "AppDependencies.DurationMs",
+        "The join fails: rename one side first"
+      ],
+      "answer": 0,
+      "explain": "Clashing right-side columns get a numeric suffix. `project-rename DepMs = DurationMs1` makes the result readable."
+    },
+    {
+      "type": "learn",
+      "title": "Alerts that page the right person",
+      "body": [
+        "An alert rule watches a signal and, when its condition holds, fires an **action group** (email, SMS, a Teams or",
+        "PagerDuty webhook, an Azure Function, an ITSM ticket).",
+        "",
+        "| Kind | Watches | Good for |",
+        "|---|---|---|",
+        "| **Metric alert** | a platform or custom metric, near real time | 5xx rate, CPU, queue length; can use dynamic thresholds |",
+        "| **Log search alert** (`scheduledQueryRules`) | a KQL query, every `evaluationFrequency` over a `windowSize` | business conditions: \"more than 5 failed orders in 15 minutes\" |",
+        "| **Activity log alert** | control-plane events | someone deleted a resource, Service Health incidents |",
+        "",
+        "**Alert processing rules** suppress or reroute notifications (a maintenance window, a team's own action group)",
+        "without editing every rule.",
+        "",
+        "Alert on **symptoms users feel** (failed orders, latency) rather than on every cause (one CPU spike), give each",
+        "alert a severity (0 critical to 4 verbose) and a runbook link, and make sure it fires on a test before you trust it."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which alert type fits?",
+      "buckets": [
+        "Metric alert",
+        "Log search alert",
+        "Activity log alert"
+      ],
+      "items": [
+        [
+          "HTTP 5xx count above normal, within a minute",
+          0
+        ],
+        [
+          "More than 5 failed POST /orders in 15 minutes",
+          1
+        ],
+        [
+          "Somebody deleted the production Key Vault",
+          2
+        ],
+        [
+          "Service Bus dead-letter count above 0",
+          0
+        ],
+        [
+          "A specific identity is denied by Key Vault",
+          1
+        ]
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each part of a log search alert to its meaning.",
+      "pairs": [
+        [
+          "`evaluationFrequency: 'PT5M'`",
+          "run the query every 5 minutes"
+        ],
+        [
+          "`windowSize: 'PT15M'`",
+          "over the last 15 minutes of data"
+        ],
+        [
+          "`severity: 1`",
+          "an error that needs attention now"
+        ],
+        [
+          "`actions.actionGroups`",
+          "who is told when it fires"
+        ]
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "Every failed request has exactly one failed dependency with the same OperationId. 10 requests failed. How many rows does `AppRequests | where Success == false | join kind=inner (AppDependencies | where Success == false) on OperationId` return?",
+      "code": [
+        "10 failed requests",
+        "each with 1 matching failed dependency"
+      ],
+      "lang": "text",
+      "answer": "10",
+      "verify": false,
+      "explain": "One row per matching pair. If a request had made three failed calls, it would appear three times: count carefully after a join."
+    },
+    {
+      "type": "mcq",
+      "prompt": "An alert fires 40 times during a planned database maintenance window, and the on-call engineer starts ignoring it. What is the right tool?",
+      "options": [
+        "An alert processing rule that suppresses notifications for that scope and time window",
+        "Delete the alert rule and recreate it after the maintenance",
+        "Raise the threshold permanently",
+        "Send the alert to a mailbox nobody reads"
+      ],
+      "answer": 0,
+      "explain": "Alert processing rules suppress or reroute notifications by scope, time and severity without touching the rules. Alert fatigue is how real incidents get missed."
+    },
+    {
+      "type": "terminal",
+      "title": "Find the cause, then alert on the symptom",
+      "image": "azure",
+      "prompt": [
+        "Last lesson showed `POST /orders` failing from 09:20.",
+        "",
+        "1. `~/answers/cause.kql`: join the **failed** `POST /orders` requests to the **failed** dependency calls with the",
+        "   same `OperationId` (`kind=inner`), and count them by `Target` and the dependency's result code, named",
+        "   `DependencyResult`. Columns: `Target`, `DependencyResult`, `Failures`.",
+        "2. Fix the alert in `~/infra/alert.bicep`: its query must count failed `POST /orders` requests",
+        "   (`AppRequests | where Name == \"POST /orders\" and Success == false`), fire when the count is **greater than 5**",
+        "   over a **15-minute** window evaluated every 5 minutes, at **severity 1**, and notify the action group",
+        "   `oncall` (`actions: { actionGroups: [ oncall.id ] }`). It must lint clean."
+      ],
+      "setup": [
+        "alerts.sh"
+      ],
+      "checks": [
+        {
+          "name": "the cause",
+          "cmd": "diff <(kql -f ~/answers/cause.kql --csv | sort) <(sort /opt/dojo/state/cause.csv)",
+          "fail": "Filter both sides to failures, `join kind=inner (...) on OperationId`, then `summarize Failures = count() by Target, DependencyResult = ResultCode1`."
+        },
+        {
+          "name": "it lints clean",
+          "cmd": "dojo-lint ~/infra/alert.bicep",
+          "fail": "`dojo-lint ~/infra/alert.bicep` shows what to fix."
+        },
+        {
+          "name": "the rule watches failed orders",
+          "cmd": "dojo-arm ~/infra/alert.bicep | jq -r '.[] | select(.type == \"Microsoft.Insights/scheduledQueryRules\") | .properties.criteria.allOf[0] | \"\\(.query)|\\(.operator)|\\(.threshold)\"'",
+          "expectMatch": "POST /orders.*Success == false.*\\|GreaterThan\\|5$",
+          "fail": "The query should count failed POST /orders requests, with `operator: 'GreaterThan'` and `threshold: 5`."
+        },
+        {
+          "name": "window, frequency and severity",
+          "cmd": "dojo-arm ~/infra/alert.bicep | jq -r '.[] | select(.type == \"Microsoft.Insights/scheduledQueryRules\") | .properties | \"\\(.windowSize) \\(.evaluationFrequency) \\(.severity)\"'",
+          "expectOutput": "PT15M PT5M 1",
+          "fail": "Set `windowSize: 'PT15M'`, keep `evaluationFrequency: 'PT5M'`, and `severity: 1`."
+        },
+        {
+          "name": "somebody is told",
+          "cmd": "dojo-arm ~/infra/alert.bicep | jq -r '.[] | select(.type == \"Microsoft.Insights/scheduledQueryRules\") | .properties.actions.actionGroups[0]'",
+          "expectMatch": "actionGroups.*ag-shop-oncall",
+          "fail": "Add `actions: { actionGroups: [ oncall.id ] }` to the rule's properties: an alert nobody receives is a log line."
+        }
+      ],
+      "hints": [
+        "Try the join in pieces: first `kql 'AppRequests | where Name == \"POST /orders\" and Success == false | take 3'`.",
+        "`... | join kind=inner (AppDependencies | where Success == false) on OperationId | summarize Failures = count() by Target, DependencyResult = ResultCode1`",
+        "In the Bicep: `sed -i \"s/severity: 3/severity: 1/; s/windowSize: 'PT5M'/windowSize: 'PT15M'/; s/threshold: 0/threshold: 5/\" ~/infra/alert.bicep`, then fix the query line and add `actions`."
+      ],
+      "solution": [
+        "cat > ~/answers/cause.kql <<'EOF'",
+        "AppRequests",
+        "| where Name == \"POST /orders\" and Success == false",
+        "| join kind=inner (AppDependencies | where Success == false) on OperationId",
+        "| summarize Failures = count() by Target, DependencyResult = ResultCode1",
+        "EOF",
+        "kql -f ~/answers/cause.kql",
+        "sed -i \"s/severity: 3/severity: 1/; s/windowSize: 'PT5M'/windowSize: 'PT15M'/; s/threshold: 0/threshold: 5/\" ~/infra/alert.bicep",
+        "sed -i \"s#query: 'AppRequests | where Name == \\\"GET /health\\\"'#query: 'AppRequests | where Name == \\\"POST /orders\\\" and Success == false'#\" ~/infra/alert.bicep",
+        "sed -i \"s#scopes: \\[ law.id \\]#scopes: [ law.id ]\\n    actions: { actionGroups: [ oncall.id ] }#\" ~/infra/alert.bicep",
+        "dojo-lint ~/infra/alert.bicep",
+        "dojo-arm ~/infra/alert.bicep | jq '.[] | select(.type == \"Microsoft.Insights/scheduledQueryRules\") | .properties'"
+      ],
+      "explain": "Every failed order failed on the same dependency, with SQL result code -2: a client-side timeout. Combined with the trace \"connection pool at 100 of 100\" just before 09:20, that points at pool exhaustion, not at the database being down. The alert now pages the on-call team on what customers feel, failed orders, not on one of its many possible causes."
+    }
+  ]
+}

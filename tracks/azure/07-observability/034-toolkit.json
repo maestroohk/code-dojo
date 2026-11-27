@@ -1,0 +1,185 @@
+{
+  "title": "Senior's toolkit: querying and alerting",
+  "summary": "The az monitor commands and the KQL patterns an on-call engineer reaches for, with drills.",
+  "minutes": 9,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: what is happening right now?",
+      "body": "Reach for these during an incident, and when you set up a new service's monitoring.",
+      "toolkit": [
+        {
+          "cmd": "az monitor log-analytics query -w WORKSPACE_GUID --analytics-query \"AppRequests | where Success == false | summarize count() by Name\" -t PT1H -o table",
+          "what": "Runs KQL against a workspace from the shell or a script.",
+          "flags": [
+            [
+              "-w",
+              "the workspace's customer id (a GUID), not its resource id"
+            ],
+            [
+              "-t PT1H",
+              "the time span (ISO 8601 duration)"
+            ]
+          ],
+          "example": "az monitor log-analytics query -w $(az monitor log-analytics workspace show -g rg-shop-prod -n log-shop-prod --query customerId -o tsv) --analytics-query \"AppExceptions | take 5\" -o table",
+          "when": "scripted checks, incident notes",
+          "lang": "bash"
+        },
+        {
+          "cmd": "az monitor metrics list --resource ID --metric Http5xx --interval PT1M --aggregation Total -o table",
+          "what": "A resource's platform metric over time, without opening the portal.",
+          "flags": [
+            [
+              "--metric",
+              "the metric name (az monitor metrics list-definitions --resource ID shows them)"
+            ],
+            [
+              "--interval PT1M",
+              "the bucket size"
+            ],
+            [
+              "--aggregation Total|Average|Maximum",
+              "how to combine each bucket"
+            ]
+          ],
+          "example": "az monitor metrics list --resource $(az webapp show -g rg-shop-prod -n app-shop-api --query id -o tsv) --metric Http5xx --interval PT1M --aggregation Total --offset 1h -o table",
+          "when": "is it still happening?",
+          "lang": "bash"
+        },
+        {
+          "cmd": "az monitor diagnostic-settings create -n to-law --resource ID --workspace LAW_ID --logs '[{\"categoryGroup\":\"audit\",\"enabled\":true}]'",
+          "what": "Starts sending a resource's logs to a workspace (nothing is kept until you do).",
+          "flags": [
+            [
+              "--logs",
+              "JSON list of categories or category groups"
+            ],
+            [
+              "--metrics",
+              "also send platform metrics as logs"
+            ]
+          ],
+          "example": "az monitor diagnostic-settings list --resource $(az keyvault show -n kv-shop-prod --query id -o tsv) -o table",
+          "when": "a new resource, or before you need its logs",
+          "lang": "bash"
+        },
+        {
+          "cmd": "AppRequests | where TimeGenerated > ago(1h) | summarize Requests = count(), Failed = countif(Success == false), P95 = percentile(DurationMs, 95) by bin(TimeGenerated, 5m)",
+          "what": "The first query of every incident: volume, errors and latency over time.",
+          "flags": [
+            [
+              "bin(TimeGenerated, 5m)",
+              "time buckets for a chart"
+            ],
+            [
+              "| render timechart",
+              "draw it (in the portal)"
+            ]
+          ],
+          "example": "AppRequests | where Name == \"POST /orders\" | summarize Failed = countif(Success == false) by bin(TimeGenerated, 1m) | render timechart",
+          "when": "\"is it broken, since when, how badly?\"",
+          "lang": "kql"
+        },
+        {
+          "cmd": "AppRequests | where Success == false | join kind=inner (AppDependencies | where Success == false) on OperationId | summarize count() by Target, ResultCode1",
+          "what": "Which downstream call failed inside the failing requests.",
+          "flags": [
+            [
+              "kind=inner",
+              "every match (the default innerunique keeps one left row per key)"
+            ],
+            [
+              "ResultCode1",
+              "the right side's copy of a clashing column"
+            ]
+          ],
+          "example": "AppExceptions | where TimeGenerated > ago(1h) | summarize count() by ProblemId | top 5 by count_",
+          "when": "from symptom to cause",
+          "lang": "kql"
+        },
+        {
+          "cmd": "Heartbeat | summarize LastSeen = max(TimeGenerated) by Computer | where LastSeen < ago(15m)",
+          "what": "Machines whose monitoring agent stopped reporting.",
+          "flags": [
+            [
+              "arg_max(TimeGenerated, *)",
+              "the whole latest row per key, not just the time"
+            ]
+          ],
+          "example": "Heartbeat | summarize arg_max(TimeGenerated, *) by Computer | project Computer, TimeGenerated, OSType",
+          "when": "a VM went quiet",
+          "lang": "kql"
+        }
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the KQL to what it gives you.",
+      "pairs": [
+        [
+          "`summarize arg_max(TimeGenerated, *) by Computer`",
+          "the latest full row per machine"
+        ],
+        [
+          "`countif(Success == false)`",
+          "how many failed, inside a summarize"
+        ],
+        [
+          "`join kind=leftanti (T) on OperationId`",
+          "left rows with no match on the right"
+        ],
+        [
+          "`percentile(DurationMs, 95)`",
+          "the duration 95% of requests stay under"
+        ]
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "With `now()` at 10:00, which `TimeGenerated` value does `bin(datetime(2026-11-20 09:47:30), 15m)` return?",
+      "code": [
+        "print bin(datetime(2026-11-20 09:47:30), 15m)"
+      ],
+      "lang": "kql",
+      "answer": "2026-11-20T09:45:00Z",
+      "accept": [
+        "2026-11-20 09:45:00",
+        "09:45",
+        "09:45:00"
+      ],
+      "verify": false,
+      "explain": "`bin` rounds down to the start of the bucket, counted from midnight: 09:45 is the 15-minute bucket that holds 09:47:30."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A log search alert runs every 5 minutes over a 5-minute window. Logs arrive in the workspace 2 to 4 minutes after they happen. What is the risk?",
+      "options": [
+        "Late rows fall outside the window that already ran, so some failures are never counted",
+        "None: the window is computed when the row arrives",
+        "The alert fires twice for every failure",
+        "Log search alerts cannot run more often than hourly"
+      ],
+      "answer": 0,
+      "explain": "Ingestion latency is real (typically minutes). Use a window longer than the frequency (15 minutes every 5) and thresholds that tolerate it; metric alerts react faster for simple numbers."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Query the workspace for the last 30 minutes from a script.",
+      "code": [
+        "az monitor log-analytics query __1__ \"$WS\" \\",
+        "  __2__ \"AppRequests | where Success == false | count\" \\",
+        "  __3__ PT30M -o tsv"
+      ],
+      "blanks": [
+        "-w",
+        "--analytics-query",
+        "-t"
+      ],
+      "bank": [
+        "--workspace-id",
+        "-q",
+        "--since"
+      ]
+    }
+  ]
+}
