@@ -1,0 +1,125 @@
+{
+  "title": "Early evaluation, const variables and Stacks",
+  "summary": "The old pain of \"variables not allowed here\" and how each tool answers it: OpenTofu's early evaluation in backends and module sources, Terraform 1.17's const variables, and HCP Terraform Stacks for many deployments of one configuration.",
+  "minutes": 18,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Variables not allowed here",
+      "body": [
+        "Backends and module sources are read by `init`, before variables used to exist, so for years this failed:",
+        "",
+        "```text",
+        "Error: Variables not allowed",
+        "  on main.tf line 7, in terraform:",
+        "   7:     path = \"state/${var.env}.tfstate\"",
+        "Variables may not be used here.",
+        "```",
+        "",
+        "Teams worked around it with `-backend-config=envs/prod.tfbackend` files (module 5), wrapper scripts or",
+        "Terragrunt. In 2026 the tools answer differently, and both answers were checked on this machine:",
+        "",
+        "- **OpenTofu 1.8+: early evaluation.** Variables and locals that are known at `init` (no resource values) work in",
+        "  `backend`, `module` `source` and `version`, and in the `encryption` block. `tofu init -var env=prod`.",
+        "- **Terraform 1.17: `const` variables.** `variable \"env\" { type = string  const = true }` may be used in module",
+        "  `source` and provider `version` constraints. In a `backend` block, Terraform 1.17 still says *Variables may not",
+        "  be used here*: keep using `-backend-config` files there."
+      ]
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "One folder, a state per environment",
+      "prompt": [
+        "`~/infra/web` is managed with OpenTofu. Dev is applied, and its state is the default `terraform.tfstate`. Prod",
+        "must get its own state, and the team wants one folder where `-var env=...` picks both the inputs and the state.",
+        "",
+        "1. Use early evaluation: a local backend whose `path` is `state/<env>.tfstate`.",
+        "2. Move dev's existing state there (dev keeps its pet name: nothing may be recreated).",
+        "3. Initialise for prod (a new, empty state) and apply prod."
+      ],
+      "setup": ["bash \"$DOJO_FILES/tofu.sh\" early"],
+      "checks": [
+        { "name": "the backend path uses var.env",
+          "cmd": "cd ~/infra/web && grep -Eq 'path *= *\"state/\\$\\{var\\.env\\}\\.tfstate\"' *.tf",
+          "fail": "A `backend \"local\"` block with `path = \"state/${var.env}.tfstate\"` is expected." },
+        { "name": "dev's state moved, same pet",
+          "cmd": "cd ~/infra/web && jq -e --arg p \"$(cat /opt/dojo/state/devpet)\" '[.resources[] | select(.type == \"random_pet\") | .instances[0].attributes.id] == [$p]' state/dev.tfstate >/dev/null && { test ! -s terraform.tfstate || test \"$(jq '.resources | length' terraform.tfstate)\" = 0; }",
+          "fail": "`state/dev.tfstate` should hold dev's existing pet (migrate the state with `tofu init -migrate-state -var env=dev`), and the old `terraform.tfstate` should be empty." },
+        { "name": "prod has its own state, applied",
+          "cmd": "cd ~/infra/web && jq -e '[.resources[] | select(.type == \"random_pet\") | .instances[0].attributes.id | startswith(\"prod-\")] == [true]' state/prod.tfstate >/dev/null && grep -qx 'replicas=3' out/prod/web.conf",
+          "fail": "`state/prod.tfstate` should hold prod's pet (`prod-...`), and `out/prod/web.conf` say `replicas=3`." },
+        { "name": "both environments plan clean",
+          "cmd": "cd ~/infra/web && for e in dev prod; do tofu init -reconfigure -input=false -no-color -var env=$e >/dev/null && tofu plan -detailed-exitcode -input=false -no-color -var env=$e >/dev/null || exit 1; done",
+          "fail": "`tofu init -reconfigure -var env=dev` then `tofu plan -var env=dev` (and the same for prod) should say *No changes*." }
+      ],
+      "hints": [
+        "`terraform { backend \"local\" { path = \"state/${var.env}.tfstate\" } }` in a new `backend.tf`: `var.env` is known at init, so OpenTofu accepts it.",
+        "Changing the backend needs `tofu init` again. For dev, `-migrate-state` copies the existing state (`-force-copy` answers yes).",
+        "`tofu init -migrate-state -force-copy -var env=dev`, `tofu plan -var env=dev` (No changes), then `tofu init -reconfigure -var env=prod` and `tofu apply -var env=prod`."
+      ],
+      "solution": [
+        "cd ~/infra/web",
+        "cat > backend.tf <<'EOF'",
+        "terraform {",
+        "  backend \"local\" {",
+        "    path = \"state/${var.env}.tfstate\"",
+        "  }",
+        "}",
+        "EOF",
+        "tofu init -migrate-state -force-copy -var env=dev",
+        "tofu plan -detailed-exitcode -var env=dev; echo \"exit $?\"",
+        "tofu init -reconfigure -var env=prod",
+        "tofu apply -auto-approve -var env=prod",
+        "ls state"
+      ],
+      "explain": "`-migrate-state` copies, `-reconfigure` starts clean: picking the wrong one is how dev's state ends up in prod (module 5). On S3 the same idea is `key = \"web/${var.env}.tfstate\"`. Note the trade-off: one folder for every environment is less code, but a typo in `-var env=` now points a command at the other environment's state, so CI should pass it, not people."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A Terraform 1.17 repository wants `module \"db\" { source = \"./modules/db-${var.engine}\" }`. What makes this work?",
+      "options": [
+        "Declaring `variable \"engine\"` with `const = true`, so its value is known at init",
+        "Nothing: module sources can never use variables in Terraform",
+        "`depends_on = [var.engine]` on the module",
+        "Running `terraform init -upgrade`"
+      ],
+      "answer": 0,
+      "explain": "Terraform 1.17 accepts `const` variables (and literals) where `init` needs a value: module sources and provider version constraints. A const variable cannot depend on resources, which is the point: `init` must be able to resolve it without a plan."
+    },
+    {
+      "type": "learn",
+      "title": "Beyond one root module: HCP Terraform and Stacks",
+      "body": [
+        "**HCP Terraform** (and its self-hosted form, Terraform Enterprise) runs plans and applies remotely and adds what",
+        "teams otherwise build around the CLI: state storage and locking, a run queue with approvals, a private module",
+        "registry, drift detection, policy checks (Sentinel or OPA), and audit logs.",
+        "",
+        "**Stacks** (HCP Terraform, generally available) manage *many deployments of the same set of modules*, for",
+        "example three environments times four regions, as one unit:",
+        "",
+        "- `*.tfcomponent.hcl` declares **components** (each a module, with its providers and inputs);",
+        "- `*.tfdeploy.hcl` declares **deployments** (dev, prod-eu, prod-us ...) and the inputs of each;",
+        "- HCP Terraform plans each deployment, passes outputs between components, and can wait for one deployment's",
+        "  apply before starting the next. The CLI is `terraform stacks`.",
+        "",
+        "Stacks replace the folder-per-environment-per-region layouts and the scripts that loop over them, at the price",
+        "of depending on HCP Terraform. OpenTofu users get similar results with Terragrunt or their CI system's matrix",
+        "jobs."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Your team deploys the same network, cluster and app modules to 12 environment and region pairs, with a wrapper script and copy-pasted folders. Prod must only apply after staging succeeded. What does a Stack give you?",
+      "options": [
+        "One set of components, 12 deployments declared in `*.tfdeploy.hcl`, planned and applied by HCP Terraform with outputs wired between components and ordering between deployments",
+        "Faster provider downloads",
+        "State encryption",
+        "The ability to run Terraform without any state"
+      ],
+      "answer": 0,
+      "explain": "Stacks are about orchestration across many instances of one configuration. They do not change what the modules do. The cost is the platform: Stacks run in HCP Terraform, so moving away later means rebuilding that orchestration."
+    }
+  ]
+}
