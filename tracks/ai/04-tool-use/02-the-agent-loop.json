@@ -1,0 +1,269 @@
+{
+  "title": "The agent loop",
+  "summary": "Call the model; while it stops with tool_use, run the tools and send the results back with the whole assistant turn; stop at end_turn or at a turn limit.",
+  "minutes": 16,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The loop, one turn at a time",
+      "body": [
+        "A tool call takes **two requests**: one where Claude asks (`stop_reason: \"tool_use\"`), and one where you answer.",
+        "Real tasks take several rounds, so you run a loop:",
+        "",
+        "1. Send the conversation. If `stop_reason` is not `tool_use`, you are done: read the text.",
+        "2. Otherwise append Claude's **whole** assistant turn to the history (thinking blocks with their signatures, text and",
+        "   `tool_use` blocks, unchanged), run every tool it asked for, and append **one** user message with a",
+        "   `tool_result` for each `tool_use` id.",
+        "3. Go to 1, but never more than a fixed number of turns.",
+        "",
+        "Step through the timeline: the model's turns on top, your code's below, the tokens of each request and the running",
+        "cost underneath."
+      ],
+      "aiviz": {
+        "kind": "loop",
+        "title": "Where is my order? (an agent loop with prompt caching)",
+        "model": "claude-opus-5-5",
+        "limit": 8,
+        "turns": [
+          {
+            "type": "model",
+            "stop": "tool_use",
+            "usage": {
+              "input": 2900,
+              "output": 180,
+              "cacheWrite": 0,
+              "cacheRead": 0
+            },
+            "text": "I'll look up both orders.",
+            "calls": [
+              {
+                "name": "get_order_status",
+                "input": {
+                  "order_id": "A-1042"
+                }
+              },
+              {
+                "name": "get_order_status",
+                "input": {
+                  "order_id": "A-1043"
+                }
+              }
+            ],
+            "note": "Two tool_use blocks in one turn: parallel calls. Nothing is cached yet."
+          },
+          {
+            "type": "tools",
+            "results": [
+              {
+                "name": "get_order_status",
+                "ms": 38,
+                "output": "{\"status\":\"shipped\",\"carrier\":\"DHL\"}"
+              },
+              {
+                "name": "get_order_status",
+                "ms": 41,
+                "output": "{\"status\":\"packing\"}"
+              }
+            ],
+            "note": "Your code ran both and sent both tool_result blocks in ONE user message."
+          },
+          {
+            "type": "model",
+            "stop": "tool_use",
+            "usage": {
+              "input": 260,
+              "output": 90,
+              "cacheWrite": 400,
+              "cacheRead": 2900
+            },
+            "text": "A-1043 is still packing; let me check the warehouse queue.",
+            "calls": [
+              {
+                "name": "get_warehouse_queue",
+                "input": {
+                  "order_id": "A-1043"
+                }
+              }
+            ],
+            "note": "The tools and system prompt (2,900 tokens) now come from the cache at a twentieth of the price."
+          },
+          {
+            "type": "tools",
+            "results": [
+              {
+                "name": "get_warehouse_queue",
+                "ms": 2100,
+                "output": "timeout after 2 s",
+                "error": true
+              }
+            ],
+            "note": "The tool failed: send is_error: true with the reason. The model can recover."
+          },
+          {
+            "type": "model",
+            "stop": "end_turn",
+            "usage": {
+              "input": 120,
+              "output": 210,
+              "cacheWrite": 350,
+              "cacheRead": 3300
+            },
+            "text": "A-1042 shipped with DHL. A-1043 is still being packed; I could not reach the warehouse queue, so I can't give a date yet."
+          }
+        ],
+        "caption": "Step through it with the arrows. Each model turn re-sends everything before it; cache reads (green) keep that cheap."
+      }
+    },
+    {
+      "type": "mcq",
+      "prompt": "Why must the assistant's thinking blocks go back into the history unchanged?",
+      "options": [
+        "They carry a signature; the API rejects edited or missing ones and the model loses its reasoning",
+        "They are billed only once that way",
+        "The SDK cannot serialise them otherwise",
+        "They are optional; dropping them saves tokens"
+      ],
+      "answer": 0,
+      "explain": "Echo the assistant turn whole. On current models editing earlier turns invalidates thinking blocks (and the prompt cache)."
+    },
+    {
+      "type": "order",
+      "prompt": "Order one turn of the loop after a `tool_use` response.",
+      "lines": [
+        "Check that stop_reason is tool_use",
+        "Append the assistant turn, unchanged, to the history",
+        "Run each requested tool",
+        "Append one user message with a tool_result per tool_use id",
+        "Send the conversation again"
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Write the agent loop",
+      "prompt": [
+        "Write",
+        "",
+        "```csharp",
+        "static async Task<string> RunAgent(AnthropicClient client, MessageCreateParams request,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<string>> runTool, int maxTurns = 8)",
+        "```",
+        "",
+        "- start from `request.Messages` and send `request with { Messages = messages }` each turn;",
+        "- stop reason not `tool_use`: return the text blocks joined;",
+        "- `tool_use`: echo the assistant turn (thinking with `Signature`, redacted thinking, text and `ToolUseBlockParam` with",
+        "  the same `ID`, `Name` and `Input`), call `runTool(name, input)` for each tool call, and add one user message with a",
+        "  `ToolResultBlockParam { ToolUseID = ..., Content = result }` per call;",
+        "- after `maxTurns` requests without an answer, throw `InvalidOperationException`."
+      ],
+      "starter": [
+        "static async Task<string> RunAgent(AnthropicClient client, MessageCreateParams request,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<string>> runTool, int maxTurns = 8)",
+        "{",
+        "    var messages = request.Messages.ToList();",
+        "    // TODO: the loop",
+        "    throw new InvalidOperationException($\"The agent did not finish within {maxTurns} turns.\");",
+        "}"
+      ],
+      "solution": [
+        "static async Task<string> RunAgent(AnthropicClient client, MessageCreateParams request,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<string>> runTool, int maxTurns = 8)",
+        "{",
+        "    var messages = request.Messages.ToList();",
+        "    for (var turn = 0; turn < maxTurns; turn++)",
+        "    {",
+        "        var m = await client.Messages.Create(request with { Messages = messages });",
+        "        if (m.StopReason != \"tool_use\")",
+        "            return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "",
+        "        List<ContentBlockParam> echo = [];",
+        "        List<ContentBlockParam> results = [];",
+        "        foreach (var block in m.Content)",
+        "        {",
+        "            if (block.TryPickThinking(out var th)) echo.Add(new ThinkingBlockParam { Thinking = th.Thinking, Signature = th.Signature });",
+        "            else if (block.TryPickRedactedThinking(out var rt)) echo.Add(new RedactedThinkingBlockParam { Data = rt.Data });",
+        "            else if (block.TryPickText(out var tx)) echo.Add(new TextBlockParam { Text = tx.Text });",
+        "            else if (block.TryPickToolUse(out var tu))",
+        "            {",
+        "                echo.Add(new ToolUseBlockParam { ID = tu.ID, Name = tu.Name, Input = tu.Input });",
+        "                results.Add(new ToolResultBlockParam { ToolUseID = tu.ID, Content = await runTool(tu.Name, tu.Input) });",
+        "            }",
+        "        }",
+        "        messages.Add(new AssistantMessageParam { Content = echo });",
+        "        messages.Add(new UserMessageParam { Content = results });",
+        "    }",
+        "    throw new InvalidOperationException($\"The agent did not finish within {maxTurns} turns.\");",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var request = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 2048, Messages = [new UserMessageParam { Content = \"Where is A-1042?\" }] };",
+        "var fake = new FakeClaude()",
+        "    .Reply(FakeClaude.Message(\"tool_use\", FakeClaude.Thinking(), FakeClaude.Text(\"Let me check.\"), FakeClaude.ToolUse(\"toolu_01\", \"get_order_status\", new { order_id = \"A-1042\" })))",
+        "    .Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"A-1042 shipped with DHL.\")));",
+        "var ran = new List<string>();",
+        "Task<string> Run(string name, IReadOnlyDictionary<string, JsonElement> input) { ran.Add(name + \":\" + input[\"order_id\"].GetString()); return Task.FromResult(\"{\\\"status\\\":\\\"shipped\\\",\\\"carrier\\\":\\\"DHL\\\"}\"); }",
+        "string? answer = null;",
+        "await Dojo.TryAsync(\"the loop finishes\", async () => answer = await RunAgent(fake.Client(), request, Run));",
+        "Dojo.Eq(\"the final answer\", \"A-1042 shipped with DHL.\", answer);",
+        "Dojo.Eq(\"your code ran the tool with its input\", new List<string> { \"get_order_status:A-1042\" }, ran);",
+        "Dojo.Eq(\"two requests\", 2, fake.Calls.Count);",
+        "var second = fake.Calls.Count > 1 ? fake.Calls[1] : null;",
+        "Dojo.Check(\"the API accepted the follow-up (tool_result matched)\", second?.Status == 200, second?.Response ?? \"no second call\");",
+        "var msgs = second?.Body[\"messages\"] as JsonArray ?? [];",
+        "Dojo.Eq(\"user, assistant, user\", \"user,assistant,user\", string.Join(\",\", msgs.Select(x => (string?)x?[\"role\"])));",
+        "var echoed = msgs.Count > 1 ? msgs[1]?[\"content\"] as JsonArray ?? [] : [];",
+        "Dojo.Eq(\"the assistant turn is echoed whole: thinking, text, tool_use\", \"thinking,text,tool_use\", string.Join(\",\", echoed.Select(x => (string?)x?[\"type\"])));",
+        "Dojo.Eq(\"the thinking signature is kept\", \"sig_fake\", (string?)echoed.FirstOrDefault()?[\"signature\"]);",
+        "Dojo.Eq(\"the result answers toolu_01\", \"toolu_01\", (string?)(msgs.Count > 2 ? msgs[2]?[\"content\"]?[0]?[\"tool_use_id\"] : null));",
+        "var loop = new FakeClaude().Reply(FakeClaude.Message(\"tool_use\", FakeClaude.ToolUse(\"toolu_x\", \"get_order_status\", new { order_id = \"A-1\" }))).Forever();",
+        "await Dojo.ThrowsAsync<InvalidOperationException>(\"a model that never stops: stopped after maxTurns\", () => RunAgent(loop.Client(), request, Run, maxTurns: 3));",
+        "Dojo.Eq(\"exactly maxTurns requests\", 3, loop.Calls.Count);"
+      ],
+      "hints": [
+        "`for (var turn = 0; turn < maxTurns; turn++) { var m = await client.Messages.Create(request with { Messages = messages }); ... }`",
+        "For each block: `TryPickThinking` -> `new ThinkingBlockParam { Thinking = th.Thinking, Signature = th.Signature }`; `TryPickToolUse` -> `new ToolUseBlockParam { ID = tu.ID, Name = tu.Name, Input = tu.Input }` plus a `ToolResultBlockParam`.",
+        "`messages.Add(new AssistantMessageParam { Content = echo }); messages.Add(new UserMessageParam { Content = results });`"
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Or let the SDK run the loop",
+      "body": [
+        "The C# SDK has a **tool runner** (beta): define the tools with the beta types and iterate; it calls the API, runs your",
+        "tools and feeds the results back until the model is done.",
+        "",
+        "```csharp",
+        "using Anthropic.Models.Beta.Messages;",
+        "",
+        "var runner = client.Beta.Messages.ToolRunner(betaParams);",
+        "await foreach (BetaMessage message in runner)",
+        "    foreach (var block in message.Content)",
+        "        if (block.TryPickText(out var text)) Console.WriteLine(text.Text);",
+        "```",
+        "",
+        "Use it for simple, read-only tools. Write the loop yourself when you need what a production agent needs: a person",
+        "approving side effects, a per-conversation token budget, detection of a model calling the same tool over and over,",
+        "and logging of every turn. That is the rest of this module."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Your loop has no turn limit. What can happen in production?",
+      "options": [
+        "A model that keeps calling a tool runs up requests and cost until something else times out",
+        "Nothing: models always stop",
+        "The API stops it after 3 turns",
+        "The SDK throws after 10 turns"
+      ],
+      "answer": 0,
+      "explain": "Always bound the loop (turns, tokens or time) and return something useful when the bound is hit. The boss of this module is exactly that incident."
+    }
+  ],
+  "cards": [
+    {
+      "front": "In the agent loop, what goes in the user message after a tool_use turn?",
+      "back": "One `tool_result` block per `tool_use` id of the previous assistant turn, all in that one message."
+    }
+  ]
+}

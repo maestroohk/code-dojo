@@ -1,0 +1,191 @@
+{
+  "title": "Parallel calls and tool errors",
+  "summary": "Run every tool call of a turn (concurrently when it is safe), answer them all in one message in order, and turn failures into is_error results the model can recover from.",
+  "minutes": 14,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Several calls, one answer",
+      "body": [
+        "Claude may ask for **several tools in one turn** (\"look up A-1042 and A-1043\"). Run them all, concurrently when they are",
+        "independent reads, and put **all** the `tool_result` blocks in **one** user message, one per `tool_use` id. Sending",
+        "them as separate messages, or missing one, is a 400:",
+        "",
+        "```text",
+        "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_02.",
+        "Each `tool_use` block must have a corresponding `tool_result` block in the next message.",
+        "```",
+        "",
+        "**Failures are results, not exceptions.** A timeout, a 404 from your database, an unknown tool name: answer that call",
+        "with `IsError = true` and a short reason. The model can retry, try another tool, or tell the user. If your loop throws",
+        "instead, the whole conversation dies for one flaky dependency. Keep the message useful and safe: \"warehouse API timed",
+        "out after 2 s\", not a stack trace with connection strings.",
+        "",
+        "Want at most one call per turn (calls that must happen in order)? `ToolChoice = new ToolChoiceAuto { DisableParallelToolUse = true }`."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Claude returned two `tool_use` blocks. How do you answer?",
+      "options": [
+        "One user message containing two `tool_result` blocks, one per id",
+        "Two user messages, one result each",
+        "One `tool_result` with both outputs joined",
+        "Answer the first; Claude will ask for the second again"
+      ],
+      "answer": 0,
+      "explain": "Every tool_use id of the previous turn needs its tool_result in the very next (single) user message."
+    },
+    {
+      "type": "sort",
+      "prompt": "Where should this failure go?",
+      "buckets": [
+        "A tool_result with is_error: true",
+        "An exception in your code (stop the loop)"
+      ],
+      "items": [
+        [
+          "The order database timed out",
+          0
+        ],
+        [
+          "The model asked for a tool that does not exist",
+          0
+        ],
+        [
+          "The order id belongs to another customer",
+          0
+        ],
+        [
+          "The model's input failed your validation",
+          0
+        ],
+        [
+          "The API key was rejected (401)",
+          1
+        ],
+        [
+          "The user cancelled the request",
+          1
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Run all the tools of a turn",
+      "prompt": [
+        "Write",
+        "",
+        "```csharp",
+        "static async Task<List<ContentBlockParam>> RunTools(Message m,",
+        "    IReadOnlyDictionary<string, Func<IReadOnlyDictionary<string, JsonElement>, Task<string>>> tools)",
+        "```",
+        "",
+        "- one `ToolResultBlockParam` per `tool_use` block of `m`, **in the same order**, with the same id;",
+        "- run them **concurrently** (`Task.WhenAll`);",
+        "- an unknown tool name: `IsError = true`, content `Unknown tool: {name}`;",
+        "- a tool that throws: `IsError = true`, content `{name} failed: {exception message}`.",
+        "",
+        "The tests send your results back to the fake API (it checks every id is answered) and time the tools."
+      ],
+      "starter": [
+        "static async Task<List<ContentBlockParam>> RunTools(Message m,",
+        "    IReadOnlyDictionary<string, Func<IReadOnlyDictionary<string, JsonElement>, Task<string>>> tools)",
+        "{",
+        "    var results = new List<ContentBlockParam>();",
+        "    // TODO",
+        "    return results;",
+        "}"
+      ],
+      "solution": [
+        "static async Task<List<ContentBlockParam>> RunTools(Message m,",
+        "    IReadOnlyDictionary<string, Func<IReadOnlyDictionary<string, JsonElement>, Task<string>>> tools)",
+        "{",
+        "    var calls = new List<ToolUseBlock>();",
+        "    foreach (var block in m.Content)",
+        "        if (block.TryPickToolUse(out var tu)) calls.Add(tu);",
+        "",
+        "    async Task<ContentBlockParam> One(ToolUseBlock tu)",
+        "    {",
+        "        if (!tools.TryGetValue(tu.Name, out var run))",
+        "            return new ToolResultBlockParam { ToolUseID = tu.ID, Content = $\"Unknown tool: {tu.Name}\", IsError = true };",
+        "        try",
+        "        {",
+        "            return new ToolResultBlockParam { ToolUseID = tu.ID, Content = await run(tu.Input) };",
+        "        }",
+        "        catch (Exception e)",
+        "        {",
+        "            return new ToolResultBlockParam { ToolUseID = tu.ID, Content = $\"{tu.Name} failed: {e.Message}\", IsError = true };",
+        "        }",
+        "    }",
+        "",
+        "    return [.. await Task.WhenAll(calls.Select(One))];",
+        "}"
+      ],
+      "template": [
+        "static List<ContentBlockParam> Echo(Message m)",
+        "{",
+        "    List<ContentBlockParam> echo = [];",
+        "    foreach (var b in m.Content)",
+        "    {",
+        "        if (b.TryPickThinking(out var th)) echo.Add(new ThinkingBlockParam { Thinking = th.Thinking, Signature = th.Signature });",
+        "        else if (b.TryPickText(out var tx)) echo.Add(new TextBlockParam { Text = tx.Text });",
+        "        else if (b.TryPickToolUse(out var tu)) echo.Add(new ToolUseBlockParam { ID = tu.ID, Name = tu.Name, Input = tu.Input });",
+        "    }",
+        "    return echo;",
+        "}",
+        "",
+        "    {{CODE}}",
+        "    var fake = new FakeClaude()",
+        "        .Reply(FakeClaude.Message(\"tool_use\",",
+        "            FakeClaude.ToolUse(\"toolu_01\", \"get_order_status\", new { order_id = \"A-1042\" }),",
+        "            FakeClaude.ToolUse(\"toolu_02\", \"get_order_status\", new { order_id = \"A-1043\" }),",
+        "            FakeClaude.ToolUse(\"toolu_03\", \"get_warehouse_queue\", new { order_id = \"A-1043\" }),",
+        "            FakeClaude.ToolUse(\"toolu_04\", \"delete_everything\", new { })))",
+        "        .Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"done\")));",
+        "    var client = fake.Client();",
+        "    var request = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = \"Where are A-1042 and A-1043?\" }] };",
+        "    var m = await client.Messages.Create(request);",
+        "    var tools = new Dictionary<string, Func<IReadOnlyDictionary<string, JsonElement>, Task<string>>>",
+        "    {",
+        "        [\"get_order_status\"] = async input => { await Task.Delay(300); return $\"{input[\"order_id\"].GetString()}: shipped\"; },",
+        "        [\"get_warehouse_queue\"] = async _ => { await Task.Delay(300); throw new TimeoutException(\"warehouse API timed out after 2 s\"); },",
+        "    };",
+        "    var sw = System.Diagnostics.Stopwatch.StartNew();",
+        "    var results = await RunTools(m, tools);",
+        "    var took = sw.Elapsed;",
+        "    await client.Messages.Create(request with { Messages = [.. request.Messages, new AssistantMessageParam { Content = Echo(m) }, new UserMessageParam { Content = results }] });",
+        "    var sent = fake.Last!;",
+        "    Dojo.Check(\"the API accepted the results (every id answered)\", sent.Status == 200, sent.Response);",
+        "    var r = sent.Body[\"messages\"]?[2]?[\"content\"] as JsonArray ?? [];",
+        "    Dojo.Eq(\"one result per call, in order\", \"toolu_01,toolu_02,toolu_03,toolu_04\", string.Join(\",\", r.Select(x => (string?)x?[\"tool_use_id\"])));",
+        "    Dojo.Eq(\"results\", \"A-1042: shipped|A-1043: shipped\", string.Join(\"|\", r.Take(2).Select(x => FakeClaude.TextOf(x?[\"content\"]))));",
+        "    Dojo.Eq(\"a failing tool: is_error with the reason\", \"true get_warehouse_queue failed: warehouse API timed out after 2 s\", (r.Count > 2 ? $\"{(bool?)r[2]?[\"is_error\"] == true} \".ToLowerInvariant() + FakeClaude.TextOf(r[2]?[\"content\"]) : \"\"));",
+        "    Dojo.Eq(\"an unknown tool: is_error\", \"true Unknown tool: delete_everything\", (r.Count > 3 ? $\"{(bool?)r[3]?[\"is_error\"] == true} \".ToLowerInvariant() + FakeClaude.TextOf(r[3]?[\"content\"]) : \"\"));",
+        "    Dojo.Check(\"the tools ran concurrently\", took < TimeSpan.FromMilliseconds(800), $\"took {took.TotalMilliseconds:0} ms for three 300 ms tools\");"
+      ],
+      "hints": [
+        "Collect the `ToolUseBlock`s first, then `await Task.WhenAll(calls.Select(One))` keeps their order.",
+        "In `One`: `tools.TryGetValue(tu.Name, out var run)`; wrap `await run(tu.Input)` in `try` / `catch (Exception e)`."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "Results come back in the order of the tasks, not the order they finish. What does this print?",
+      "code": [
+        "async Task<string> Work(string name, int ms) { await Task.Delay(ms); return name; }",
+        "var results = await Task.WhenAll(Work(\"a\", 60), Work(\"b\", 10), Work(\"c\", 30));",
+        "Console.WriteLine(string.Join(\",\", results));"
+      ],
+      "answer": "a,b,c",
+      "explain": "`Task.WhenAll` returns results in the order of the tasks you passed, so matching tool_result blocks to tool_use ids stays easy."
+    }
+  ],
+  "cards": [
+    {
+      "front": "A tool fails (timeout). What does your agent loop send?",
+      "back": "A `tool_result` for that id with `is_error: true` and a short, safe reason; the loop continues so the model can recover."
+    }
+  ]
+}
