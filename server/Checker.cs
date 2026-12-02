@@ -42,7 +42,11 @@ public sealed class Checker(CSharpRunner runner)
         if (step["xunit"] is JsonObject spec && spec["target"] is not null)
             return await XunitCheck.LearnerTests(runner, spec, code, results, files, web, efCore);
         var otel = CSharpRunner.HasOtel((string?)step["framework"]);
-        var (program, diags) = runner.Compile(wrapped is null ? code : "", (string?)step["template"], web, efCore: efCore, extra: files, xunit: xunit, otel: otel);
+        // gRPC steps: the step's .proto is compiled by the real protoc first (CSharpRunner.Rpc.cs).
+        var (protoFiles, protoErrors) = CSharpRunner.GenerateProto(step["proto"]);
+        if (protoErrors.Count > 0) return new(false, false, protoErrors, results, "", "", false, 0);
+        if (protoFiles.Count > 0) files = [.. files ?? [], .. protoFiles];
+        var (program, diags) = runner.Compile(wrapped is null ? code : "", (string?)step["template"], web, efCore: efCore, extra: files, xunit: xunit, otel: otel, rpc: (string?)step["framework"]);
         if (program is null)
             return new(false, false, diags, results, "", "", false, 0);
 
