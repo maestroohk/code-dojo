@@ -16,6 +16,9 @@ import { dddViz } from './dddviz.js';
 /** The architecture topic's learn-card visuals (one line in steps.js learn()): "archgraph" and "dddviz". */
 export const archVisuals = step => (step.archgraph || step.dddviz) ? [step.archgraph && archGraph(step.archgraph), step.dddviz && dddViz(step.dddviz)] : null;
 
+/** replaceChildren that skips empty parts (null, false, 0) and flattens lists, like h() does. */
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false && k !== 0 && k !== ''));
+
 const SVGNS = 'http://www.w3.org/2000/svg';
 const s = (tag, attrs = {}, ...kids) => {
   const el = document.createElementNS(SVGNS, tag);
@@ -41,12 +44,12 @@ export function archGraph(card) {
   const original = sourcesOf(card);
   let files = original.map(f => ({ ...f }));
   const splitCode = !card.files?.length;           // one text with "// File:" markers: edited as one text
-  const graphBox = h('div.ag-graph', h('div.muted.small', 'Compiling the code and reading its dependenciesâ€¦'));
+  const graphBox = h('div.ag-graph', h('div.muted.small', 'Compiling the code and reading its dependencies…'));
   const detail = h('div.ag-detail', h('div.muted.small', 'Click a type or an arrow to see where the dependency comes from.'));
   const summary = h('div.ag-summary');
   const listBox = h('div.ag-lists');
   const editBox = h('div.ag-edit', { hidden: true });
-  const editBtn = h('button.mini', { type: 'button', onclick: () => toggleEdit() }, 'âœŽ Edit the code');
+  const editBtn = h('button.mini', { type: 'button', onclick: () => toggleEdit() }, '✎ Edit the code');
   let data = null, selected = null, editors = [];
 
   async function draw() {
@@ -55,23 +58,23 @@ export function archGraph(card) {
       if (splitCode) req.code = files[0].code; else req.files = files;
       data = await api('archgraph', req);
     } catch {
-      graphBox.replaceChildren(h('div.diag.error', 'Could not reach the dojo server. Is it still running?'));
+      fill(graphBox, h('div.diag.error', 'Could not reach the dojo server. Is it still running?'));
       return;
     }
-    if (data.error) { graphBox.replaceChildren(h('div.diag.error', data.error)); summary.replaceChildren(); listBox.replaceChildren(); return; }
+    if (data.error) { fill(graphBox, h('div.diag.error', data.error)); fill(summary); fill(listBox); return; }
     render();
   }
 
   function render() {
     const { nodes, edges, frameworks, cycles, diagnostics } = data;
     const bad = edges.filter(e => e.violation);
-    summary.replaceChildren(
+    fill(summary, 
       chip(`${nodes.length} types`), chip(`${edges.length} dependencies`),
       chip(bad.length ? `${bad.length} rule violation${bad.length > 1 ? 's' : ''}` : 'No violations', bad.length ? 'bad' : 'good'),
       cycles.length && chip(`Cycle: ${cycles.join(', ')}`, 'bad'),
       diagnostics.length && chip(`${diagnostics.length} compile error${diagnostics.length > 1 ? 's' : ''}`, 'warn'));
-    graphBox.replaceChildren(svgGraph(nodes, edges, frameworks));
-    listBox.replaceChildren(
+    fill(graphBox, svgGraph(nodes, edges, frameworks));
+    fill(listBox, 
       diagnostics.length ? h('div.ag-diags', h('div.ag-h', 'Compile errors (the graph shows what could be bound)'),
         diagnostics.map(d => h('div.diag.error.small', `${d.file} line ${d.line}: ${d.id} ${d.message}`))) : null,
       h('div.ag-viol', h('div.ag-h', bad.length ? 'Dependency rule violations' : 'Dependency rule'),
@@ -87,8 +90,8 @@ export function archGraph(card) {
 
   function violationRow(e) {
     return h('button.ag-vrow', { type: 'button', onclick: () => select('edge', key(e)) },
-      h('div.ag-vhead', h('b', nameOf(e.from)), h('span.ag-arrow', 'â†’'), h('b', nameOf(e.to)),
-        h('span.muted.small', ` ${layerOf(e.from)} â†’ ${layerOf(e.to)} Â· ${e.file}:${e.line}`)),
+      h('div.ag-vhead', h('b', nameOf(e.from)), h('span.ag-arrow', '→'), h('b', nameOf(e.to)),
+        h('span.muted.small', ` ${layerOf(e.from)} → ${layerOf(e.to)} · ${e.file}:${e.line}`)),
       h('code.ag-vcode', { html: highlight(e.text, 'csharp') }),
       h('div.small.ag-why', e.why));
   }
@@ -136,7 +139,8 @@ export function archGraph(card) {
     frameworks.forEach((f, i) => pos.set('fw:' + f, { x: fwX, y: 36 + i * (BOX_H + GAP_Y), w: FW_W, h: BOX_H }));
     const width = fwX + (frameworks.length ? FW_W + 8 : 0);
 
-    const svg = s('svg', { viewBox: `0 0 ${width} ${totalH}`, class: 'ag-svg', role: 'img', 'aria-label': 'Dependency graph of the code, by layer' });
+    const svg = s('svg', { viewBox: `0 0 ${width} ${totalH}`, class: 'ag-svg', role: 'img',
+      style: `min-width:${Math.min(560, width)}px;max-width:${Math.round(width * (width < 600 ? 1.6 : 1.15))}px`, /* a small graph is not blown up */ 'aria-label': 'Dependency graph of the code, by layer' });
     svg.append(s('defs', {},
       s('marker', { id: 'ag-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, s('path', { d: 'M0,0 L10,5 L0,10 z', class: 'ag-head' })),
       s('marker', { id: 'ag-arrow-bad', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, s('path', { d: 'M0,0 L10,5 L0,10 z', class: 'ag-head bad' }))));
@@ -154,7 +158,9 @@ export function archGraph(card) {
     for (const e of edges) {
       const a = pos.get(e.from), b = pos.get(e.to);
       if (!a || !b) continue;
-      const path = s('path', { d: route(a, b, e.to.startsWith('fw:')), class: `ag-edge${e.violation ? ' bad' : ''}`, 'marker-end': `url(#${e.violation ? 'ag-arrow-bad' : 'ag-arrow'})` });
+      // Two types that use each other: draw the two arrows side by side, not on top of each other.
+      const off = edges.some(o => o.from === e.to && o.to === e.from) ? (e.from < e.to ? -10 : 10) : 0;
+      const path = s('path', { d: route(a, b, e.to.startsWith('fw:'), off), class: `ag-edge${e.violation ? ' bad' : ''}`, 'marker-end': `url(#${e.violation ? 'ag-arrow-bad' : 'ag-arrow'})` });
       const hit = s('path', { d: path.getAttribute('d'), class: 'ag-edge-hit' }, s('title', {}, `${nameOf(e.from)} ${KIND_WORD[e.kind] || 'uses'} ${nameOf(e.to)}`));
       hit.addEventListener('click', ev => { ev.stopPropagation(); select('edge', key(e)); });
       const g = s('g', { 'data-from': e.from, 'data-to': e.to }, path, hit);
@@ -168,7 +174,7 @@ export function archGraph(card) {
       const p = pos.get(id);
       const g = s('g', { class: `ag-node${extra}`, transform: `translate(${p.x},${p.y})`, tabindex: 0, 'data-id': id },
         s('rect', { width: p.w, height: p.h, rx: 8 }),
-        s('text', { x: 10, y: 17, class: 'ag-name' }, label.length > 20 ? label.slice(0, 19) + 'â€¦' : label),
+        s('text', { x: 10, y: 17, class: 'ag-name' }, label.length > 20 ? label.slice(0, 19) + '…' : label),
         s('text', { x: 10, y: 31, class: 'ag-kind' }, sub), s('title', {}, label));
       g.addEventListener('click', () => select('node', id));
       g.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); select('node', id); } });
@@ -198,8 +204,8 @@ export function archGraph(card) {
   }
 
   /** A gentle curve between two boxes: down or up between bands, an arc within a band, sideways to a framework. */
-  function route(a, b, toFw) {
-    const cx = r => r.x + r.w / 2, cy = r => r.y + r.h / 2;
+  function route(a, b, toFw, off = 0) {
+    const cx = r => r.x + r.w / 2 + off, cy = r => r.y + r.h / 2;
     if (toFw) {
       const x1 = a.x + a.w, y1 = cy(a), x2 = b.x, y2 = cy(b);
       return `M${x1},${y1} C${x1 + 60},${y1} ${x2 - 60},${y2} ${x2 - 2},${y2}`;
@@ -223,9 +229,9 @@ export function archGraph(card) {
       const out = data.edges.filter(e => e.from === id), inc = data.edges.filter(e => e.to === id);
       svg?.lit([id]);
       const dep = (e, other) => h('button.ag-dep', { type: 'button', onclick: () => select('edge', key(e)) },
-        h(`span.ag-dot${e.violation ? '.bad' : ''}`), h('b', nameOf(other)), h('span.muted.small', ` ${e.kind}${e.count > 1 ? ` Ã—${e.count}` : ''} Â· line ${e.line}`));
-      detail.replaceChildren(
-        h('div.ag-dhead', h('b', isFw ? id.slice(3) : n.name), h('span.muted.small', isFw ? ' framework' : ` ${n.kind} in ${n.layer} Â· ${n.file}:${n.line}`)),
+        h(`span.ag-dot${e.violation ? '.bad' : ''}`), h('b', nameOf(other)), h('span.muted.small', ` ${e.kind}${e.count > 1 ? ` ×${e.count}` : ''} · line ${e.line}`));
+      fill(detail, 
+        h('div.ag-dhead', h('b', isFw ? id.slice(3) : n.name), h('span.muted.small', isFw ? ' framework' : ` ${n.kind} in ${n.layer} · ${n.file}:${n.line}`)),
         !isFw && h('div.muted.small', n.namespace || '(global namespace)'),
         h('div.ag-h', `Depends on (${out.length})`), out.length ? out.map(e => dep(e, e.to)) : h('div.muted.small', 'Nothing in this code.'),
         h('div.ag-h', `Used by (${inc.length})`), inc.length ? inc.map(e => dep(e, e.from)) : h('div.muted.small', 'Nothing in this code.'));
@@ -233,9 +239,9 @@ export function archGraph(card) {
       const e = data.edges.find(x => key(x) === id);
       if (!e) return;
       svg?.lit([e.from, e.to], id);
-      detail.replaceChildren(
+      fill(detail, 
         h('div.ag-dhead', h('b', nameOf(e.from)), h('span', ` ${KIND_WORD[e.kind] || 'uses'} `), h('b', nameOf(e.to))),
-        h('div.muted.small', `${layerOf(e.from)} â†’ ${layerOf(e.to)} Â· ${e.file} line ${e.line}${e.count > 1 ? ` (and ${e.count - 1} more use${e.count > 2 ? 's' : ''})` : ''}`),
+        h('div.muted.small', `${layerOf(e.from)} → ${layerOf(e.to)} · ${e.file} line ${e.line}${e.count > 1 ? ` (and ${e.count - 1} more use${e.count > 2 ? 's' : ''})` : ''}`),
         h('pre.code.ag-snip', h('code', { html: highlight(e.text, 'csharp') })),
         e.violation ? h('div.ag-why.bad', { html: inline(e.why) }) : h('div.ag-why.good.small', 'Allowed: this arrow points the way the rules allow.'));
     }
@@ -243,20 +249,20 @@ export function archGraph(card) {
   }
 
   function toggleEdit() {
-    if (!editBox.hidden) { editBox.hidden = true; editBtn.textContent = 'âœŽ Edit the code'; return; }
+    if (!editBox.hidden) { editBox.hidden = true; editBtn.textContent = '✎ Edit the code'; return; }
     editBtn.textContent = 'Hide the code';
     editBox.hidden = false;
     if (editors.length) return;
     const tabs = h('div.ag-tabs');
     const slot = h('div.ag-editor');
     editors = files.map((f, i) => createEditor({ value: f.code, path: f.path, minLines: 8, files: () => files.map((g, j) => ({ path: g.path, code: editors[j]?.value ?? g.code })), onRun: () => redraw() }));
-    const show = i => { slot.replaceChildren(editors[i].el); [...tabs.children].forEach((t, j) => t.classList.toggle('on', i === j)); };
+    const show = i => { fill(slot, editors[i].el); [...tabs.children].forEach((t, j) => t.classList.toggle('on', i === j)); };
     files.forEach((f, i) => tabs.append(h('button.ag-tab', { type: 'button', onclick: () => show(i) }, f.path)));
     show(0);
     const redraw = () => { files = files.map((f, i) => ({ ...f, code: editors[i].value })); selected = null; draw(); };
     editBox.append(files.length > 1 ? tabs : null, slot,
       h('div.code-tools',
-        h('button.btn.ghost', { type: 'button', onclick: redraw }, 'âŸ³ Redraw the graph'),
+        h('button.btn.ghost', { type: 'button', onclick: redraw }, '⟳ Redraw the graph'),
         h('button.btn.ghost', { type: 'button', onclick: () => { editors.forEach((ed, i) => { ed.value = original[i].code; }); redraw(); } }, 'Reset'),
         h('span.muted.small', splitCode ? 'Change the code, or paste your own (start each file with a // File: Name.cs line), then redraw.' : 'Change any file, then redraw.')));
   }

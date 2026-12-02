@@ -22,6 +22,9 @@
 // server/ArchViz.cs (DddViz) checks the shapes in `dojo validate`.
 import { h, md, inline, shuffle } from './util.js';
 
+/** replaceChildren that skips empty parts (null, false, 0) and flattens lists, like h() does. */
+const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false && k !== 0 && k !== ''));
+
 const SVGNS = 'http://www.w3.org/2000/svg';
 const s = (tag, attrs = {}, ...kids) => {
   const el = document.createElementNS(SVGNS, tag);
@@ -66,7 +69,7 @@ const RELATION = {
 function contextMap(viz) {
   const ctxs = viz.contexts || [];
   const cols = viz.columns || Math.min(3, ctxs.length);
-  const W = 220, GX = 130, GY = 96, PAD = 30;
+  const W = 220, GX = 190, GY = 110, PAD = 30;
   const heightOf = c => 64 + Math.ceil(list(c.items).length / 2) * 24;
   const placed = ctxs.map((c, i) => ({ ...c, col: c.at ? c.at[0] : i % cols, row: c.at ? c.at[1] : Math.floor(i / cols) }));
   const rowH = [];
@@ -96,23 +99,32 @@ function contextMap(viz) {
     const bad = !!r.flag;
     const g = s('g', { class: `dv-rel${bad ? ' bad' : ''}`, tabindex: 0 });
     g.append(s('line', { x1, y1, x2, y2, class: 'dv-rel-line' }), s('line', { x1, y1, x2, y2, class: 'dv-rel-hit' }));
-    const badge = (t, labels, cls) => {
-      const [bx, by] = at(t);
-      const text = labels.join(' · ');
-      const wpx = 14 + text.length * 7;
-      g.append(s('rect', { x: bx - wpx / 2, y: by - 11, width: wpx, height: 22, rx: 11, class: `dv-end ${cls}` }),
-        s('text', { x: bx, y: by + 4, class: 'dv-end-t' }, text));
+    // End badges sit just outside each zone; the label in the middle gets what room is left.
+    const len = Math.hypot(x2 - x1, y2 - y1) || 1;
+    const endText = labels => labels.join(' · ');
+    const endW = labels => 14 + endText(labels).length * 7;
+    const upL = ['U', ...list(r.upstream)], downL = ['D', ...list(r.downstream)];
+    const badge = (labels, cls, fromStart) => {
+      const d = Math.min(endW(labels) / 2 + 4, len / 2 - 4);
+      const [bx, by] = at(fromStart ? d / len : 1 - d / len);
+      g.append(s('rect', { x: bx - endW(labels) / 2, y: by - 11, width: endW(labels), height: 22, rx: 11, class: `dv-end ${cls}` }),
+        s('text', { x: bx, y: by + 4, class: 'dv-end-t' }, endText(labels)));
     };
-    badge(0.16, ['U', ...list(r.upstream)], 'up');
-    badge(0.84, ['D', ...list(r.downstream)], 'down');
     const kind = RELATION[r.kind]?.[0];
-    const mid = r.label || kind;
-    if (mid || bad) {
-      const [mx, my] = at(0.5);
-      const text = bad ? `⚠ ${r.flag}` : mid;
-      const wpx = 16 + text.length * 6.4;
-      g.append(s('rect', { x: mx - wpx / 2, y: my - 11, width: wpx, height: 22, rx: 6, class: 'dv-mid' }), s('text', { x: mx, y: my + 4, class: 'dv-mid-t' }, text));
+    const mid = bad ? `⚠ ${r.flag}` : r.label || kind;
+    if (mid) {
+      const room = len - endW(upL) - endW(downL) - 20;
+      const fits = Math.max(4, Math.floor((room - 16) / 6.4));
+      const text = mid.length > fits ? mid.slice(0, Math.max(3, fits - 1)) + '…' : mid;
+      if (room > 40) {
+        const [mx, my] = at(0.5);
+        const wpx = 16 + text.length * 6.4;
+        g.append(s('rect', { x: mx - wpx / 2, y: my - 11, width: wpx, height: 22, rx: 6, class: 'dv-mid' }), s('text', { x: mx, y: my + 4, class: 'dv-mid-t' }, text));
+      }
+      g.append(s('title', {}, mid));
     }
+    badge(upL, 'up', true);
+    badge(downL, 'down', false);
     g.addEventListener('click', () => pickRel(i));
     g.addEventListener('keydown', ev => { if (ev.key === 'Enter') pickRel(i); });
     relEls.push(g);
@@ -137,14 +149,14 @@ function contextMap(viz) {
     zoneEls.set(id, g);
     zoneGroup.append(g);
   }
-  svg.append(relGroup, zoneGroup);
+  svg.append(zoneGroup, relGroup);   // relations on top, so their labels are never hidden by a zone
 
   const term = ([name, text]) => h('div.dv-term', h('b', name), h('span', ' ' + text));
   function pickCtx(id) {
     const c = box.get(id).c, type = c.type || 'supporting';
     for (const [k, g] of zoneEls) g.classList.toggle('sel', k === id);
     relEls.forEach((g, i) => g.classList.toggle('sel', [viz.relations[i].up, viz.relations[i].down].includes(id)));
-    detail.replaceChildren(h('div.dv-dhead', h('b', c.name)), term(SUBDOMAIN[type] || [type, '']),
+    fill(detail, h('div.dv-dhead', h('b', c.name)), term(SUBDOMAIN[type] || [type, '']),
       c.note && h('div.dv-dnote', { html: md(c.note) }),
       list(c.items).length && h('div.small.muted', 'Inside: ' + list(c.items).join(', ')));
   }
@@ -154,7 +166,7 @@ function contextMap(viz) {
     zoneEls.get(r.up)?.classList.add('sel'); zoneEls.get(r.down)?.classList.add('sel');
     relEls.forEach((g, j) => g.classList.toggle('sel', i === j));
     const name = id => box.get(id)?.c.name || id;
-    detail.replaceChildren(
+    fill(detail, 
       h('div.dv-dhead', h('b', name(r.up)), h('span.muted', ' upstream → downstream '), h('b', name(r.down))),
       r.flag && h('div.dv-flag', { html: inline('⚠ ' + r.flag) }),
       r.kind && term(RELATION[r.kind] || [r.kind, '']),
@@ -165,7 +177,9 @@ function contextMap(viz) {
 
   const legend = h('div.dv-legend', Object.entries(SUBDOMAIN).filter(([k]) => ctxs.some(c => (c.type || 'supporting') === k))
     .map(([k, [label]]) => h('span', h(`i.dv-sw.t-${k}`), label)), h('span.muted', 'U upstream · D downstream · OHS open host service · PL published language · ACL anti-corruption layer · CF conformist'));
-  return h('div.dv-mapwrap', h('div.dv-main', h('div.dv-canvas', svg), detail), legend);
+  const name = id => box.get(id)?.c.name || id;
+  const flags = (viz.relations || []).map((r, i) => r.flag && h('button.dv-flagrow', { type: 'button', onclick: () => pickRel(i) }, `⚠ ${name(r.up)} → ${name(r.down)}: `, h('span', { html: inline(r.flag) })));
+  return h('div.dv-mapwrap', h('div.dv-main', h('div.dv-canvas', svg), detail), flags, legend);
 }
 
 // ---------------------------------------------------------------- event storming
@@ -197,7 +211,7 @@ function eventStorm(viz) {
   const sticky = (kind, text, extra = {}) => h(`div.es-sticky.k-${kind}`, extra, h('span', text));
 
   function paint() {
-    board.replaceChildren(
+    fill(board, 
       h('div.es-rowhead.es-time', ''), ...cols.map((_, i) => h('div.es-colhead', `${i + 1}`)),
       ...rows.flatMap(kind => [
         h('div.es-rowhead', { title: STICKY[kind][1] }, STICKY[kind][0]),
@@ -214,7 +228,7 @@ function eventStorm(viz) {
         }),
       ]));
     if (arrange) {
-      trayEl.replaceChildren(h('span.es-tray-label.small', tray.length ? 'Events (in no particular order):' : 'All events placed.'),
+      fill(trayEl, h('span.es-tray-label.small', tray.length ? 'Events (in no particular order):' : 'All events placed.'),
         ...tray.map(ev => sticky('event', ev.text, {
           class: `es-sticky k-event${picked === ev.i ? ' picked' : ''}`, draggable: 'true', tabindex: 0,
           onclick: () => { picked = picked === ev.i ? null : ev.i; paint(); },
@@ -334,7 +348,7 @@ function styles(viz) {
   const pick = key => {
     [...tabs.children].forEach(t => t.classList.toggle('on', t.dataset.key === key));
     const st = STYLE[key];
-    stage.replaceChildren(h('div.st-canvas', DRAW[key]()),
+    fill(stage, h('div.st-canvas', DRAW[key]()),
       h('div.st-text', h('div.st-name', st.name),
         h('div.st-row', h('b', 'Pays off when: '), st.when),
         h('div.st-row', h('b', 'Costs: '), st.cost),
@@ -367,11 +381,11 @@ const DRAW = {
     const pts = [...Array(6)].map((_, i) => { const a = Math.PI / 3 * i; return `${cx + r * Math.cos(a)},${cy + r * Math.sin(a)}`; }).join(' ');
     svg.append(s('polygon', { points: pts, class: 'st-box core' }), label(cx, cy - 8, 'Application core', 'mid b'), label(cx, cy + 10, 'domain model + use cases', 'mid sub'));
     const ports = [[cx - 96, cy - 50, 'PlaceOrder', 'in'], [cx - 96, cy + 50, 'GetOrder', 'in'], [cx + 96, cy - 50, 'IOrderRepository', 'out'], [cx + 96, cy + 50, 'IPaymentGateway', 'out']];
-    for (const [x, y, name, dir] of ports) svg.append(s('rect', { x: x - 44, y: y - 12, width: 88, height: 24, rx: 6, class: `st-port ${dir}` }), label(x, y + 4, name, 'mid port'));
+    for (const [x, y, name, dir] of ports) svg.append(s('rect', { x: x - 58, y: y - 12, width: 116, height: 24, rx: 6, class: `st-port ${dir}` }), label(x, y + 4, name, 'mid port'));
     const adapters = [[60, cy - 70, 'HTTP API', 'in'], [60, cy + 10, 'Message consumer', 'in'], [60, cy + 90, 'xUnit tests', 'in'], [560, cy - 50, 'EF Core repository', 'out'], [560, cy + 50, 'Payment HTTP client', 'out']];
     for (const [x, y, name, dir] of adapters) {
       svg.append(s('rect', { x: x - 56, y: y - 16, width: 112, height: 32, rx: 8, class: `st-box adapter ${dir}` }), label(x, y + 4, name, 'mid'));
-      const tx = dir === 'in' ? cx - 140 : cx + 140;
+      const tx = dir === 'in' ? cx - 154 : cx + 154;
       svg.append(dir === 'in' ? arrow(x + 56, y, tx, y < cy ? cy - 50 : cy + 50) : arrow(x - 56, y, tx, y));
     }
     svg.append(label(60, 24, 'Driving adapters', 'mid sub'), label(560, 24, 'Driven adapters', 'mid sub'), label(cx, 316, 'Adapters depend on the ports; the core knows no adapter.', 'mid sub'));
