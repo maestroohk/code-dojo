@@ -14,7 +14,7 @@ const ART = { user: 'users', frontdoor: 'edgepop', web: 'appservice', func: 'fun
 const KINDS = Object.fromEntries(Object.entries(A.KINDS).map(([k, v]) => [k, { ...v, color: COLORS[k], width: 220, art: ART[k] }]));
 const NAMES = { user: 'Customers', frontdoor: 'afd-shop', web: 'app-shop', func: 'func-shop', uami: 'id-shop', keyvault: 'kv-shop', sql: 'sql-shop', storage: 'stshop', pe: 'pe-shop', dns: 'privatelink.vaultcore.azure.net' };
 const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false));
-const starText = n => 'â˜…'.repeat(n) + 'â˜†'.repeat(3 - n);
+const starText = n => '★'.repeat(n) + '☆'.repeat(3 - n);
 const tone = r => (r.probe ? (r.blocked ? 'ok' : 'bad') : r.code === 200 ? 'ok' : r.code === 403 || r.code === 401 ? 'warn' : 'bad');
 
 export function azureBuildLab(container, onXp) {
@@ -70,7 +70,7 @@ export function azureBuildLab(container, onXp) {
       return false;
     },
     palette: Object.keys(A.KINDS).map(kind => ({ kind, add: at => addBlock(kind, at) })),
-    howto: 'Drag a resource to move it. Drag its â–¶ port onto another to wire a call, attach an identity or point a private endpoint at a resource; drop it on empty board to unwire. Click to configure (roles live on the target resource). Delete removes.',
+    howto: 'Drag a resource to move it. Drag its ▶ port onto another to wire a call, attach an identity or point a private endpoint at a resource; drop it on empty board to unwire. Click to configure (roles live on the target resource). Delete removes.',
     inspector,
     onDelete: sel => {
       if (sel.type === 'wire') model.wires = model.wires.filter(w => w.id !== sel.id);
@@ -84,8 +84,8 @@ export function azureBuildLab(container, onXp) {
     zones: () => [
       { id: 'internet', label: 'Internet', tone: 3, members: model.blocks.filter(b => b.kind === 'user').map(b => b.id) },
       { id: 'edge', label: 'Azure edge (global)', tone: 2, members: model.blocks.filter(b => b.kind === 'frontdoor').map(b => b.id) },
-      { id: 'app', label: 'vnet-shop Â· snet-app 10.20.1.0/24 (delegated to Microsoft.Web/serverFarms)', tone: 1, members: model.blocks.filter(b => A.COMPUTE.includes(b.kind) && b.vnet).map(b => b.id) },
-      { id: 'pe', label: 'vnet-shop Â· snet-pe 10.20.2.0/24', tone: 0, members: model.blocks.filter(b => b.kind === 'pe').map(b => b.id) },
+      { id: 'app', label: 'vnet-shop · snet-app 10.20.1.0/24 (delegated to Microsoft.Web/serverFarms)', tone: 1, members: model.blocks.filter(b => A.COMPUTE.includes(b.kind) && b.vnet).map(b => b.id) },
+      { id: 'pe', label: 'vnet-shop · snet-pe 10.20.2.0/24', tone: 0, members: model.blocks.filter(b => b.kind === 'pe').map(b => b.id) },
     ],
     form: formView,
     view: saved.view,
@@ -156,7 +156,7 @@ export function azureBuildLab(container, onXp) {
     const direct = model.roles.filter(r => r.scope === b.id);
     const inherited = model.roles.filter(r => r.scope === 'rg' || r.scope === 'sub');
     const who = id => A.principals(model).find(p => p.principal === id)?.label || 'Identity not found';
-    const row = (r, inh) => h('li', h('b', r.role), ` â†’ ${who(r.principal)}`, inh ? h('span.muted.small', ` (inherited from ${r.scope === 'rg' ? 'the resource group' : 'the subscription'})`) : '',
+    const row = (r, inh) => h('li', h('b', r.role), ` → ${who(r.principal)}`, inh ? h('span.muted.small', ` (inherited from ${r.scope === 'rg' ? 'the resource group' : 'the subscription'})`) : '',
       h('button.btn.ghost.small', { type: 'button', onclick: () => { model.roles = model.roles.filter(x => x !== r); changed(); } }, 'Remove'));
     const pr = A.principals(model);
     const draft = { principal: pr[0]?.principal || '', role: Object.keys(A.ROLES).find(n => A.ROLES[n].for.includes(b.kind)) || 'Reader', scope: b.id };
@@ -180,7 +180,7 @@ export function azureBuildLab(container, onXp) {
       if (!w) return null;
       const f = blk(w.from), t = blk(w.to);
       const parts = [h('div.pk-inspect-head', h('b', 'Connection'), h('button.btn.ghost.small', { type: 'button', onclick: () => { model.wires = model.wires.filter(x => x !== w); changed(); } }, 'Remove')),
-        h('p', `${f?.name} â†’ ${t?.name}`)];
+        h('p', `${f?.name} → ${t?.name}`)];
       if (A.COMPUTE.includes(f?.kind) && A.DATA.includes(t?.kind)) {
         parts.push(field('How the app authenticates', select(w, 'auth', A.AUTHS[t.kind])));
         if (t.kind === 'storage') parts.push(field('What it does', select(w, 'access', [['read', 'reads blobs'], ['write', 'uploads blobs']])));
@@ -195,7 +195,7 @@ export function azureBuildLab(container, onXp) {
       h('div.pk-inspect-head', h('b', `${k.icon} ${k.label}`), h('button.btn.ghost.small', { type: 'button', onclick: () => { removeBlock(b.id); changed(); } }, 'Delete')),
       field('Name', text(b, 'name')),
     ];
-    if (b.kind === 'frontdoor') parts.push(check(b, 'waf', 'WAF policy in prevention mode (Microsoft default rule set)'), h('p.muted.small', 'Wire its â–¶ to the app it fronts (the origin).'));
+    if (b.kind === 'frontdoor') parts.push(check(b, 'waf', 'WAF policy in prevention mode (Microsoft default rule set)'), h('p.muted.small', 'Wire its ▶ to the app it fronts (the origin).'));
     if (A.COMPUTE.includes(b.kind)) {
       const uamis = A.identities(model, b).filter(i => i.type === 'user');
       parts.push(h('div.eyebrow', 'Identity'), check(b, 'system', 'System-assigned managed identity'),
@@ -204,9 +204,9 @@ export function azureBuildLab(container, onXp) {
         field('keyVaultReferenceIdentity (for Key Vault references)', select(b, 'kvRefIdentity', [['', 'SystemAssigned (default)'], ...uamis.map(u => [u.principal, blk(u.principal).name])])),
         h('div.eyebrow', 'Networking'), check(b, 'vnet', 'VNet integration into snet-app (outbound through the VNet)'),
         field('Access restrictions (inbound)', select(b, 'access', [['all', 'Allow all (public)'], ['tag', 'Allow service tag AzureFrontDoor.Backend'], ['tag+fdid', 'Service tag + X-Azure-FDID header = your profile']])),
-        h('p.muted.small', 'Wire its â–¶ to the vault, database or storage account it calls; click the wire to pick the auth method.'));
+        h('p.muted.small', 'Wire its ▶ to the vault, database or storage account it calls; click the wire to pick the auth method.'));
     }
-    if (b.kind === 'uami') parts.push(h('p.muted.small', 'A standalone identity with its own lifecycle. Wire its â–¶ onto each app that should use it, then give it roles on the resources (in their IAM section). Several apps can share one.'));
+    if (b.kind === 'uami') parts.push(h('p.muted.small', 'A standalone identity with its own lifecycle. Wire its ▶ onto each app that should use it, then give it roles on the resources (in their IAM section). Several apps can share one.'));
     if (A.DATA.includes(b.kind)) {
       parts.push(h('div.eyebrow', 'Networking'), check(b, 'publicAccess', 'Public network access enabled'));
       if (b.kind === 'keyvault') {
@@ -235,7 +235,7 @@ export function azureBuildLab(container, onXp) {
       if (b.kind !== 'sql' && b.rbac !== false) parts.push(iam(b));
       if (b.kind === 'sql') parts.push(iam(b));
     }
-    if (b.kind === 'pe') parts.push(h('p.muted.small', `A network interface in snet-pe with a private IP for one resource. Wire its â–¶ to that resource. For the name to resolve to that IP inside the VNet you also need the matching private DNS zone, linked to the VNet.`));
+    if (b.kind === 'pe') parts.push(h('p.muted.small', `A network interface in snet-pe with a private IP for one resource. Wire its ▶ to that resource. For the name to resolve to that IP inside the VNet you also need the matching private DNS zone, linked to the VNet.`));
     if (b.kind === 'dns') parts.push(field('Zone name', select(b, 'zone', [...A.ZONES, 'privatelink.vault.azure.net', 'privatelink.sql.azure.com'].map(z => [z, z]), () => { b.name = b.zone; })),
       check(b, 'linked', 'Virtual network link to vnet-shop'), h('p.muted.small', 'Each service has its own zone name (Key Vault: privatelink.vaultcore.azure.net, SQL: privatelink.database.windows.net, Blob: privatelink.blob.core.windows.net).'));
     return h('div.pk-inspect', parts);
@@ -249,9 +249,9 @@ export function azureBuildLab(container, onXp) {
         model.blocks.map(b => h('tr', { onclick: e => { if (!e.target.closest('input,button,select')) board.select({ type: 'block', id: b.id }); } },
           h('td', h('b', `${KINDS[b.kind].icon} ${b.name}`), h('div.muted.small', KINDS[b.kind].label)),
           h('td.small', blockBody(b).slice(1)),
-          h('td.small', A.outs(model, b).map(t => t.name).join(', ') || h('span.muted', 'â€”'))))),
+          h('td.small', A.outs(model, b).map(t => t.name).join(', ') || h('span.muted', '—'))))),
       h('div.eyebrow', 'Role assignments'),
-      h('ul.nb-cables', model.roles.map(r => h('li', `${r.role} â†’ ${A.principals(model).find(p => p.principal === r.principal)?.label || 'Identity not found'} on ${r.scope === 'rg' ? 'the resource group' : r.scope === 'sub' ? 'the subscription' : blk(r.scope)?.name} `,
+      h('ul.nb-cables', model.roles.map(r => h('li', `${r.role} → ${A.principals(model).find(p => p.principal === r.principal)?.label || 'Identity not found'} on ${r.scope === 'rg' ? 'the resource group' : r.scope === 'sub' ? 'the subscription' : blk(r.scope)?.name} `,
         h('button.btn.ghost.small', { type: 'button', onclick: () => { model.roles = model.roles.filter(x => x !== r); changed(); } }, 'Remove')))),
       h('p.muted.small', 'Click a row to edit that resource in the inspector.'));
   }
@@ -272,8 +272,8 @@ export function azureBuildLab(container, onXp) {
   const outcomesEl = h('div.ab-outcomes');
   function paintSend() {
     fill(sendEl,
-      h('button.btn.primary', { type: 'button', onclick: () => send({}, 'the customers\' request') }, 'â–¶ Send a request'),
-      (challenge.scenario?.probes || []).length > 0 && h('button.btn.ghost', { type: 'button', title: 'The customers\' request plus every probe this challenge is judged on', onclick: () => send(challenge.scenario, 'the challenge scenario') }, 'â—Ž Run the challenge scenario'));
+      h('button.btn.primary', { type: 'button', onclick: () => send({}, 'the customers\' request') }, '▶ Send a request'),
+      (challenge.scenario?.probes || []).length > 0 && h('button.btn.ghost', { type: 'button', title: 'The customers\' request plus every probe this challenge is judged on', onclick: () => send(challenge.scenario, 'the challenge scenario') }, '◎ Run the challenge scenario'));
   }
 
   async function send(scenario, label) {
@@ -292,15 +292,15 @@ export function azureBuildLab(container, onXp) {
     const shown = R.results.filter(r => r.trace.length);
     for (const r of shown) {
       if (my !== sendRun) return;
-      await board.animate(r.trace.map(t => ({ from: t.from, to: t.to, cls: 'req' })), { ms: 380, label: String(r.code || 'â€¦'), endCls: tone(r), linger: 400 });
+      await board.animate(r.trace.map(t => ({ from: t.from, to: t.to, cls: 'req' })), { ms: 380, label: String(r.code || '…'), endCls: tone(r), linger: 400 });
     }
     if (my === sendRun) game.sound?.(R.results.every(r => tone(r) === 'ok') ? 'right' : 'wrong');
   }
 
   function paintOutcomes(R, label) {
-    fill(outcomesEl, h('div.eyebrow', `What happened Â· ${label}`),
+    fill(outcomesEl, h('div.eyebrow', `What happened · ${label}`),
       h('ul.ab-outcome-list', R.results.map(r => h(`li.${tone(r)}`,
-        h('span.ab-code.' + tone(r), `${r.code || 'â€”'} ${A.CODE_TEXT[r.code] || ''}`),
+        h('span.ab-code.' + tone(r), `${r.code || '—'} ${A.CODE_TEXT[r.code] || ''}`),
         h('span.az-label', r.label),
         h('div.ab-why', r.why),
         r.lines?.length > 0 && h('details.az-trace', h('summary', 'Step by step'), h('pre.az-lines', r.lines.join('\n')))))));
@@ -315,10 +315,10 @@ export function azureBuildLab(container, onXp) {
     const j = A.judge(model, challenge);
     const best = saved.stars[challenge.id] || 0;
     fill(goalsEl, h('div.nb-goal-head',
-      h('b', j.ok ? 'âœ“ Goals met' : 'Goals not met yet'),
+      h('b', j.ok ? '✓ Goals met' : 'Goals not met yet'),
       h('span.muted.small', `Par ${challenge.par} (resources + connections + grants). You: ${j.cost}.`),
       h('span.nb-stars', starText(Math.max(best, j.stars)))),
-    h('ul.az-goals', j.goals.map(g => h(`li.${g.ok ? 'ok' : 'bad'}`, g.ok ? 'âœ“ ' : 'âœ— ', h('b', g.label), !g.ok && g.why ? h('span.small', ` Â· ${g.why}`) : ''))));
+    h('ul.az-goals', j.goals.map(g => h(`li.${g.ok ? 'ok' : 'bad'}`, g.ok ? '✓ ' : '✗ ', h('b', g.label), !g.ok && g.why ? h('span.small', ` · ${g.why}`) : ''))));
     if (j.ok && j.stars > best) {
       const earned = Math.round(challenge.xp * j.stars / 3) - Math.round(challenge.xp * best / 3);
       saved.stars[challenge.id] = j.stars;

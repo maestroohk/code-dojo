@@ -13,16 +13,16 @@
 // toBicep() writes the same model as a Bicep file, so the board and the IaC never disagree.
 
 export const KINDS = {
-  user: { label: 'Customers', icon: 'Ã°Å¸â€˜Â¥' },
-  frontdoor: { label: 'Front Door', icon: 'Ã°Å¸Å’Â' },
-  web: { label: 'App Service web app', icon: 'Ã¢â€“Â£' },
-  func: { label: 'Function app', icon: 'Ã†â€™' },
-  uami: { label: 'Managed identity', icon: 'Ã°Å¸ÂªÂª' },
-  keyvault: { label: 'Key Vault', icon: 'Ã°Å¸â€Â' },
-  sql: { label: 'Azure SQL Database', icon: 'Ã°Å¸â€ºÂ¢' },
-  storage: { label: 'Storage account', icon: 'Ã°Å¸â€”â€ž' },
-  pe: { label: 'Private endpoint', icon: 'Ã¢Å Â¸' },
-  dns: { label: 'Private DNS zone', icon: 'Ã°Å¸Â§Â­' },
+  user: { label: 'Customers', icon: '👥' },
+  frontdoor: { label: 'Front Door', icon: '🌐' },
+  web: { label: 'App Service web app', icon: '▣' },
+  func: { label: 'Function app', icon: 'ƒ' },
+  uami: { label: 'Managed identity', icon: '🪪' },
+  keyvault: { label: 'Key Vault', icon: '🔐' },
+  sql: { label: 'Azure SQL Database', icon: '🛢' },
+  storage: { label: 'Storage account', icon: '🗄' },
+  pe: { label: 'Private endpoint', icon: '⊸' },
+  dns: { label: 'Private DNS zone', icon: '🧭' },
 };
 
 export const DEFAULTS = {
@@ -176,28 +176,28 @@ function network(m, app, target) {
   let priv = false;
   if (!app.vnet) {
     lines.push(`DNS: ${app.name} is not VNet-integrated, so it uses Azure's public DNS and leaves from the plan's shared outbound IPs.`);
-    lines.push(pe ? `${name} Ã¢â€ â€™ CNAME ${target.name}.${s.zone} Ã¢â€ â€™ ${s.ip} (public IP: from outside the VNet the private endpoint is invisible)` : `${name} Ã¢â€ â€™ ${s.ip} (public IP)`);
+    lines.push(pe ? `${name} → CNAME ${target.name}.${s.zone} → ${s.ip} (public IP: from outside the VNet the private endpoint is invisible)` : `${name} → ${s.ip} (public IP)`);
   } else if (!pe) {
-    lines.push(`DNS (inside vnet-shop): ${name} Ã¢â€ â€™ ${s.ip} (public IP: there is no private endpoint for ${target.name})`);
+    lines.push(`DNS (inside vnet-shop): ${name} → ${s.ip} (public IP: there is no private endpoint for ${target.name})`);
   } else if (!zone) {
     const wrong = zones.find(z => !ZONES.includes(z.zone) || z.zone.includes(target.kind === 'keyvault' ? 'vault' : target.kind === 'sql' ? 'database' : 'blob'));
-    lines.push(`DNS (inside vnet-shop): ${name} Ã¢â€ â€™ CNAME ${target.name}.${s.zone} Ã¢â€ â€™ ${s.ip} (public IP)`);
+    lines.push(`DNS (inside vnet-shop): ${name} → CNAME ${target.name}.${s.zone} → ${s.ip} (public IP)`);
     lines.push(wrong && wrong.zone !== s.zone
       ? `There is a private DNS zone "${wrong.zone}", but ${target.kind === 'keyvault' ? 'Key Vault' : 'this service'} private endpoints register in "${s.zone}". A zone with another name is never asked.`
       : `No private DNS zone "${s.zone}" exists, so the private endpoint's address ${s.pe} is in no zone the VNet can see. The name still resolves publicly.`);
   } else if (!zone.linked) {
-    lines.push(`DNS (inside vnet-shop): ${name} Ã¢â€ â€™ CNAME ${target.name}.${s.zone} Ã¢â€ â€™ ${s.ip} (public IP)`);
-    lines.push(`The zone "${s.zone}" holds the A record ${target.name} Ã¢â€ â€™ ${s.pe}, but it is not linked to vnet-shop, so the VNet's resolver (168.63.129.16) never looks in it.`);
+    lines.push(`DNS (inside vnet-shop): ${name} → CNAME ${target.name}.${s.zone} → ${s.ip} (public IP)`);
+    lines.push(`The zone "${s.zone}" holds the A record ${target.name} → ${s.pe}, but it is not linked to vnet-shop, so the VNet's resolver (168.63.129.16) never looks in it.`);
   } else {
     priv = true;
-    lines.push(`DNS (inside vnet-shop): ${name} Ã¢â€ â€™ CNAME ${target.name}.${s.zone} Ã¢â€ â€™ ${s.pe} (A record in the linked private DNS zone)`);
-    lines.push(`Network: ${app.name} Ã¢â€ â€™ snet-app Ã¢â€ â€™ ${pe.name} in snet-pe (${s.pe}) Ã¢â€ â€™ ${target.name}. Traffic never leaves the VNet.`);
+    lines.push(`DNS (inside vnet-shop): ${name} → CNAME ${target.name}.${s.zone} → ${s.pe} (A record in the linked private DNS zone)`);
+    lines.push(`Network: ${app.name} → snet-app → ${pe.name} in snet-pe (${s.pe}) → ${target.name}. Traffic never leaves the VNet.`);
   }
   if (!priv && !target.publicAccess) {
     const err = {
-      keyvault: `403 Forbidden Ã‚Â· ForbiddenByConnection: "Public network access is disabled and request is not from a trusted service nor via an approved private link."`,
+      keyvault: `403 Forbidden · ForbiddenByConnection: "Public network access is disabled and request is not from a trusted service nor via an approved private link."`,
       sql: `Error 47073: "Connection was denied because Deny Public Network Access is set to Yes. To connect to this server, use the Private Endpoint from inside your virtual network."`,
-      storage: `403 Ã‚Â· AuthorizationFailure: "This request is not authorized to perform this operation." (public network access is disabled)`,
+      storage: `403 · AuthorizationFailure: "This request is not authorized to perform this operation." (public network access is disabled)`,
     }[target.kind];
     return { ok: false, lines, private: false, code: 403, why: `${target.name} has public network access disabled and this call arrived over the public endpoint. ${err}` };
   }
@@ -220,9 +220,9 @@ function credential(m, app, w) {
   if (w.auth === 'identity') {
     if (app.clientId) {
       if (!ids.some(i => i.principal === app.clientId)) return { error: `ManagedIdentityCredential authentication failed: Identity not found. AZURE_CLIENT_ID names ${byId(m, app.clientId)?.name || 'an identity'} that is not attached to ${app.name}.` };
-      return { principal: app.clientId, how: `DefaultAzureCredential Ã¢â€ â€™ ManagedIdentityCredential with AZURE_CLIENT_ID = ${byId(m, app.clientId).name}'s client ID: a token from the App Service identity endpoint.` };
+      return { principal: app.clientId, how: `DefaultAzureCredential → ManagedIdentityCredential with AZURE_CLIENT_ID = ${byId(m, app.clientId).name}'s client ID: a token from the App Service identity endpoint.` };
     }
-    if (app.system) return { principal: app.id, how: `DefaultAzureCredential Ã¢â€ â€™ ManagedIdentityCredential: a token for ${app.name}'s system-assigned identity from the App Service identity endpoint. No secret anywhere.` };
+    if (app.system) return { principal: app.id, how: `DefaultAzureCredential → ManagedIdentityCredential: a token for ${app.name}'s system-assigned identity from the App Service identity endpoint. No secret anywhere.` };
     if (ids.length) return { error: `ManagedIdentityCredential authentication failed: ${app.name} has no system-assigned identity, and with only user-assigned ones the credential must be told which: set AZURE_CLIENT_ID (or ManagedIdentityClientId) to ${ids[0].label.replace(' (user-assigned)', '')}'s client ID.` };
     return { error: 'DefaultAzureCredential failed to retrieve a token from the included credentials. ManagedIdentityCredential authentication unavailable: no managed identity is enabled on this app. (EnvironmentCredential, WorkloadIdentityCredential and the developer credentials found nothing either.)' };
   }
@@ -242,7 +242,7 @@ function callTarget(m, app, w, target) {
     return { ok: true, code: 200, lines, secret: true };
   }
   if (w.auth === 'key') {
-    if (!target.sharedKey) return { ok: false, code: 403, lines, layer: 'auth', why: `403 Ã‚Â· KeyBasedAuthenticationNotPermitted: "Key based authentication is not permitted on this storage account." (allowSharedKeyAccess is false, so the account key and every SAS signed with it are refused.)` };
+    if (!target.sharedKey) return { ok: false, code: 403, lines, layer: 'auth', why: `403 · KeyBasedAuthenticationNotPermitted: "Key based authentication is not permitted on this storage account." (allowSharedKeyAccess is false, so the account key and every SAS signed with it are refused.)` };
     lines.push('Auth: the account key from the connection string. It is a master key: full access to every container, and SAS tokens signed with it cannot be revoked except by rotating the key.');
     return { ok: true, code: 200, lines, secret: true };
   }
@@ -275,8 +275,8 @@ function callTarget(m, app, w, target) {
     const control = roles.filter(r => ROLES[r.role]?.control);
     const action = target.kind === 'keyvault' ? 'Microsoft.KeyVault/vaults/secrets/getSecret/action' : n === 'blob/write' ? 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write' : 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read';
     const base = target.kind === 'keyvault'
-      ? `403 Forbidden Ã‚Â· ForbiddenByRbac: "Caller is not authorized to perform action on resource." Caller: ${who}. Action: '${action}'. Assignment: (not found).`
-      : `403 Ã‚Â· AuthorizationPermissionMismatch: "This request is not authorized to perform this operation using this permission." (${who} needs the data action ${action}.)`;
+      ? `403 Forbidden · ForbiddenByRbac: "Caller is not authorized to perform action on resource." Caller: ${who}. Action: '${action}'. Assignment: (not found).`
+      : `403 · AuthorizationPermissionMismatch: "This request is not authorized to perform this operation using this permission." (${who} needs the data action ${action}.)`;
     const note = control.length
       ? ` ${who} has ${control.map(r => `${r.role} on ${scopeLabel(m, r.scope)}`).join(', ')}: that is a control-plane role. It can manage ${target.name} (and change its settings), but it has no DataActions, so it cannot read what is inside.`
       : roles.length ? ` ${who} has ${roles.map(r => r.role).join(', ')}, which does not include that action.` : '';
@@ -308,9 +308,9 @@ function serveApp(m, app, origin) {
     const t = byId(m, w.to);
     if (!t || !DATA.includes(t.kind)) continue;
     const r = callTarget(m, app, w, t);
-    lines.push(`Ã¢â€ â€™ ${t.name}:`, ...r.lines.map(l => '   ' + l));
+    lines.push(`→ ${t.name}:`, ...r.lines.map(l => '   ' + l));
     if (!r.ok) {
-      lines.push('   Ã¢Å“â€” ' + r.why);
+      lines.push('   ✗ ' + r.why);
       return { code: 500, lines, failedAt: t.id, layer: r.layer, why: `${app.name} answered 500 because its call to ${t.name} failed. ${r.why}`, deps: [{ id: t.id, ok: false }] };
     }
   }
@@ -320,13 +320,13 @@ function serveApp(m, app, origin) {
 function entry(m, user) {
   const first = outs(m, user)[0];
   const trace = [];
-  if (!first) return { label: `${user.name} Ã¢â€ â€™ (nothing)`, code: 0, why: `${user.name} is not wired to anything: drag its port onto Front Door or the app.`, lines: [], trace };
+  if (!first) return { label: `${user.name} → (nothing)`, code: 0, why: `${user.name} is not wired to anything: drag its port onto Front Door or the app.`, lines: [], trace };
   trace.push({ from: user.id, to: first.id });
   let app = first, origin = 'internet';
   const pre = [];
   if (first.kind === 'frontdoor') {
     const next = outs(m, first)[0];
-    if (!next) return { label: `${user.name} Ã¢â€ â€™ ${first.name}`, code: 502, why: `${first.name} has no origin wired, so it has nowhere to send the request (Front Door answers with an error page).`, lines: [], trace };
+    if (!next) return { label: `${user.name} → ${first.name}`, code: 502, why: `${first.name} has no origin wired, so it has nowhere to send the request (Front Door answers with an error page).`, lines: [], trace };
     pre.push(`${first.name}: TLS terminated at the edge${first.waf ? ', the WAF policy inspected the request' : ''}, forwarded to the origin ${host(next)} with X-Azure-FDID set to this profile's ID.`);
     trace.push({ from: first.id, to: next.id });
     app = next; origin = 'frontdoor';
@@ -340,7 +340,7 @@ function entry(m, user) {
     if (path && r.code !== 403) trace.push(...path);
     if (r.failedAt === t.id) break;
   }
-  return { label: `${user.name} Ã¢â€ â€™ ${first.kind === 'frontdoor' ? first.name + ' Ã¢â€ â€™ ' : ''}${app.name}`, code: r.code, why: r.why, lines: [...pre, ...r.lines], trace, app: app.id, kind: 'customer' };
+  return { label: `${user.name} → ${first.kind === 'frontdoor' ? first.name + ' → ' : ''}${app.name}`, code: r.code, why: r.why, lines: [...pre, ...r.lines], trace, app: app.id, kind: 'customer' };
 }
 
 function probe(m, p) {
@@ -350,7 +350,7 @@ function probe(m, p) {
   if (type === 'direct' || type === 'otherfd') {
     for (const app of apps) {
       const r = serveApp(m, app, type === 'otherfd' ? 'otherfd' : 'internet');
-      out.push({ label: type === 'direct' ? `Someone on the internet Ã¢â€ â€™ https://${host(app)} (skipping Front Door)` : `Somebody else's Front Door profile Ã¢â€ â€™ ${host(app)}`,
+      out.push({ label: type === 'direct' ? `Someone on the internet → https://${host(app)} (skipping Front Door)` : `Somebody else's Front Door profile → ${host(app)}`,
         code: r.code, why: r.code === 403 ? r.why : `${host(app)} answered ${r.code}: ${type === 'direct' ? 'the app is reachable without Front Door, so its WAF and rules can be bypassed.' : 'the service tag alone lets in every Front Door, not only yours.'}`,
         lines: r.lines, trace: [], probe: type, target: app.id, blocked: r.code === 403 });
     }
@@ -358,9 +358,9 @@ function probe(m, p) {
   if (type === 'public') {
     for (const t of (id ? [byId(m, id)] : ofKind(m, ...DATA)).filter(Boolean)) {
       const blocked = !t.publicAccess;
-      out.push({ label: `A laptop on the internet Ã¢â€ â€™ ${host(t)}`, code: blocked ? 403 : 401,
+      out.push({ label: `A laptop on the internet → ${host(t)}`, code: blocked ? 403 : 401,
         why: blocked ? `${host(t)} refused the connection: public network access is disabled. Only the private endpoint can reach it.` : `${host(t)} answered 401: it is reachable from anywhere on the internet, and only authentication stands in the way (a leaked key or password is enough).`,
-        lines: [`DNS (public): ${host(t)} Ã¢â€ â€™ ${SERVICE[t.kind].ip}`], trace: [], probe: 'public', target: t.id, blocked });
+        lines: [`DNS (public): ${host(t)} → ${SERVICE[t.kind].ip}`], trace: [], probe: 'public', target: t.id, blocked });
     }
   }
   if (type === 'sqli') {
@@ -421,7 +421,7 @@ export const G = {
   },
   noSecrets: () => m => {
     const w = m.wires.find(x => SECRET_AUTHS.includes(x.auth));
-    return { label: 'No keys, passwords or client secrets in config', ok: !w, why: w ? `${byId(m, w.from)?.name} Ã¢â€ â€™ ${byId(m, w.to)?.name} still authenticates with ${AUTHS[byId(m, w.to)?.kind]?.find(a => a[0] === w.auth)?.[1] || w.auth}. Use its managed identity.` : '' };
+    return { label: 'No keys, passwords or client secrets in config', ok: !w, why: w ? `${byId(m, w.from)?.name} → ${byId(m, w.to)?.name} still authenticates with ${AUTHS[byId(m, w.to)?.kind]?.find(a => a[0] === w.auth)?.[1] || w.auth}. Use its managed identity.` : '' };
   },
   leastPrivilege: () => m => {
     const calls = identityCalls(m);
