@@ -1,0 +1,253 @@
+{
+  "title": "Boss: the 403 after the disaster-recovery drill",
+  "summary": "Read a real ForbiddenByRbac error and a role assignment list, write the least-privilege fix, add a readiness check that explains vault failures, and let a second pipeline sign in without a secret.",
+  "kind": "boss",
+  "minutes": 30,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Monday after the drill",
+      "body": [
+        "Over the weekend the platform team rebuilt `app-shop-api` from scratch as a disaster-recovery drill. Since then",
+        "every request fails: the app cannot read its payment key from `kv-shop-prod`. Nobody changed the vault. The",
+        "staging pipeline is broken too. You have the app's log, the vault's role assignments and a ticket. No",
+        "subscription on this machine: write the commands, and `dojo-azparse` proves the real Azure CLI accepts them."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Find the missing grant, and the stale one",
+      "image": "azure",
+      "prompt": [
+        "`~/incident/app-error.txt` is the exception from the app's log. `~/incident/assignments.json` is",
+        "`az role assignment list --scope <vault id> --include-inherited -o json`.",
+        "",
+        "1. `~/answers/oid.txt`: the **object id** of the identity the app now runs as (it is in the error).",
+        "2. `~/answers/action.txt`: the exact **action** it was refused.",
+        "3. `~/fix.sh`: the commands to fix it with least privilege:",
+        "   - grant that identity the smallest role that allows the action, at the **vault** scope (the vault's full id),",
+        "     with `--assignee-object-id` and `--assignee-principal-type ServicePrincipal`;",
+        "   - delete the **stale** assignment that points at the old app's identity, which was deleted with it (its",
+        "     `principalName` is empty: the portal shows *Identity not found*), with `az role assignment delete --ids`.",
+        "   Leave the other assignments alone. `dojo-azparse ~/fix.sh` must accept every line."
+      ],
+      "setup": [
+        "boss-403.sh"
+      ],
+      "checks": [
+        {
+          "name": "the caller's object id",
+          "cmd": "cat ~/answers/oid.txt",
+          "expectOutput": "9b3f2e11-0000-4000-8000-0000000000b2",
+          "fail": "The `Caller:` line has `oid=...`: that is the identity's object (principal) id. `appid` is its client id."
+        },
+        {
+          "name": "the refused action",
+          "cmd": "cat ~/answers/action.txt",
+          "expectOutput": "Microsoft.KeyVault/vaults/secrets/getSecret/action",
+          "fail": "Copy the `Action:` value without the quotes."
+        },
+        {
+          "name": "az accepts every command",
+          "cmd": "dojo-azparse ~/fix.sh",
+          "fail": "`dojo-azparse ~/fix.sh` shows the line az rejects and why."
+        },
+        {
+          "name": "the right grant and the right clean-up",
+          "cmd": "python3 /opt/dojo/files/check.py fix403",
+          "expectOutput": "ok",
+          "fail": "One create (the new identity, Key Vault Secrets User, the vault's id as scope, object id and principal type given) and one delete (the stale assignment's id)."
+        }
+      ],
+      "hints": [
+        "The new identity already has a role on the vault: Key Vault Reader. Read its definition: it is metadata only, no secret values.",
+        "`jq -r '.[] | select(.principalName == \"\") | .id' ~/incident/assignments.json` is the stale one. The vault id is the `scope` of the vault-scoped entries.",
+        "`az role assignment create --assignee-object-id 9b3f2e11-... --assignee-principal-type ServicePrincipal --role \"Key Vault Secrets User\" --scope <vault id>` and `az role assignment delete --ids <stale id>`."
+      ],
+      "solution": [
+        "grep -o 'oid=[^;]*' ~/incident/app-error.txt | cut -d= -f2 > ~/answers/oid.txt",
+        "grep -o \"Action: '[^']*'\" ~/incident/app-error.txt | cut -d\\' -f2 > ~/answers/action.txt",
+        "kv=$(jq -r '.[] | select(.roleDefinitionName == \"Key Vault Reader\") | .scope' ~/incident/assignments.json)",
+        "stale=$(jq -r '.[] | select(.principalName == \"\") | .id' ~/incident/assignments.json)",
+        "echo \"az role assignment create --assignee-object-id $(cat ~/answers/oid.txt) --assignee-principal-type ServicePrincipal --role \\\"Key Vault Secrets User\\\" --scope $kv\" > ~/fix.sh",
+        "echo \"az role assignment delete --ids $stale\" >> ~/fix.sh",
+        "cat ~/fix.sh",
+        "dojo-azparse ~/fix.sh"
+      ],
+      "explain": "The story is in the artefacts: the rebuilt app has a new system-assigned identity (oid 9b3f...), someone gave it Key Vault Reader (control plane, no secret values), and the old Secrets User assignment points at a principal that was deleted with the old app. The durable fix is in the IaC: a user-assigned identity survives rebuilds, or the role assignment is deployed with the app so it is recreated with it."
+    },
+    {
+      "type": "code",
+      "framework": "xunit+web",
+      "title": "A readiness check that says why",
+      "prompt": [
+        "The 403 took an hour to find because the app only logged `500`. Write a readiness check that reports vault",
+        "problems in words. `public sealed class VaultHealthCheck(SecretClient client) : IHealthCheck` (from",
+        "`Microsoft.Extensions.Diagnostics.HealthChecks`). `CheckHealthAsync` reads the secret `health-probe` and returns:",
+        "",
+        "| Vault answers | Result | Description must contain |",
+        "|---|---|---|",
+        "| 200 | `Healthy` | anything |",
+        "| 403 | `Unhealthy` | `403` and `Key Vault Secrets User` (what to grant) |",
+        "| 404 | `Degraded` | `health-probe` (the probe secret is missing; the app may still work) |",
+        "| anything else | `Unhealthy` | the status code |",
+        "",
+        "Catch `Azure.RequestFailedException` and use its `Status`. The hidden tests use the real `SecretClient` against a",
+        "fake vault. In the app you would register it with `builder.Services.AddHealthChecks().AddCheck<VaultHealthCheck>(\"vault\", tags: [\"ready\"])`."
+      ],
+      "starter": [
+        "using Azure;",
+        "using Azure.Security.KeyVault.Secrets;",
+        "using Microsoft.Extensions.Diagnostics.HealthChecks;",
+        "",
+        "public sealed class VaultHealthCheck(SecretClient client) : IHealthCheck",
+        "{",
+        "    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)",
+        "    {",
+        "        await client.GetSecretAsync(\"health-probe\", cancellationToken: cancellationToken);",
+        "        return HealthCheckResult.Healthy();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Azure;",
+        "using Azure.Security.KeyVault.Secrets;",
+        "using Microsoft.Extensions.Diagnostics.HealthChecks;",
+        "",
+        "public sealed class VaultHealthCheck(SecretClient client) : IHealthCheck",
+        "{",
+        "    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)",
+        "    {",
+        "        try",
+        "        {",
+        "            await client.GetSecretAsync(\"health-probe\", cancellationToken: cancellationToken);",
+        "            return HealthCheckResult.Healthy(\"Key Vault reachable\");",
+        "        }",
+        "        catch (RequestFailedException e) when (e.Status == 403)",
+        "        {",
+        "            return HealthCheckResult.Unhealthy($\"Key Vault answered 403 ({e.ErrorCode}): the app's identity needs Key Vault Secrets User on the vault.\");",
+        "        }",
+        "        catch (RequestFailedException e) when (e.Status == 404)",
+        "        {",
+        "            return HealthCheckResult.Degraded(\"The secret health-probe is missing from the vault.\");",
+        "        }",
+        "        catch (RequestFailedException e)",
+        "        {",
+        "            return HealthCheckResult.Unhealthy($\"Key Vault answered {e.Status} ({e.ErrorCode}).\", e);",
+        "        }",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "",
+        "public class VaultHealthCheckTests",
+        "{",
+        "    static async System.Threading.Tasks.Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckResult> Check(int status)",
+        "    {",
+        "        var options = new Azure.Security.KeyVault.Secrets.SecretClientOptions { Transport = new Azure.Core.Pipeline.HttpClientTransport(new System.Net.Http.HttpClient(new FakeVault(status))) };",
+        "        options.Retry.MaxRetries = 0;",
+        "        var client = new Azure.Security.KeyVault.Secrets.SecretClient(new System.Uri(\"https://kv-shop-prod.vault.azure.net/\"), new FakeCredential(), options);",
+        "        return await new VaultHealthCheck(client).CheckHealthAsync(new Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckContext(), TestContext.Current.CancellationToken);",
+        "    }",
+        "",
+        "    [Fact] public async System.Threading.Tasks.Task Reachable_is_healthy() => Assert.Equal(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy, (await Check(200)).Status);",
+        "",
+        "    [Fact]",
+        "    public async System.Threading.Tasks.Task Forbidden_is_unhealthy_and_says_what_to_grant()",
+        "    {",
+        "        var r = await Check(403);",
+        "        Assert.Equal(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy, r.Status);",
+        "        Assert.Contains(\"403\", r.Description);",
+        "        Assert.Contains(\"Key Vault Secrets User\", r.Description);",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public async System.Threading.Tasks.Task A_missing_probe_secret_is_degraded()",
+        "    {",
+        "        var r = await Check(404);",
+        "        Assert.Equal(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Degraded, r.Status);",
+        "        Assert.Contains(\"health-probe\", r.Description);",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public async System.Threading.Tasks.Task A_server_error_is_unhealthy_with_its_status()",
+        "    {",
+        "        var r = await Check(503);",
+        "        Assert.Equal(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy, r.Status);",
+        "        Assert.Contains(\"503\", r.Description);",
+        "    }",
+        "}",
+        "",
+        "public sealed class FakeCredential : Azure.Core.TokenCredential",
+        "{",
+        "    public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext r, System.Threading.CancellationToken ct) => new(\"fake-token\", System.DateTimeOffset.UtcNow.AddHours(1));",
+        "    public override System.Threading.Tasks.ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext r, System.Threading.CancellationToken ct) => new(GetToken(r, ct));",
+        "}",
+        "",
+        "public sealed class FakeVault(int status) : System.Net.Http.HttpMessageHandler",
+        "{",
+        "    protected override System.Threading.Tasks.Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage req, System.Threading.CancellationToken ct)",
+        "    {",
+        "        if (req.Headers.Authorization is null)",
+        "        {",
+        "            var challenge = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized);",
+        "            challenge.Headers.TryAddWithoutValidation(\"WWW-Authenticate\", \"Bearer authorization=\\\"https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000\\\", resource=\\\"https://vault.azure.net\\\"\");",
+        "            return System.Threading.Tasks.Task.FromResult(challenge);",
+        "        }",
+        "        var body = status switch",
+        "        {",
+        "            200 => \"{\\\"value\\\":\\\"ok\\\",\\\"id\\\":\\\"https://kv-shop-prod.vault.azure.net/secrets/health-probe/0123456789abcdef0123456789abcdef\\\",\\\"attributes\\\":{\\\"enabled\\\":true}}\",",
+        "            403 => \"{\\\"error\\\":{\\\"code\\\":\\\"Forbidden\\\",\\\"message\\\":\\\"Caller is not authorized to perform action on resource.\\\",\\\"innererror\\\":{\\\"code\\\":\\\"ForbiddenByRbac\\\"}}}\",",
+        "            404 => \"{\\\"error\\\":{\\\"code\\\":\\\"SecretNotFound\\\",\\\"message\\\":\\\"A secret with (name/id) health-probe was not found in this key vault.\\\"}}\",",
+        "            _ => \"{\\\"error\\\":{\\\"code\\\":\\\"ServiceUnavailable\\\",\\\"message\\\":\\\"The service is unavailable.\\\"}}\"",
+        "        };",
+        "        return System.Threading.Tasks.Task.FromResult(new System.Net.Http.HttpResponseMessage((System.Net.HttpStatusCode)status) { Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, \"application/json\") });",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "Wrap the read in `try` and add `catch (RequestFailedException e) when (e.Status == 403)` before a general `catch (RequestFailedException e)`.",
+        "`HealthCheckResult.Unhealthy(\"...\")`, `HealthCheckResult.Degraded(\"...\")`, `HealthCheckResult.Healthy()` all take a description.",
+        "Put `e.Status` into the descriptions with string interpolation, and name the role for 403."
+      ],
+      "explain": "A readiness probe that names the cause turns a one-hour hunt into a glance at `/health/ready` or at App Service's health check log. Keep it cheap (one small secret read, cached tokens) and never put secret values in the description."
+    },
+    {
+      "type": "terminal",
+      "title": "Let the staging pipeline sign in, without a secret",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/ticket.txt`. Write `~/fed.sh` with the one `az identity federated-credential create` command that",
+        "lets jobs in the GitHub **staging** environment of `contoso/shop` sign in as `id-shop-deploy` (resource group",
+        "`rg-shop-prod`). Name the credential `github-shop-staging`. `dojo-azparse ~/fed.sh` must accept it."
+      ],
+      "setup": [
+        "boss-fed.sh"
+      ],
+      "checks": [
+        {
+          "name": "az accepts it",
+          "cmd": "dojo-azparse ~/fed.sh",
+          "fail": "`dojo-azparse ~/fed.sh` shows what az rejects. `az identity federated-credential create --help` lists the arguments."
+        },
+        {
+          "name": "the right identity, issuer, subject and audience",
+          "cmd": "python3 /opt/dojo/files/check.py fed",
+          "expectOutput": "ok",
+          "fail": "Subject `repo:contoso/shop:environment:staging`, issuer `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange`, identity `id-shop-deploy`."
+        }
+      ],
+      "hints": [
+        "`az identity federated-credential create --help`",
+        "The subject is in the ticket's error message.",
+        "`az identity federated-credential create -g rg-shop-prod --identity-name id-shop-deploy -n github-shop-staging --issuer https://token.actions.githubusercontent.com --subject repo:contoso/shop:environment:staging --audiences api://AzureADTokenExchange`"
+      ],
+      "solution": [
+        "echo 'az identity federated-credential create -g rg-shop-prod --identity-name id-shop-deploy -n github-shop-staging --issuer https://token.actions.githubusercontent.com --subject repo:contoso/shop:environment:staging --audiences api://AzureADTokenExchange' > ~/fed.sh",
+        "dojo-azparse ~/fed.sh"
+      ],
+      "explain": "One identity, one federated credential per environment, each subject exact. Consider a separate identity for staging with roles only on the staging resource group: if staging is compromised, production is not."
+    }
+  ]
+}

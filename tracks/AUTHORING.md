@@ -450,6 +450,16 @@ learner does anything, the solution runs as the learner, and then every check mu
 either way. On a machine without Docker (CI), `dojo validate --no-docker` (or `DOJO_NO_DOCKER=1`) lints the steps and
 skips the container part with a warning, not an error; without a running Docker it skips the same way.
 
+**Azure machines (`"image": "azure"`).** Debian 13 slim with the real Azure CLI 2.93 and Bicep CLI 0.49.2, `jq`, `python3`,
+`curl` and Azurite 3.38 (the official storage emulator; `dojo-azurite up` starts it, and `AZURITE_CONNECTION_STRING`,
+`AZURITE_ACCOUNT_KEY` and `AZURITE_BLOB` are set everywhere). There is no subscription and no network: commands that need Azure
+stop at `Please run 'az login'` after az has parsed them. Helpers for checks: `dojo-arm FILE.bicep` (the compiled resources as one
+flat JSON array, modules included; `--template` for the whole template), `dojo-lint FILE.bicep` (bicep lint that fails on any
+warning), `dojo-azparse SCRIPT` (does the real az accept each `az` line) and `kql` (a small interpreter of the KQL subset the
+lessons teach, over sample workspace tables; not the Kusto engine). `tracks/azure` is the reference.
+
+**`"azviz"` on a learn card** draws an Azure diagram (`ui/azviz.js`): `scopes`, `zones`, `token`, `dns`, `slots` or `planes`
+(`{ "kind": "scopes", "assign": "rg" }`).
 **PowerShell machines (`"image": "pwsh"`).** Debian 13 slim with PowerShell 7.6 LTS (the official package), Pester 6,
 PSScriptAnalyzer 1.25, SecretManagement and SecretStore saved into the image, the offline help (`Get-Help -Examples` works),
 `git`, `python3`, `jq`, `curl`, and `sshd` with the `powershell` subsystem (scenarios start it for remoting over SSH).
@@ -483,9 +493,9 @@ learner has done it there.
   "title": "Mission: pipes and plumbing", "prompt": "In the mission **Pipes and plumbing**, answer ...", "explain": "..." }
 ```
 
-- **Visual labs** (`"lab"`): `netbuild`, `archbuild`, `composebuild`, `kubebuild`, `pipebuild`, `sysdesign`, `pki` or `vim`,
+- **Visual labs** (`"lab"`): `netbuild`, `archbuild`, `composebuild`, `kubebuild`, `pipebuild`, `sysdesign`, `azurebuild`, `pki` or `vim`,
   and a `challenge` id from that lab's `CHALLENGES` list (in `ui/netsim.js`, `archsim.js`, `composesim.js`, `kubesim.js`,
-  `pipesim.js`, `sdsim.js`, `lab-pki.js`), or for `vim` a level id from `VIM_LEVELS` / `NANO_LEVELS` in `ui/vim-levels.js` (graded by real
+  `pipesim.js`, `sdsim.js`, `azuresim.js`, `lab-pki.js`), or for `vim` a level id from `VIM_LEVELS` / `NANO_LEVELS` in `ui/vim-levels.js` (graded by real
   keystrokes on the emulator in `ui/vim-core.js`; replay each new level's `solution` through it in Node). The lab opens **inline** in the step, on that challenge (its full-screen button still works),
   and the step passes as soon as the lab's saved progress marks the challenge solved. Sandbox challenges (no XP) cannot
   be required.

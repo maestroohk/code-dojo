@@ -1,0 +1,259 @@
+{
+  "title": "Azure RBAC: who may do what, where",
+  "summary": "Role assignments as principal + role + scope, built-in roles, control plane against data plane, least privilege, and role assignments in Bicep.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A role assignment has three parts",
+      "body": [
+        "```text",
+        "WHO     principal       app-shop-api's managed identity (object id 6f1c...)",
+        "WHAT    role definition Key Vault Secrets User (4633458b-17de-408a-b874-0445c86b69e6)",
+        "WHERE   scope           /subscriptions/.../resourceGroups/rg-shop-prod/providers/Microsoft.KeyVault/vaults/kv-shop-prod",
+        "```",
+        "",
+        "A **role definition** lists `actions` (control plane, through Azure Resource Manager) and `dataActions` (data plane,",
+        "inside the service). A **role assignment** grants one role to one principal at one scope, and everything below",
+        "that scope inherits it. Azure RBAC is **allow-only** (with rare deny assignments, such as those deployment stacks",
+        "create): what is not granted is refused.",
+        "",
+        "```bash",
+        "az role assignment create --assignee-object-id <principal id> --assignee-principal-type ServicePrincipal \\",
+        "  --role \"Key Vault Secrets User\" --scope $(az keyvault show -n kv-shop-prod --query id -o tsv)",
+        "az role assignment list --assignee <principal id> --all -o table",
+        "```",
+        "",
+        "Use `--assignee-object-id` with `--assignee-principal-type` for managed identities: it avoids a directory lookup",
+        "(and the replication delay that breaks freshly created identities)."
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Control plane and data plane, again",
+      "body": [
+        "This is the single most useful idea in Azure RBAC. Step through it: `Contributor` can reconfigure or delete the",
+        "vault and still cannot read one secret, because it has no `dataActions`."
+      ],
+      "azviz": { "kind": "planes" }
+    },
+    {
+      "type": "sort",
+      "prompt": "Which plane does each role act on?",
+      "buckets": [
+        "Control plane only (manage the resource)",
+        "Data plane (use what is inside)"
+      ],
+      "items": [
+        [
+          "Owner",
+          0
+        ],
+        [
+          "Contributor",
+          0
+        ],
+        [
+          "Storage Account Contributor",
+          0
+        ],
+        [
+          "Key Vault Secrets User",
+          1
+        ],
+        [
+          "Storage Blob Data Reader",
+          1
+        ],
+        [
+          "Azure Service Bus Data Sender",
+          1
+        ]
+      ],
+      "explain": "One trap: Storage Account Contributor (and Contributor) may call `listKeys`, and the account key opens the data plane. That is one more reason to turn shared key access off."
+    },
+    {
+      "type": "match",
+      "prompt": "The smallest built-in role for each job:",
+      "pairs": [
+        [
+          "The API reads one secret at start-up",
+          "Key Vault Secrets User"
+        ],
+        [
+          "The API uploads invoice PDFs",
+          "Storage Blob Data Contributor"
+        ],
+        [
+          "A report job downloads blobs",
+          "Storage Blob Data Reader"
+        ],
+        [
+          "A pipeline rotates secrets",
+          "Key Vault Secrets Officer"
+        ],
+        [
+          "An auditor lists the vault's settings",
+          "Reader"
+        ]
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "You granted the role two minutes ago and the app still gets `403 ForbiddenByRbac`. The scope and role are right. What next?",
+      "options": [
+        "Wait a few minutes and retry: role assignments take time to propagate, and the app may hold a cached token",
+        "Add Owner as well, to be sure",
+        "Recreate the vault",
+        "Switch the vault to access policies"
+      ],
+      "answer": 0,
+      "explain": "Assignments usually apply within minutes, sometimes longer. Check with `az role assignment list --scope <vault id> -o table`, then be patient. Escalating the role is never the fix."
+    },
+    {
+      "type": "learn",
+      "title": "Role assignments in Bicep",
+      "body": [
+        "```bicep",
+        "var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'   // Key Vault Secrets User",
+        "",
+        "resource apiCanReadSecrets 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: guid(kv.id, api.id, secretsUser)          // stable: the same three inputs give the same name",
+        "  scope: kv                                       // the vault, not the resource group",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsUser)",
+        "    principalId: api.identity.principalId",
+        "    principalType: 'ServicePrincipal'             // skips the directory lookup for new identities",
+        "  }",
+        "}",
+        "```",
+        "",
+        "- The **name** must be a GUID that is the same on every deployment, or the second run fails with",
+        "  `RoleAssignmentExists`. Build it with `guid()` from the scope, the principal and the role.",
+        "- `scope:` takes a resource symbol. Without it, the assignment lands on the resource group the template deploys to.",
+        "- Look roles up by **id**, not name: names can be renamed, ids are the same in every tenant",
+        "  (`az role definition list --name \"Key Vault Secrets User\" --query \"[].name\" -o tsv`)."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the role assignment so it is idempotent and scoped to the storage account.",
+      "code": [
+        "resource apiWritesInvoices 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: __1__(invoices.id, api.id, blobContributor)",
+        "  __2__: invoices",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobContributor)",
+        "    principalId: api.identity.__3__",
+        "    principalType: '__4__'",
+        "  }",
+        "}"
+      ],
+      "blanks": [
+        "guid",
+        "scope",
+        "principalId",
+        "ServicePrincipal"
+      ],
+      "bank": [
+        "newGuid",
+        "parent",
+        "clientId",
+        "User",
+        "uniqueString"
+      ],
+      "explain": "`newGuid()` would give a new name every deployment (and is only allowed as a parameter default). `parent` is for child resources; an extension resource like a role assignment uses `scope`."
+    },
+    {
+      "type": "terminal",
+      "title": "Replace Contributor with exactly what the API needs",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/main.bicep` gives the API's system-assigned identity **Contributor on the resource group**. The API",
+        "only reads secrets from `kv-shop-prod` and uploads invoices to `stshopinvoices`.",
+        "",
+        "1. Remove the Contributor assignment.",
+        "2. Grant **Key Vault Secrets User** (`4633458b-17de-408a-b874-0445c86b69e6`) at the **vault** scope, and",
+        "   **Storage Blob Data Contributor** (`ba92f5b4-2d11-453d-a403-e96b0029c9fe`) at the **storage account** scope.",
+        "3. Each assignment: a `guid()` name built from the scope, the principal and the role id, and",
+        "   `principalType: 'ServicePrincipal'`.",
+        "",
+        "`dojo-lint ~/infra/main.bicep` must print nothing. `python3 /opt/dojo/files/roles.py ~/infra/main.bicep` lists the",
+        "compiled assignments (role id, principal type, vault or elsewhere, ...)."
+      ],
+      "setup": [
+        "rbac.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "no Contributor or Owner anywhere",
+          "cmd": "t=$(dojo-arm ~/infra/main.bicep --template); ! grep -qE 'b24988ac-6180-42a0-ab88-20f7382dd24c|8e3af657-a8ff-443c-a75c-2fe8c4bcb635' <<< \"$t\"",
+          "fail": "The Contributor role id (`b24988ac-...`) is still in the template. Delete that assignment."
+        },
+        {
+          "name": "exactly the two roles, named with guid() over the role",
+          "cmd": "python3 /opt/dojo/files/roles.py ~/infra/main.bicep | awk '{print $1, $2, $3, $5}'",
+          "expectOutput": [
+            "4633458b-17de-408a-b874-0445c86b69e6 ServicePrincipal vault named-by-role",
+            "ba92f5b4-2d11-453d-a403-e96b0029c9fe ServicePrincipal elsewhere named-by-role"
+          ],
+          "fail": "Expected two assignments: Secrets User scoped to the vault and Blob Data Contributor, each with `principalType: 'ServicePrincipal'` and a `guid(...)` name that includes the role id."
+        },
+        {
+          "name": "the storage role is scoped to the storage account",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Authorization/roleAssignments\") | .scope' | grep -c 'Microsoft.Storage/storageAccounts'",
+          "expectOutput": "1",
+          "fail": "Give the Blob Data Contributor assignment `scope: invoices`."
+        }
+      ],
+      "hints": [
+        "Delete the whole `resource tooBroad ...` block. Then declare `var secretsUser = '4633458b-...'` and `var blobContributor = 'ba92f5b4-...'`.",
+        "Copy the shape from the card: `name: guid(kv.id, api.id, secretsUser)`, `scope: kv`, `roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsUser)`.",
+        "The second one: `name: guid(invoices.id, api.id, blobContributor)`, `scope: invoices`."
+      ],
+      "solution": [
+        "sed -i '/^\\/\\/ \"It got 403/,$d' ~/infra/main.bicep",
+        "cat >> ~/infra/main.bicep <<'EOF'",
+        "var secretsUser = '4633458b-17de-408a-b874-0445c86b69e6'      // Key Vault Secrets User",
+        "var blobContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'  // Storage Blob Data Contributor",
+        "",
+        "resource apiReadsSecrets 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: guid(kv.id, api.id, secretsUser)",
+        "  scope: kv",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsUser)",
+        "    principalId: api.identity.principalId",
+        "    principalType: 'ServicePrincipal'",
+        "  }",
+        "}",
+        "",
+        "resource apiWritesInvoices 'Microsoft.Authorization/roleAssignments@2022-04-01' = {",
+        "  name: guid(invoices.id, api.id, blobContributor)",
+        "  scope: invoices",
+        "  properties: {",
+        "    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobContributor)",
+        "    principalId: api.identity.principalId",
+        "    principalType: 'ServicePrincipal'",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/main.bicep",
+        "python3 /opt/dojo/files/roles.py ~/infra/main.bicep"
+      ],
+      "explain": "Two narrow grants replace one broad one, and the API can now do exactly its job: read secrets, write blobs. In review, read every role assignment as a sentence (*this identity may do this, here*) and ask whether a smaller role or a smaller scope would still work."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "contributor-trap",
+      "title": "Build it: Contributor is not enough",
+      "prompt": "In the **Azure builder**, the app has Contributor on the resource group and still gets 403 from the vault. Send a request, read the error and the step-by-step trace, and fix it with least privilege.",
+      "explain": "The trace shows the two planes: Contributor is checked by Resource Manager, the secret read by the vault's data plane."
+    }
+  ]
+}

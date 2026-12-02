@@ -1,0 +1,265 @@
+{
+  "title": "Microsoft Entra ID and managed identities",
+  "summary": "Tenants, users and groups; app registrations, service principals and managed identities; system-assigned against user-assigned, written in Bicep.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Who can sign in",
+      "body": [
+        "**Microsoft Entra ID** (formerly Azure Active Directory) is the identity service behind every Azure tenant. It",
+        "holds the identities that Azure RBAC grants access to:",
+        "",
+        "- **Users**: people, `ana@contoso.com`, and guests from other tenants.",
+        "- **Groups**: `grp-shop-developers`. Grant access to groups, not to people, so joining and leaving the team is one",
+        "  membership change.",
+        "- **Service principals**: identities for software. A service principal is what actually signs in and gets roles.",
+        "",
+        "An **app registration** is the *definition* of an application (its client id, redirect URIs, the APIs it exposes,",
+        "its secrets or certificates). Creating one also creates a **service principal** for it in your tenant. When code",
+        "signs in as that app it needs a credential: a client secret or a certificate that someone must store, rotate and",
+        "not leak.",
+        "",
+        "A **managed identity** is a service principal whose credential **Azure holds for you**. Your code asks the",
+        "platform for a token; nobody ever sees a secret. For anything running in Azure, it is the default answer."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which identity fits each workload?",
+      "buckets": [
+        "Managed identity",
+        "App registration (service principal)",
+        "User or group"
+      ],
+      "items": [
+        [
+          "An App Service app reading Key Vault",
+          0
+        ],
+        [
+          "A function app writing to Service Bus",
+          0
+        ],
+        [
+          "A SaaS product in another company's tenant that calls your API",
+          1
+        ],
+        [
+          "A single-page app users sign in to",
+          1
+        ],
+        [
+          "A developer debugging in production",
+          2
+        ],
+        [
+          "The on-call team's read access to logs",
+          2
+        ]
+      ],
+      "explain": "Code that runs in Azure: managed identity. An application other people sign in to, or one that runs outside Azure and has no federation option: an app registration. People: users, granted through groups."
+    },
+    {
+      "type": "learn",
+      "title": "System-assigned or user-assigned",
+      "body": [
+        "| | System-assigned | User-assigned |",
+        "|---|---|---|",
+        "| Created | with the app (`identity: { type: 'SystemAssigned' }`) | as its own resource (`Microsoft.ManagedIdentity/userAssignedIdentities`) |",
+        "| Lifetime | deleted with the app | lives until you delete it |",
+        "| Shared | one app only | many apps can use one |",
+        "| Grant access | after the app exists | before any app exists |",
+        "",
+        "```bicep",
+        "resource id 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {",
+        "  name: 'id-shop-apps'",
+        "  location: location",
+        "}",
+        "",
+        "resource api 'Microsoft.Web/sites@2024-04-01' = {",
+        "  name: 'app-shop-api'",
+        "  identity: {",
+        "    type: 'SystemAssigned, UserAssigned'",
+        "    userAssignedIdentities: { '${id.id}': {} }",
+        "  }",
+        "  ...",
+        "}",
+        "```",
+        "",
+        "Use **system-assigned** for one app with its own access. Use **user-assigned** when several apps need the same",
+        "access, when the role assignment must exist before the app (a slow approval, a blue-green rebuild), or when apps",
+        "are recreated often (each new system identity needs new role assignments). An app with only user-assigned",
+        "identities must tell the SDK which one: set `AZURE_CLIENT_ID` to the identity's **client id**."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The platform team rebuilds `app-shop-api` from scratch during a disaster-recovery drill. Afterwards it gets 403 from Key Vault, although the Bicep for the role assignment did not change. It used a **system-assigned** identity. Why?",
+      "options": [
+        "The new app has a new system-assigned identity with a new principal id; the old assignment points at a principal that no longer exists",
+        "System-assigned identities cannot be given Key Vault roles",
+        "Role assignments expire when an app restarts",
+        "Key Vault blocks apps that were recreated within 24 hours"
+      ],
+      "answer": 0,
+      "explain": "The portal shows the old assignment as \"Identity not found\". Redeploying the role assignment with the new `principalId` fixes it; a user-assigned identity avoids the problem, because its principal id survives the rebuild."
+    },
+    {
+      "type": "learn",
+      "title": "How the token arrives",
+      "body": [
+        "Step through it once: where the token comes from, what is in it, and the separate check Key Vault does with it.",
+        "Authentication (*who are you?*) and authorization (*may you?*) are different steps with different errors: no",
+        "identity fails before any request, a missing role fails with 403 at the service."
+      ],
+      "azviz": { "kind": "token" }
+    },
+    {
+      "type": "match",
+      "prompt": "Match each error to the step that failed.",
+      "pairs": [
+        [
+          "`ManagedIdentityCredential authentication unavailable`",
+          "The app has no managed identity enabled"
+        ],
+        [
+          "`403 ForbiddenByRbac`",
+          "The identity has no role with that data action"
+        ],
+        [
+          "`AADSTS700016: Application not found in the directory`",
+          "A client id that does not exist in this tenant"
+        ],
+        [
+          "`AADSTS7000215: Invalid client secret provided`",
+          "A wrong or expired client secret"
+        ]
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Give the apps identities in Bicep",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/main.bicep` deploys the shop's API (`api`) and order worker (`worker`) with **no identity**. Change it:",
+        "",
+        "1. Add a user-assigned identity `id-shop-apps` (`Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31`).",
+        "2. The API gets **both** its own system-assigned identity and `id-shop-apps`.",
+        "3. The worker gets **only** `id-shop-apps`, and an app setting `AZURE_CLIENT_ID` set to the identity's client id",
+        "   (`id.properties.clientId`), so `DefaultAzureCredential` knows which identity to use.",
+        "",
+        "It must compile and lint clean: `dojo-lint ~/infra/main.bicep` prints nothing. Look at the result with",
+        "`dojo-arm ~/infra/main.bicep | jq '.[] | {type, name, identity}'`. Edit with `nano ~/infra/main.bicep` (it opens",
+        "the editor on the page) or rewrite it with `cat > ~/infra/main.bicep <<'EOF'`."
+      ],
+      "setup": [
+        "identities.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows the warnings and errors to fix."
+        },
+        {
+          "name": "a user-assigned identity id-shop-apps",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.ManagedIdentity/userAssignedIdentities\") | .name'",
+          "expectOutput": "id-shop-apps",
+          "fail": "Add `resource id 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = { name: 'id-shop-apps', location: location }`."
+        },
+        {
+          "name": "the API has both identities",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"app-shop-api\") | [.identity.type, (.identity.userAssignedIdentities // {} | keys | length | tostring)] | join(\" \")'",
+          "expectOutput": "SystemAssigned, UserAssigned 1",
+          "fail": "On the API: `identity: { type: 'SystemAssigned, UserAssigned', userAssignedIdentities: { '${id.id}': {} } }`."
+        },
+        {
+          "name": "the worker has only the user-assigned one",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"func-shop-worker\") | [.identity.type, (.identity.userAssignedIdentities // {} | keys | length | tostring)] | join(\" \")'",
+          "expectOutput": "UserAssigned 1",
+          "fail": "On the worker: `identity: { type: 'UserAssigned', userAssignedIdentities: { '${id.id}': {} } }`."
+        },
+        {
+          "name": "the worker tells the SDK which identity to use",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.name == \"func-shop-worker\") | .properties.siteConfig.appSettings[] | select(.name == \"AZURE_CLIENT_ID\") | .value'",
+          "expectMatch": "userAssignedIdentities.*clientId",
+          "fail": "Add `{ name: 'AZURE_CLIENT_ID', value: id.properties.clientId }` to the worker's `appSettings` (the client id, not the principal id, not the resource id)."
+        }
+      ],
+      "hints": [
+        "Declare the identity first: `resource id 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = { name: 'id-shop-apps'` `location: location }` (on separate lines).",
+        "The key of `userAssignedIdentities` is the identity's resource id, as a string: `{ '${id.id}': {} }`.",
+        "`identity` sits beside `kind` and `properties` on each site, not inside `properties`."
+      ],
+      "solution": [
+        "cat > ~/infra/main.bicep <<'EOF'",
+        "param location string = resourceGroup().location",
+        "",
+        "resource id 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {",
+        "  name: 'id-shop-apps'",
+        "  location: location",
+        "}",
+        "",
+        "resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {",
+        "  name: 'asp-shop-prod'",
+        "  location: location",
+        "  kind: 'linux'",
+        "  sku: { name: 'P0v3' }",
+        "  properties: { reserved: true }",
+        "}",
+        "",
+        "resource api 'Microsoft.Web/sites@2024-04-01' = {",
+        "  name: 'app-shop-api'",
+        "  location: location",
+        "  kind: 'app,linux'",
+        "  identity: {",
+        "    type: 'SystemAssigned, UserAssigned'",
+        "    userAssignedIdentities: { '${id.id}': {} }",
+        "  }",
+        "  properties: {",
+        "    serverFarmId: plan.id",
+        "    httpsOnly: true",
+        "    siteConfig: { linuxFxVersion: 'DOTNETCORE|10.0', minTlsVersion: '1.2', ftpsState: 'Disabled' }",
+        "  }",
+        "}",
+        "",
+        "resource worker 'Microsoft.Web/sites@2024-04-01' = {",
+        "  name: 'func-shop-worker'",
+        "  location: location",
+        "  kind: 'functionapp,linux'",
+        "  identity: {",
+        "    type: 'UserAssigned'",
+        "    userAssignedIdentities: { '${id.id}': {} }",
+        "  }",
+        "  properties: {",
+        "    serverFarmId: plan.id",
+        "    httpsOnly: true",
+        "    siteConfig: {",
+        "      linuxFxVersion: 'DOTNET-ISOLATED|10.0'",
+        "      minTlsVersion: '1.2'",
+        "      ftpsState: 'Disabled'",
+        "      appSettings: [",
+        "        { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }",
+        "        { name: 'FUNCTIONS_WORKER_RUNTIME', value: 'dotnet-isolated' }",
+        "        { name: 'AZURE_CLIENT_ID', value: id.properties.clientId }",
+        "      ]",
+        "    }",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | {name, identity}'"
+      ],
+      "explain": "Three ids, three uses: the identity's **resource id** (`id.id`) attaches it to an app, its **client id** (`properties.clientId`) tells the SDK which identity to ask for, and its **principal id** (`properties.principalId`, the object id) is what a role assignment grants to. Mixing them up is one of the most common identity bugs."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "mi-vault",
+      "title": "Build it: read a secret with a managed identity",
+      "prompt": "In the **Azure builder**, the app reads a secret with `DefaultAzureCredential` and every request fails. Send a request, read why, then give the app an identity and exactly the access it needs.",
+      "explain": "Two separate fixes, two separate errors: first no identity (authentication), then no role (authorization)."
+    }
+  ]
+}
