@@ -100,6 +100,7 @@ public sealed partial class CSharpRunner
     const string AiConsoleSupportSource = """
         global using System.Net;
         global using System.Net.Http;
+        global using System.Net.Http.Json;
         global using System.Text.Json;
         global using Microsoft.Extensions.Logging;
         """;
@@ -193,6 +194,88 @@ public sealed partial class CSharpRunner
             /// <summary>When the queue is empty, keep answering with the last reply (a model that never stops calling a tool).</summary>
             public FakeClaude Forever() { _forever = true; return this; }
 
+            /// <summary>The next request gets no answer at all until the caller cancels it (a hung connection).</summary>
+            public FakeClaude Hang()
+            {
+                lock (_queue) _queue.Enqueue(new(-1, "", "application/json", new Dictionary<string, string>()));
+                return this;
+            }
+
+            bool _rules = true;
+            /// <summary>Turn off the API's request rules (on by default), to see what a broken request would have done.</summary>
+            public FakeClaude Lenient() { _rules = false; return this; }
+
+            static readonly string[] KnownModels = ["claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-haiku-4-5",
+                "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6"];
+            static readonly string[] NoForcedTools = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"];
+
+            /// <summary>
+            /// The request rules of the real Messages API (API version 2026-10-21) that lessons rely on. Messages quoted from
+            /// the API reference where it gives them; the others say the same thing in the API's style.
+            /// </summary>
+            static Canned? Reject(string path, Dictionary<string, string> headers, JsonObject body)
+            {
+                Canned Bad(int status, string type, string message) => new(status, Error(type, message), "application/json", new Dictionary<string, string>());
+                if (!path.EndsWith("/v1/messages", StringComparison.Ordinal)) return null;
+                if (!headers.ContainsKey("x-api-key") && !headers.ContainsKey("authorization")) return Bad(401, "authentication_error", "x-api-key header is required");
+                if (!headers.ContainsKey("anthropic-version")) return Bad(400, "invalid_request_error", "anthropic-version: header is required");
+                var model = (string?)body["model"];
+                if (string.IsNullOrEmpty(model)) return Bad(400, "invalid_request_error", "model: Field required");
+                if (!KnownModels.Contains(model)) return Bad(404, "not_found_error", $"model: {model}");
+                if (body["max_tokens"] is null) return Bad(400, "invalid_request_error", "max_tokens: Field required");
+                foreach (var p in new[] { "temperature", "top_p", "top_k" })
+                    if (body.ContainsKey(p)) return Bad(400, "invalid_request_error", $"{p}: sampling parameters are not supported for this model; remove `{p}`");
+                var thinking = (string?)body["thinking"]?["type"];
+                if (thinking == "disabled" && model == "claude-opus-5-5") return Bad(400, "invalid_request_error", "\"thinking.type.disabled\" is not supported for this model");
+                if (thinking == "enabled" && model.StartsWith("claude-opus-5", StringComparison.Ordinal)) return Bad(400, "invalid_request_error", "\"thinking.type.enabled\" is not supported for this model. Use thinking.type.adaptive and output_config.effort");
+                if ((string?)body["tool_choice"]?["type"] is "any" or "tool" && NoForcedTools.Contains(model))
+                    return Bad(400, "invalid_request_error", "tool_choice: type \"tool\" and \"any\" are not supported for this model.");
+                if (body["messages"] is not JsonArray messages || messages.Count == 0) return Bad(400, "invalid_request_error", "messages: at least one message is required");
+                if ((string?)messages[^1]?["role"] == "assistant")
+                    return Bad(400, "invalid_request_error", "This model does not support assistant message prefill. The conversation must end with a user message.");
+                // Every tool_use needs its tool_result in the very next message, and every tool_result needs its tool_use.
+                for (var i = 0; i < messages.Count; i++)
+                {
+                    var uses = Blocks(messages[i]).Where(b => (string?)b["type"] == "tool_use").Select(b => (string?)b["id"] ?? "").ToList();
+                    var results = i + 1 < messages.Count ? Blocks(messages[i + 1]).Where(b => (string?)b["type"] == "tool_result").Select(b => (string?)b["tool_use_id"] ?? "").ToList() : [];
+                    var missing = uses.Where(u => !results.Contains(u)).ToList();
+                    if (uses.Count > 0 && missing.Count > 0)
+                        return Bad(400, "invalid_request_error", $"messages.{i + 1}: `tool_use` ids were found without `tool_result` blocks immediately after: {string.Join(", ", missing)}. Each `tool_use` block must have a corresponding `tool_result` block in the next message.");
+                    var ownResults = Blocks(messages[i]).Where(b => (string?)b["type"] == "tool_result").Select(b => (string?)b["tool_use_id"] ?? "").ToList();
+                    var before = i > 0 ? Blocks(messages[i - 1]).Where(b => (string?)b["type"] == "tool_use").Select(b => (string?)b["id"] ?? "").ToHashSet() : [];
+                    if (ownResults.FirstOrDefault(r => !before.Contains(r)) is { } stray)
+                        return Bad(400, "invalid_request_error", $"messages.{i}.content: unexpected `tool_use_id` found in `tool_result` blocks: {stray}. Each `tool_result` block must have a corresponding `tool_use` block in the previous message.");
+                }
+                var marks = CountKey(body, "cache_control");
+                if (body["cache_control"] is not null) marks--;   // automatic caching uses a slot too, but only when it places one
+                if (marks > 4) return Bad(400, "invalid_request_error", $"A maximum of 4 blocks with cache_control may be provided. Found {marks}.");
+                if (body["output_config"]?["format"]?["schema"] is JsonObject schema && LooseObject(schema) is { } where)
+                    return Bad(400, "invalid_request_error", $"output_config.format.schema{where}: For 'object' type, 'additionalProperties' must be explicitly set to false");
+                foreach (var tool in (body["tools"] as JsonArray ?? []).OfType<JsonObject>())
+                    if ((bool?)tool["strict"] == true && tool["input_schema"] is JsonObject ts && LooseObject(ts) is { } tw)
+                        return Bad(400, "invalid_request_error", $"tools.{(string?)tool["name"]}.input_schema{tw}: For 'object' type, 'additionalProperties' must be explicitly set to false");
+                return null;
+            }
+
+            static IEnumerable<JsonObject> Blocks(JsonNode? message) => (message?["content"] as JsonArray ?? []).OfType<JsonObject>();
+
+            static int CountKey(JsonNode? node, string key) => node switch
+            {
+                JsonObject o => (o.ContainsKey(key) && o[key] is not null ? 1 : 0) + o.Sum(kv => CountKey(kv.Value, key)),
+                JsonArray a => a.Sum(x => CountKey(x, key)),
+                _ => 0,
+            };
+
+            /// <summary>The path of the first object schema without additionalProperties: false (structured outputs need it on every object).</summary>
+            static string? LooseObject(JsonObject schema, string at = "")
+            {
+                if ((string?)schema["type"] == "object" && (schema["additionalProperties"] is not JsonValue ap || !ap.TryGetValue<bool>(out var b) || b)) return at;
+                foreach (var (k, v) in schema["properties"] as JsonObject ?? new JsonObject())
+                    if (v is JsonObject p && LooseObject(p, $"{at}.properties.{k}") is { } w) return w;
+                if (schema["items"] is JsonObject items && LooseObject(items, at + ".items") is { } wi) return wi;
+                return null;
+            }
+
             public HttpClient Http() => new(this, disposeHandler: false) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
 
             /// <summary>An SDK client over this fake: the test key, no retries unless asked for.</summary>
@@ -207,14 +290,22 @@ public sealed partial class CSharpRunner
                 JsonObject body;
                 try { body = JsonNode.Parse(text) as JsonObject ?? new JsonObject(); } catch (JsonException) { body = new JsonObject { ["(not JSON)"] = text }; }
                 Canned reply;
-                lock (_queue)
+                var path = request.RequestUri?.AbsolutePath ?? "";
+                // A request the real API would reject gets the same error, and does not use up a queued reply.
+                if (_rules && Reject(path, headers, body) is { } rejected) reply = rejected;
+                else lock (_queue)
                 {
                     if (_queue.Count > 0) reply = _last = _queue.Dequeue();
                     else if (_forever && _last is not null) reply = _last;
                     else reply = new(500, Error("api_error", "the test has no more replies queued"), "application/json", new Dictionary<string, string> { ["retry-after"] = "0" });
                 }
-                var call = new FakeCall(request.Method, request.RequestUri?.AbsolutePath ?? "", headers, body, reply.Status, reply.Body);
+                var call = new FakeCall(request.Method, path, headers, body, reply.Status == -1 ? 0 : reply.Status, reply.Body);
                 lock (_calls) _calls.Add(call);
+                if (reply.Status == -1)
+                {
+                    // Hang(): no answer until the caller gives up (its timeout or cancellation token).
+                    await Task.Delay(System.Threading.Timeout.Infinite, ct);
+                }
                 Dump(request, call, reply.ContentType);
                 var res = new HttpResponseMessage((HttpStatusCode)reply.Status) { Content = new StringContent(reply.Body, Encoding.UTF8, reply.ContentType), RequestMessage = request };
                 res.Headers.TryAddWithoutValidation("request-id", "req_fake_" + _calls.Count);
