@@ -1,0 +1,233 @@
+{
+  "title": "Incidents: start from the error message",
+  "summary": "Read a Terraform error like a senior: which part is your configuration, which is the provider or the cloud API, and which is a provider bug. Fix a dependency cycle and a for_each over values known only after apply, then triage \"already exists\" and \"inconsistent result\".",
+  "minutes": 20,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Anatomy of an error",
+      "body": [
+        "Every Terraform error has the same parts. Read them in this order:",
+        "",
+        "```text",
+        "Error: Invalid for_each argument                      <- the class of problem",
+        "",
+        "  on main.tf line 13, in resource \"local_file\" \"authorized\":   <- where",
+        "  13:   for_each = toset([for k in tls_private_key.svc : ...])",
+        "    ├────────────────",
+        "    │ tls_private_key.svc is object with 3 attributes  <- the values involved",
+        "",
+        "The \"for_each\" set includes values derived from resource attributes that",
+        "cannot be determined until apply, ...                <- why, and often the fix",
+        "```",
+        "",
+        "Then decide **whose** problem it is, because that decides the fix:",
+        "",
+        "- **Your configuration** (`Cycle`, `Invalid for_each argument`, `Unsupported attribute`): found at validate or plan",
+        "  time, before anything changes. Fix the code.",
+        "- **The cloud API** (`creating IAM Role ...: StatusCode: 409 ... already exists`, `AccessDenied`): the provider",
+        "  made a real call and the cloud said no. Something outside Terraform's state is involved.",
+        "- **The provider contract** (`Provider produced inconsistent result after apply`): the provider returned something",
+        "  that breaks Terraform's rules. The message itself says *This is a bug in the provider*.",
+        "",
+        "A plan-time error has changed nothing. An apply-time error may have changed **some** things: the next plan tells",
+        "you which."
+      ]
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "Error: Cycle",
+      "prompt": [
+        "`~/infra/gateway` configures an API gateway and the app behind it. `terraform plan` fails with `Error: Cycle`.",
+        "",
+        "The gateway's config needs the app's config path (`upstream ...`), and the app needs the gateway's public URL for",
+        "its callbacks, which it currently reads back out of the gateway's file content. The public URL is a fact we",
+        "decide (`https://api.example.com`), not something the gateway computes.",
+        "",
+        "Break the cycle so that `out/gateway.conf` still says `upstream <path of app.conf>` and `listen",
+        "https://api.example.com`, and `out/app.conf` says `callback_base = https://api.example.com`. Apply."
+      ],
+      "setup": ["bash \"$DOJO_FILES/review.sh\" cycle"],
+      "checks": [
+        { "name": "both files are written",
+          "cmd": "cd ~/infra/gateway && test -f out/gateway.conf && test -f out/app.conf",
+          "fail": "Apply the configuration: `out/gateway.conf` and `out/app.conf` should both exist." },
+        { "name": "the contents are right",
+          "cmd": "cd ~/infra/gateway && grep -qx 'callback_base = https://api.example.com' out/app.conf && grep -qx 'listen https://api.example.com' out/gateway.conf && grep -Eq '^upstream .*out/app\\.conf$' out/gateway.conf",
+          "fail": "`out/app.conf` should be `callback_base = https://api.example.com`; `out/gateway.conf` should have `upstream .../out/app.conf` and `listen https://api.example.com`." },
+        { "name": "the plan is clean",
+          "cmd": "cd ~/infra/gateway && terraform plan -detailed-exitcode -input=false -no-color >/dev/null",
+          "fail": "`terraform plan` should now say *No changes*." }
+      ],
+      "hints": [
+        "`terraform plan` names the two resources in the cycle. Each one references the other: draw the two arrows.",
+        "Which value is the app really after? The URL. Put it in one place both can read: `locals { public_url = \"https://api.example.com\" }`.",
+        "Gateway: `listen ${local.public_url}`. App: `callback_base = ${local.public_url}`, with no reference to `local_file.gateway`. Then plan and apply."
+      ],
+      "solution": [
+        "cd ~/infra/gateway",
+        "terraform plan",
+        "cat > main.tf <<'EOF'",
+        "locals {",
+        "  public_url = \"https://api.example.com\"",
+        "}",
+        "",
+        "# The API gateway routes to the app, and the app must know the gateway's public URL for its callbacks.",
+        "resource \"local_file\" \"gateway\" {",
+        "  filename = \"${path.module}/out/gateway.conf\"",
+        "  content  = \"upstream ${local_file.app.filename}\\nlisten ${local.public_url}\\n\"",
+        "}",
+        "",
+        "resource \"local_file\" \"app\" {",
+        "  filename = \"${path.module}/out/app.conf\"",
+        "  content  = \"callback_base = ${local.public_url}\\n\"",
+        "}",
+        "EOF",
+        "terraform apply -auto-approve",
+        "cat out/gateway.conf out/app.conf"
+      ],
+      "explain": "Terraform builds a graph from references and walks it in order; a cycle has no order. The fix is almost never a `depends_on` (that adds an edge, it cannot remove one). Find the value that is really shared, usually a name, a URL or an ID you choose, and give it its own home: a local, a variable, or a third resource both depend on. `terraform graph` draws the edges when the cycle is longer than two."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A colleague's fix for the cycle adds `depends_on = [local_file.app]` to the gateway. Does that help?",
+      "options": [
+        "No: `depends_on` only adds edges to the graph; the app still references the gateway, so the cycle stays",
+        "Yes: `depends_on` tells Terraform which resource to create first, which breaks the cycle",
+        "Yes, but only with `-parallelism=1`",
+        "No, because `depends_on` cannot point at a `local_file`"
+      ],
+      "answer": 0,
+      "explain": "A cycle is two (or more) edges that point at each other. `depends_on` can only add edges, and here it repeats one that already exists. Remove the reference that is not really needed."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "Error: Invalid for_each argument",
+      "prompt": [
+        "`~/infra/keys` makes an SSH key per service and should write each service's public key to a file. The first plan",
+        "fails: `for_each` is built from the keys' fingerprints, which only exist after apply.",
+        "",
+        "Make it work in **one** plan and apply, with no `-target`: write one file per service,",
+        "`out/keys/<service>.pub` (`billing.pub`, `orders.pub`, `search.pub`), holding that service's",
+        "`public_key_openssh`."
+      ],
+      "setup": ["bash \"$DOJO_FILES/review.sh\" unknownkeys"],
+      "checks": [
+        { "name": "one file per service",
+          "cmd": "cd ~/infra/keys && for s in billing orders search; do grep -q '^ssh-ed25519 ' out/keys/$s.pub || exit 1; done",
+          "fail": "`out/keys/billing.pub`, `orders.pub` and `search.pub` should each hold an OpenSSH public key (`ssh-ed25519 ...`)." },
+        { "name": "keyed by service, holding that service's key",
+          "cmd": "cd ~/infra/keys && terraform show -json | jq -e '([.values.root_module.resources[] | select(.type == \"tls_private_key\") | {(.index): .values.public_key_openssh}] | add) as $k | ([.values.root_module.resources[] | select(.type == \"local_file\") | .index] | sort) == [\"billing\", \"orders\", \"search\"] and all(.values.root_module.resources[] | select(.type == \"local_file\"); .values.content == $k[.index])' >/dev/null",
+          "fail": "The `local_file.authorized` instances should be keyed by service name (`[\"billing\"]`, ...) and each should hold that service's `public_key_openssh`. `terraform state list` shows the keys." },
+        { "name": "the plan is clean",
+          "cmd": "cd ~/infra/keys && terraform plan -detailed-exitcode -input=false -no-color >/dev/null",
+          "fail": "`terraform plan` should say *No changes*." }
+      ],
+      "hints": [
+        "The error's own advice: *use a map value where the keys are defined statically in your configuration and where only the values contain apply-time results*.",
+        "`tls_private_key.svc` is already such a map: its keys are the service names from `var.services`, its values the keys. `for_each = tls_private_key.svc` works.",
+        "`filename = \"${path.module}/out/keys/${each.key}.pub\"` and `content = each.value.public_key_openssh`."
+      ],
+      "solution": [
+        "cd ~/infra/keys",
+        "terraform plan 2>&1 | tail -20",
+        "cat > main.tf <<'EOF'",
+        "variable \"services\" {",
+        "  type    = set(string)",
+        "  default = [\"billing\", \"orders\", \"search\"]",
+        "}",
+        "",
+        "resource \"tls_private_key\" \"svc\" {",
+        "  for_each  = var.services",
+        "  algorithm = \"ED25519\"",
+        "}",
+        "",
+        "# One authorized_keys file per service.",
+        "resource \"local_file\" \"authorized\" {",
+        "  for_each = tls_private_key.svc",
+        "  filename = \"${path.module}/out/keys/${each.key}.pub\"",
+        "  content  = each.value.public_key_openssh",
+        "}",
+        "EOF",
+        "terraform apply -auto-approve",
+        "terraform state list"
+      ],
+      "explain": "Instance keys become addresses in the state (`local_file.authorized[\"billing\"]`), so Terraform must know them at plan time. Keys from your configuration, values from apply: that rule fixes nearly every *Invalid for_each argument* and *Invalid count argument*. The `-target` workaround the message offers is a two-step apply that every new environment would need again, which is why seniors treat it as a last resort."
+    },
+    {
+      "type": "learn",
+      "title": "Apply-time errors from the cloud and the provider",
+      "body": [
+        "Two errors you will meet on real clouds. The first comes from the cloud API, through the provider:",
+        "",
+        "```text",
+        "Error: creating IAM Role (shop-prod-api): operation error IAM: CreateRole, https response error",
+        "StatusCode: 409, RequestID: 6f1c2a9e-..., EntityAlreadyExists: Role with name shop-prod-api already exists.",
+        "",
+        "  with aws_iam_role.api,",
+        "  on iam.tf line 1, in resource \"aws_iam_role\" \"api\":",
+        "```",
+        "",
+        "Terraform's state has no `aws_iam_role.api`, so it tried to create one, and AWS already has a role with that",
+        "name: made by hand, by another state, or by an apply whose state was lost.",
+        "",
+        "The second is Terraform core checking the provider's answer:",
+        "",
+        "```text",
+        "Error: Provider produced inconsistent result after apply",
+        "",
+        "When applying changes to aws_iam_role_policy_attachment.api_logs, provider",
+        "\"provider[\\\"registry.terraform.io/hashicorp/aws\\\"]\" produced an unexpected",
+        "new value: Root object was present, but now absent.",
+        "",
+        "This is a bug in the provider, which should be reported in the provider's",
+        "own issue tracker.",
+        "```",
+        "",
+        "The create call succeeded, but reading the object back right after did not find it. On AWS this is usually",
+        "**eventual consistency** (IAM changes take seconds to be visible everywhere); the provider should have waited."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The role `shop-prod-api` was created by hand during an incident last month and is in use. What is the right fix for *EntityAlreadyExists*?",
+      "options": [
+        "Adopt it: an `import { to = aws_iam_role.api  id = \"shop-prod-api\" }` block, then a plan that shows *will be imported* and no other change to the role",
+        "Delete the role in the console and apply again",
+        "Rename the role in the configuration to `shop-prod-api-2`",
+        "Run `terraform apply -replace=aws_iam_role.api`"
+      ],
+      "answer": 0,
+      "explain": "Deleting a role that is in use is an outage; a second role leaves the first one unmanaged forever. Importing makes the real object Terraform's, and the plan after the import shows any difference between the code and reality before you change anything. Then find out how the state lost track of it."
+    },
+    {
+      "type": "mcq",
+      "prompt": "The apply stopped with *Provider produced inconsistent result after apply* on the policy attachment. What do you do first?",
+      "options": [
+        "Run `terraform plan` (or apply again): see whether the attachment exists and what Terraform still wants to do, then check the provider's issue tracker and changelog for the bug",
+        "Edit the state file and add the attachment by hand",
+        "Delete the role and its attachments, then apply from scratch",
+        "Downgrade Terraform itself to an older version"
+      ],
+      "answer": 0,
+      "explain": "Terraform did not record the object, but it may well exist now that IAM has caught up. A fresh plan reads reality again: often it is clean, or it wants to create the attachment again (AWS then says it exists, and you import it). Then look for the provider bug (an upgrade often fixes it) rather than working around it in the code. Never hand-edit state to hide it."
+    },
+    {
+      "type": "sort",
+      "prompt": "Whose problem is it?",
+      "buckets": ["Your configuration", "The cloud API or the world", "A provider bug"],
+      "items": [
+        ["`Error: Cycle: local_file.app, local_file.gateway`", 0],
+        ["`Error: Invalid for_each argument`", 0],
+        ["`EntityAlreadyExists: Role with name shop-prod-api already exists`", 1],
+        ["`AccessDenied: User ... is not authorized to perform: s3:PutBucketPolicy`", 1],
+        ["`Provider produced inconsistent result after apply`", 2],
+        ["`Provider produced inconsistent final plan`", 2]
+      ],
+      "explain": "Configuration errors stop before anything changes and are fixed in the code. API errors mean the world differs from what the state believes, or your credentials cannot do it. *Inconsistent* errors are Terraform core catching a provider breaking its contract: check whether reality is fine, then upgrade or report the provider."
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+{
+  "title": "Stage 2: one root per environment",
+  "summary": "Split the single root into envs/dev and envs/prod, each with its own state and fixed inputs, move dev's existing state without recreating its server, and bring prod up from an empty state.",
+  "minutes": 20,
+  "prereqs": ["terraform/05-team-workflow/01-environments"],
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why a folder per environment",
+      "body": [
+        "Today the root has `variable \"env\"` with a default of `dev`, and one state. `terraform apply -var env=prod`",
+        "would plan prod **against dev's state**: replace dev's server with a prod one. The layout most teams settle on:",
+        "",
+        "```text",
+        "modules/web/          the code, versioned and tested",
+        "envs/dev/main.tf      module \"web\" { source = \"../../modules/web\"  env = \"dev\"   replicas = 1 }",
+        "envs/prod/main.tf     module \"web\" { source = \"../../modules/web\"  env = \"prod\"  replicas = 3 }",
+        "```",
+        "",
+        "Each `envs/<env>` folder is a root module with **its own state** (a local file here, a separate S3 key or",
+        "bucket in real life) and **no** environment variable to get wrong: what runs in prod is written in",
+        "`envs/prod`. The duplication is a few lines per environment, and it is the readable kind."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Dev's resources are in `~/shop-infra/terraform.tfstate`, at the addresses `module.web.*`. After you create `envs/dev`, how do you keep dev's server?",
+      "options": [
+        "Move the state file into `envs/dev` (the addresses inside are the same, `module.web.*`), then `terraform init` there and check the plan shows no destroy of the server",
+        "Run `terraform apply` in `envs/dev`: Terraform finds the server by its name",
+        "Use `terraform import` for every resource",
+        "Copy `.terraform/` into `envs/dev`"
+      ],
+      "answer": 0,
+      "explain": "The state is what connects code to real objects. With a local backend it is one file, and the new root uses the same module name, so the addresses match. With a remote backend you would change the backend `key` and run `terraform init -migrate-state`. Import also works, one resource at a time, and is what you do when the old state is lost."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "envs/dev and envs/prod",
+      "prompt": [
+        "In `~/shop-infra`, replace the root configuration by two roots:",
+        "",
+        "- `envs/dev`: calls `../../modules/web` with `env = \"dev\"`, `replicas = 1`, outputs `web_name`; it takes over",
+        "  the existing state, so dev keeps its server;",
+        "- `envs/prod`: the same with `env = \"prod\"`, `replicas = 3`, a new state of its own; apply it.",
+        "",
+        "Nothing Terraform-related may remain at the repository root (no `*.tf`, no state). Both plans must be clean.",
+        "Commit (state files stay ignored)."
+      ],
+      "setup": ["bash \"$DOJO_FILES/s2.sh\""],
+      "checks": [
+        { "name": "nothing left at the root",
+          "cmd": "cd ~/shop-infra && ! ls *.tf terraform.tfstate 2>/dev/null | grep -q .",
+          "fail": "The repository root should have no `*.tf` files and no `terraform.tfstate` any more." },
+        { "name": "dev kept its server",
+          "cmd": "cd ~/shop-infra/envs/dev && jq -e --arg p \"$(cat /opt/dojo/state/devpet)\" '[.resources[] | select(.type == \"random_pet\") | .instances[0].attributes.id] == [$p]' terraform.tfstate >/dev/null && grep -Eq 'source *= *\"\\.\\./\\.\\./modules/web\"' *.tf",
+          "fail": "`envs/dev/terraform.tfstate` should hold dev's existing server (move the old state file there), and `envs/dev` should use `source = \"../../modules/web\"`." },
+        { "name": "prod is up, with its own state",
+          "cmd": "cd ~/shop-infra/envs/prod && jq -e '[.resources[] | select(.type == \"random_pet\") | .instances[0].attributes.id | startswith(\"prod-\")] == [true]' terraform.tfstate >/dev/null && grep -qx 'replicas=3' out/prod/web.conf",
+          "fail": "`envs/prod` should be applied: its state holds a `prod-...` server and `envs/prod/out/prod/web.conf` says `replicas=3`." },
+        { "name": "both plans clean, committed",
+          "cmd": "cd ~/shop-infra && for e in dev prod; do (cd envs/$e && terraform plan -detailed-exitcode -input=false -no-color >/dev/null) || exit 1; done && test -z \"$(git status --porcelain)\" && ! git ls-files | grep -q tfstate",
+          "fail": "`terraform plan` in `envs/dev` and `envs/prod` should say *No changes*, and everything should be committed (no state files in Git)." }
+      ],
+      "hints": [
+        "`mkdir -p envs/dev envs/prod`, copy `versions.tf` into both, and write each `main.tf` with the module call and the `web_name` output (no `variable \"env\"`; no `moved` blocks needed: the addresses stay `module.web.*`).",
+        "`mv terraform.tfstate envs/dev/`, then remove the root's `main.tf`, `versions.tf`, `.terraform*`, `terraform.tfstate.backup`, `tfplan` and `out`.",
+        "`terraform init` and `terraform plan` in `envs/dev` (the server keeps its name; the config file moves to `envs/dev/out/...`, so it is recreated once), apply; then init and apply `envs/prod`; `git add -A && git commit`."
+      ],
+      "solution": [
+        "cd ~/shop-infra",
+        "mkdir -p envs/dev envs/prod",
+        "cp versions.tf envs/dev/ && cp versions.tf envs/prod/",
+        "cat > envs/dev/main.tf <<'EOF'",
+        "module \"web\" {",
+        "  source   = \"../../modules/web\"",
+        "  env      = \"dev\"",
+        "  replicas = 1",
+        "}",
+        "",
+        "output \"web_name\" {",
+        "  value = module.web.name",
+        "}",
+        "EOF",
+        "sed 's/\"dev\"/\"prod\"/; s/replicas = 1/replicas = 3/' envs/dev/main.tf > envs/prod/main.tf",
+        "mv terraform.tfstate envs/dev/terraform.tfstate",
+        "rm -rf main.tf versions.tf .terraform .terraform.lock.hcl terraform.tfstate.backup tfplan out",
+        "cd envs/dev && terraform init && terraform plan",
+        "terraform apply -auto-approve",
+        "cd ../prod && terraform init && terraform apply -auto-approve",
+        "cd ~/shop-infra && git add -A",
+        "git commit -m \"One root module per environment\""
+      ],
+      "explain": "Read dev's plan before applying: the server (the expensive, stateful thing) is untouched, and only the config file is recreated, because its path is under the root module's folder and the root moved. On a cloud the same refactor would be all *no changes*, and a destroy of a database in that plan would have been the moment to stop."
+    }
+  ]
+}
