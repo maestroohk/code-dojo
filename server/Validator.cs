@@ -16,6 +16,7 @@ public static class Validator
 
         void Error(string where, string msg) { errors++; Console.WriteLine($"  ERROR {where}: {msg}"); }
         void Warn(string where, string msg) { warnings++; Console.WriteLine($"  warn  {where}: {msg}"); }
+        var problemIds = new HashSet<string>();   // interview problems (Interview.cs): ids are unique
 
         // Artifacts ("Your builds") and the build markers on code steps: checked per track.
         var allTracks = content.Tracks();
@@ -93,6 +94,7 @@ public static class Validator
                                 var t = await CodeTrace.Run(runner, new(traceCode, (string?)trace["stdin"]));
                                 if (t.Error is not null) Error(where, "trace: " + t.Error + " " + string.Join(" ", t.Diagnostics.Where(d => d.Severity == "error").Select(d => $"line {d.Line}: {d.Message}")));
                                 else if (t.Truncated) Warn(where, "trace: stopped after the step limit; use a smaller example");
+                                if (t.Error is null) foreach (var msg in Interview.CheckView(trace, t)) Error(where, "trace: " + msg);
                             }
                             if (step["interleave"] is JsonObject ilCard)
                                 foreach (var (isError, msg) in await Interleave.Validate(runner, ilCard)) if (isError) Error(where, msg); else Warn(where, msg);
@@ -223,7 +225,9 @@ public static class Validator
                                     Error(where + label, "reference solution does not pass -> " + why.Replace("\n", " | "));
                                 }
                                 var starter = (string?)version["starter"] ?? "";
-                                if ((await Grade(starter)).Passed) Warn(where + label, "the starter code already passes");
+                                if ((await Grade(starter)).Passed) { if (version["problem"] is not null) Error(where + label, "the starter code already passes"); else Warn(where + label, "the starter code already passes"); }
+                                // Interview problems: the naive solution is too slow, the wrong ones fail, the trace runs.
+                                await Interview.Validate(version, Grade, runner, problemIds, m => Error(where + label, m), m => Warn(where + label, m));
                             }
                             break;
                         case "terminal":

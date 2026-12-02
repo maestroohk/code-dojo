@@ -38,6 +38,24 @@ public static class CodeTrace
 
             public static bool C(int line, params object?[] kv) { T(line, kv); return true; }
 
+            static readonly System.Text.Json.JsonSerializerOptions Omit = new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
+
+            // One call id per frame depth, so the page can tell two calls at the same depth apart (the recursion tree).
+            static readonly System.Collections.Generic.List<int> _calls = new();
+            static int _callSeq;
+
+            /// <summary>Called first in every method and local function body: gives this call a new id.</summary>
+            public static void E()
+            {
+                var depth = new System.Diagnostics.StackTrace(1, false).GetFrames().Count(f => f.GetMethod()?.DeclaringType?.Name == "Program");
+                if (depth < 1) return;
+                while (_calls.Count >= depth) _calls.RemoveAt(_calls.Count - 1);
+                while (_calls.Count < depth - 1) _calls.Add(0);
+                _calls.Add(++_callSeq);
+            }
+
+            static bool IsCollection(System.Type t) => t.GetInterfaces().Any(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(System.Collections.Generic.IReadOnlyCollection<>));
+
             public static void T(int line, params object?[] kv) => Emit(line, kv, false);
 
             static void Emit(int line, object?[] kv, bool end)
@@ -51,16 +69,43 @@ public static class CodeTrace
                     {
                         var v = kv[i + 1];
                         string[]? items = null;
+                        string[][]? rows = null;
+                        string? kind = null;
                         string text;
-                        if (v is not string && v is System.Collections.ICollection col)
+                        var type = v?.GetType();
+                        var generic = type is { IsGenericType: true } ? type.GetGenericTypeDefinition().Name : "";
+                        if (generic == "PriorityQueue`2")
                         {
-                            items = col.Cast<object?>().Take(40).Select(Dojo.Show).ToArray();
+                            // .NET's PriorityQueue is a 4-ary min-heap; UnorderedItems is its array, in heap order.
+                            var heap = (System.Collections.ICollection)type!.GetProperty("UnorderedItems")!.GetValue(v)!;
+                            items = heap.Cast<object?>().Take(40).Select(Dojo.Show).ToArray();
+                            kind = "pq";
+                            text = "PriorityQueue (" + heap.Count + " items)";
+                        }
+                        else if (v is System.Array { Rank: 2 } grid)
+                        {
+                            rows = Enumerable.Range(0, System.Math.Min(grid.GetLength(0), 20))
+                                .Select(r => Enumerable.Range(0, System.Math.Min(grid.GetLength(1), 30)).Select(c => Dojo.Show(grid.GetValue(r, c))).ToArray()).ToArray();
+                            text = "[" + grid.GetLength(0) + " x " + grid.GetLength(1) + "]";
+                        }
+                        else if (v is not string && v is System.Collections.IEnumerable seq && (v is System.Collections.ICollection || IsCollection(type!)))
+                        {
+                            var list = seq.Cast<object?>().ToList();
+                            items = list.Take(40).Select(Dojo.Show).ToArray();
+                            // A jagged array or a list of lists: also send it as rows, for tables.
+                            if (list.Count > 0 && list.All(x => x is not string && x is System.Collections.ICollection))
+                                rows = list.Take(20).Select(x => ((System.Collections.IEnumerable)x!).Cast<object?>().Take(30).Select(Dojo.Show).ToArray()).ToArray();
+                            kind = generic switch
+                            {
+                                "Stack`1" => "stack", "Queue`1" => "queue", "LinkedList`1" => "deque",
+                                "HashSet`1" or "SortedSet`1" => "set", "Dictionary`2" or "SortedDictionary`2" => "map", _ => null,
+                            };
                             text = Dojo.Show(v);
                         }
                         else if (v is not string && v is System.Collections.IEnumerable)
                             text = "(a query: it has not run)";
                         else text = Dojo.Show(v);
-                        vars.Add(new { n = (string)kv[i]!, t = text, items });
+                        vars.Add(new { n = (string)kv[i]!, t = text, items, rows, k = kind });
                     }
                     var frames = new System.Diagnostics.StackTrace(0, false).GetFrames()
                         .Select(f => f.GetMethod())
@@ -68,7 +113,8 @@ public static class CodeTrace
                         .Select(m => Name(m!.Name)).Reverse().ToArray();
                     var output = Buf.ToString();
                     Buf.GetStringBuilder().Clear();
-                    var json = System.Text.Json.JsonSerializer.Serialize(new { l = line, v = vars, s = frames, o = output, end });
+                    var calls = Enumerable.Range(0, frames.Length).Select(i => i < _calls.Count ? _calls[i] : 0).ToArray();
+                    var json = System.Text.Json.JsonSerializer.Serialize(new { l = line, v = vars, s = frames, c = calls, o = output, end }, Omit);
                     Real.WriteLine("\u0002T|" + json);
                     Real.Flush();
                     if (!end && ++_n >= 800)
@@ -103,7 +149,7 @@ public static class CodeTrace
 
         var tree = CSharpSyntaxTree.ParseText(code, CSharpRunner.ParseOptions);
         var model = runner.Analyze(tree).GetSemanticModel(tree);
-        var rewritten = new Tracer(model).Visit(tree.GetRoot());
+        var rewritten = new Tracer(model, calls: true).Visit(tree.GetRoot());
         var traced = rewritten.ToFullString() + "\n" + Support;
 
         var (program, tdiags) = runner.Compile(traced);
@@ -129,7 +175,7 @@ public static class CodeTrace
     /// <summary>Inserts __DojoTrace.T(line, "name", value, ...) before statements and into loop conditions.</summary>
     /// <param name="sink">The class the calls go to (the debugger uses its own).</param>
     /// <param name="file">When set, every call starts with this file index (multi-file debugging).</param>
-    internal class Tracer(SemanticModel model, string sink = "__DojoTrace", int? file = null) : CSharpSyntaxRewriter
+    internal class Tracer(SemanticModel model, string sink = "__DojoTrace", int? file = null, bool calls = false) : CSharpSyntaxRewriter
     {
         protected SemanticModel Model => model;
         protected static int Line(SyntaxNode n) => n.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
@@ -187,6 +233,9 @@ public static class CodeTrace
         public override SyntaxNode? VisitBlock(BlockSyntax node)
         {
             var list = new List<StatementSyntax>();
+            // Each call of a local function gets an id (__DojoTrace.E), so recursion can be drawn as a tree.
+            if (calls && node.Parent is LocalFunctionStatementSyntax)
+                list.Add(ExpressionStatement(InvocationExpression(ParseExpression(sink + ".E"))));
             foreach (var s in node.Statements)
             {
                 if (!Skip(s)) list.Add(Trace(s));

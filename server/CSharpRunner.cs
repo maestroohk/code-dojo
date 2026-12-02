@@ -1089,6 +1089,33 @@ public sealed partial class CSharpRunner
                 try { body(); }
                 catch (Exception e) { Report(name, false, e.GetType().Name + ": " + e.Message); }
             }
+
+            /// <summary>
+            /// A performance check: runs the body on its own thread (with a large stack, for deep recursion) and passes when
+            /// it returns within ms milliseconds. The row is named "Performance: name". When the time runs out the row
+            /// fails and the program ends at once, so a slow solution costs ms, not the whole CPU limit. Put it last.
+            /// </summary>
+            public static T? Fast<T>(string name, int ms, Func<T> body)
+            {
+                var label = name.StartsWith("Performance: ") ? name : "Performance: " + name;
+                T? result = default;
+                Exception? error = null;
+                var thread = new Thread(() => { try { result = body(); } catch (Exception e) { error = e; } }, 256 * 1024 * 1024) { IsBackground = true };
+                thread.Start();
+                if (!thread.Join(ms))
+                {
+                    Report(label, false, "still running after " + ms + " ms, so it was stopped. The tests use a large input here: " +
+                        "a solution with the expected time complexity finishes in a small fraction of the limit. Look for a loop inside a loop.");
+                    System.Console.Out.Flush();
+                    System.Environment.Exit(0);
+                }
+                if (error is not null) { Report(label, false, error.GetType().Name + ": " + error.Message); return default; }
+                Report(label, true, "");
+                return result;
+            }
+
+            /// <summary>Fast for a body that returns nothing.</summary>
+            public static void Fast(string name, int ms, Action body) => Fast<bool>(name, ms, () => { body(); return true; });
         }
         """;
 }

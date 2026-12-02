@@ -20,11 +20,14 @@ public sealed class Katas(string root)
 {
     public string Dir { get; } = Path.Combine(root, "content", "katas");
 
+    /// <summary>Interview problems (Interview.cs) are katas too: written in tracks/interview, served here as "iv-...".</summary>
+    readonly Content _content = new(root);
+
     static readonly JsonDocumentOptions DocOptions = new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
     static readonly string[] TextKeys = ["prompt", "summary", "starter", "solution", "template", "explain", "expect", "stdin", "expectContains"];
     public static readonly string[] Languages = ["csharp", "python", "typescript", "sql"];
     public static readonly string[] Difficulties = ["easy", "medium", "hard"];
-    static readonly string[] Hidden = ["solution", "template", "tests", "wrong", "require", "forbid", "pytest", "stateQuery", "check", "mypy"];
+    static readonly string[] Hidden = ["solution", "template", "tests", "wrong", "require", "forbid", "pytest", "stateQuery", "check", "mypy", "trace", "complexity"];
 
     public IEnumerable<string> Ids() =>
         Directory.Exists(Dir) ? Directory.GetFiles(Dir, "*.json").Select(f => Path.GetFileNameWithoutExtension(f)!).Where(Content.SafeSegment).Order() : [];
@@ -33,6 +36,7 @@ public sealed class Katas(string root)
     public JsonObject? Get(string id)
     {
         if (!Content.SafeSegment(id)) return null;
+        if (id.StartsWith(Interview.Prefix)) return Interview.Kata(_content, id);
         var file = Path.Combine(Dir, id + ".json");
         if (!File.Exists(file)) return null;
         var obj = JsonNode.Parse(File.ReadAllText(file), documentOptions: DocOptions) as JsonObject ?? throw new InvalidDataException($"{id}.json is not an object");
@@ -88,6 +92,9 @@ public sealed class Katas(string root)
         ["difficulty"] = k["difficulty"]?.DeepClone(),
         ["minutes"] = k["minutes"]?.DeepClone(),
         ["tags"] = k["tags"]?.DeepClone(),
+        ["source"] = k["source"]?.DeepClone(),
+        ["pattern"] = k["pattern"]?.DeepClone(),
+        ["lesson"] = k["lesson"]?.DeepClone(),
     };
 
     public static Task<CheckResult> Grade(Checker checker, LangRunner langs, JsonObject kata, string code) =>
@@ -102,13 +109,16 @@ public sealed class Katas(string root)
             var list = new JsonArray();
             foreach (var id in katas.Ids())
                 try { if (katas.Get(id) is { } k) list.Add(Summary(k)); } catch { /* a broken file is reported by dojo validate */ }
+            try { foreach (var p in Interview.All(katas._content)) list.Add(Summary(Interview.AsKata(p))); } catch { /* reported by dojo validate */ }
             return Results.Text(list.ToJsonString(json), "application/json");
         });
         app.MapGet("/api/katas/{id}", (string id) =>
             katas.Get(id) is { } k ? Results.Text(ForLearner(k).ToJsonString(json), "application/json") : Results.NotFound());
         // The reference solution, asked for on purpose (after solving it, or to give up and learn from it).
         app.MapGet("/api/katas/{id}/solution", (string id) =>
-            katas.Get(id) is { } k ? Results.Json(new { solution = (string?)k["solution"] ?? "" }, json) : Results.NotFound());
+            katas.Get(id) is { } k
+                ? Results.Text(new JsonObject { ["solution"] = (string?)k["solution"] ?? "", ["complexity"] = k["complexity"]?.DeepClone(), ["trace"] = k["trace"]?.DeepClone() }.ToJsonString(json), "application/json")
+                : Results.NotFound());
         app.MapPost("/api/katas/{id}/check", async (string id, CheckRequest req) =>
         {
             if (katas.Get(id) is not { } k) return Results.NotFound();

@@ -9,6 +9,7 @@ import * as game from './game.js';
 import { createEditor } from './editor.js';
 import { renderRunOutput } from './steps.js';
 import { clock } from './pacing.js';
+import { mockView, referencePanel } from './interview.js';   // interview problems (iv-...) and the mock interview
 
 export const RETRY_DAYS = [3, 7, 21, 60];   // after a solve, the kata comes back after 3, then 7, 21 and 60 days
 const LANG = { csharp: 'C#', python: 'Python', typescript: 'TypeScript', sql: 'SQL' };
@@ -29,9 +30,12 @@ function fnv(s) {
   return x >>> 0;
 }
 
+/** The katas a filter tab shows: every one, the interview problems, or one language's own katas. */
+const inFilter = (katas, lang) => (lang === 'all' ? katas : lang === 'interview' ? katas.filter(k => k.source === 'interview') : katas.filter(k => k.language === lang && k.source !== 'interview'));
+
 /** Today's kata: the same for a given day and set of katas (optionally within one language). */
 export function dailyKata(katas, day = game.dayKey(), lang = 'all') {
-  const pool = (lang === 'all' ? katas : katas.filter(k => k.language === lang)).slice().sort((a, b) => a.id.localeCompare(b.id));
+  const pool = inFilter(katas, lang).slice().sort((a, b) => a.id.localeCompare(b.id));
   return pool.length ? pool[fnv(`kata:${day}`) % pool.length] : null;
 }
 
@@ -46,6 +50,7 @@ export const dueRetries = () => Object.entries(ks().retry).filter(([, r]) => r.d
 // ---------------------------------------------------------------- the list page
 
 export async function katasView(page, id) {
+  if (id === 'mock') return mockView(page);
   if (id) return kataView(page, id);
   const s = ks();
   let katas;
@@ -55,7 +60,7 @@ export async function katasView(page, id) {
   const daily = dailyKata(katas, game.dayKey(), lang);
   const dailyDone = daily && (s.attempts[daily.id] || []).some(a => a.day === game.dayKey() && a.passed);
   const retries = dueRetries().map(rid => katas.find(k => k.id === rid)).filter(Boolean);
-  const shown = lang === 'all' ? katas : katas.filter(k => k.language === lang);
+  const shown = inFilter(katas, lang);
   const solved = katas.filter(k => best(k.id) != null).length;
 
   const row = k => {
@@ -63,7 +68,7 @@ export async function katasView(page, id) {
     const pb = best(k.id);
     const r = s.retry[k.id];
     return h('a.kata-row', { href: `#/katas/${k.id}` },
-      h(`span.kata-lang.${k.language}`, LANG[k.language] || k.language),
+      k.source === 'interview' ? h('span.kata-lang.interview', { title: k.pattern }, k.pattern) : h(`span.kata-lang.${k.language}`, LANG[k.language] || k.language),
       h('span.kata-title', h('b', k.title), h('span.muted.small', k.summary)),
       h(`span.kata-diff.${k.difficulty}`, k.difficulty),
       h('span.small.muted', `${k.minutes} min`),
@@ -90,10 +95,11 @@ export async function katasView(page, id) {
     retries.length > 0 && h('section.panel', h('h2', 'Due for a retry'), h('p.muted.small', 'You solved these before. Doing them again from a blank page is what makes them stick.'), h('div.kata-list', retries.map(row))),
     h('section.panel',
       h('div.kata-filter', h('h2', 'All katas'), h('span.spacer'),
-        ['all', 'csharp', 'python', 'typescript', 'sql'].map(l => h(`button.tab.small${lang === l ? '.active' : ''}`, {
+        ['all', 'csharp', 'python', 'typescript', 'sql', 'interview'].map(l => h(`button.tab.small${lang === l ? '.active' : ''}`, {
           type: 'button', onclick: () => { s.lang = l; game.save(); katasView(page); },
-        }, l === 'all' ? 'All' : LANG[l]))),
-      lang !== 'all' && h('p.muted.small', `The daily kata now comes from ${LANG[lang]} only.`),
+        }, l === 'all' ? 'All' : l === 'interview' ? 'Interview' : LANG[l]))),
+      lang !== 'all' && h('p.muted.small', `The daily kata now comes from ${lang === 'interview' ? 'the interview problems' : LANG[lang]} only.`),
+      lang === 'interview' && h('div.iv-mockbar', h('div', h('b', 'Interview problems'), h('div.small.muted', 'Original problems from the Interview prep topic, by pattern, with performance tests. Practise one against the clock, or run a 45-minute mock interview of two.')), h('a.btn.primary', { href: '#/katas/mock' }, 'Mock interview')),
       h('div.kata-list', shown.map(row))));
 }
 
@@ -250,13 +256,13 @@ async function kataView(page, id) {
 
   async function showSolution(giveUp) {
     try {
-      const { solution } = await api(`katas/${encodeURIComponent(id)}/solution`);
+      const { solution } = kata.source === 'interview' ? { solution: '' } : await api(`katas/${encodeURIComponent(id)}/solution`);
       if (giveUp && !stopped) {
         revealed = true;
         s.retry[id] = { box: -1, due: game.dayKey(game.addDays(1)) };   // learn from it today, rebuild it tomorrow
         game.save();
       }
-      const box = h('details.kata-solution', { open: true }, h('summary', 'Reference solution'), h('div', { html: codeBlock(solution, kata.language) }),
+      const box = h('details.kata-solution', { open: true }, h('summary', 'Reference solution'), kata.source === 'interview' ? await referencePanel(id) : h('div', { html: codeBlock(solution, kata.language) }),
         h('p.muted.small', giveUp && !stopped ? 'Read it, close it, then write your own version: the checks still count as a solve, just not for a best time.' : 'One clean way to do it. Yours may differ and still be right.'));
       after.querySelector('.kata-solution')?.remove();
       after.prepend(box);
@@ -265,7 +271,7 @@ async function kataView(page, id) {
 
   page('practice',
     h('div.track-head',
-      h('div', h('div.eyebrow', h('a', { href: '#/katas' }, 'Katas'), ` · ${LANG[kata.language]} · ${kata.difficulty} · about ${kata.minutes} min`),
+      h('div', h('div.eyebrow', h('a', { href: '#/katas' }, 'Katas'), kata.source === 'interview' ? [' · Interview · ', h('a', { href: `#/lesson/${kata.lesson}` }, kata.pattern), ` · ${kata.difficulty} · about ${kata.minutes} min`] : ` · ${LANG[kata.language]} · ${kata.difficulty} · about ${kata.minutes} min`),
         h('h2.track-title', kata.title)),
       h('div.kata-clock', timer, timerNote, best(id) != null && h('span.small.muted', `PB ${clock(best(id))}`))),
     h('div.code-step', promptEl, hintBox, editor.el, tools, panel),

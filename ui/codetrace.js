@@ -3,9 +3,10 @@
 // variable (changed ones flash), arrays as rows of boxes, the call stack, and the console output.
 import { h, api, highlight } from './util.js';
 import { createEditor } from './editor.js';
+import { traceViews } from './traceviews.js';
 
 /**
- * @param spec      { code, stdin? }   code may be a string or an array of lines
+ * @param spec      { code, stdin?, view? }   code may be a string or an array of lines; view: traceviews.js
  * @param editable  the lab lets you edit and re-run; lesson cards show fixed code
  */
 export function codeTrace(spec, { editable = false } = {}) {
@@ -17,6 +18,7 @@ export function codeTrace(spec, { editable = false } = {}) {
   const stackView = h('div.ct-stack');
   const outView = h('pre.ct-out');
   const status = h('div.ct-status.small');
+  const views = spec.view ? traceViews(spec.view) : null;   // the pattern drawn from the variables: pointers, windows, stacks, tables, trees
   const slider = h('input.ct-slider', { type: 'range', min: 0, max: 0, value: 0, oninput: e => { pause(); go(Number(e.target.value)); } });
   const playBtn = h('button.btn.primary.small', { type: 'button', onclick: () => (timer ? pause() : play()) }, '▶ Run step by step');
   const editor = editable ? createEditor({ value: code, minLines: 10, onRun: () => load() }) : null;
@@ -72,6 +74,7 @@ export function codeTrace(spec, { editable = false } = {}) {
           : h('span.ct-val', v.t));
     }) : [h('span.muted.small', 'No variables yet.')]));
 
+    views?.paint(data.steps, at);
     const frames = step?.s || [];
     stackView.replaceChildren(...(frames.length > 1
       ? frames.map((f, i) => h(`div.ct-frame${i === frames.length - 1 ? '.top' : ''}`, f)).reverse()
@@ -103,6 +106,7 @@ export function codeTrace(spec, { editable = false } = {}) {
       h('select.ct-speed', { title: 'Speed', onchange: e => { speed = Number(e.target.value); } },
         [[900, 'slow'], [500, 'normal'], [200, 'fast'], [60, 'very fast']].map(([v, l]) => h('option', { value: v, selected: v === speed }, l)))),
     status,
+    views?.el,
     h('div.ct-grid',
       codeView,
       h('div.ct-side',
