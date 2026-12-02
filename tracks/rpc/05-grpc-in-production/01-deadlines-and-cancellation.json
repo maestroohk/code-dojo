@@ -1,0 +1,267 @@
+{
+  "title": "Deadlines and cancellation",
+  "summary": "Every call gets a deadline, the deadline travels with the call (grpc-timeout), the server stops when it fires, and outgoing calls inherit what is left of it. Seen on a recorded call, then built.",
+  "minutes": 24,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A deadline is part of the call",
+      "body": [
+        "A **deadline** is the moment after which the caller no longer wants the answer. gRPC sends it with the call as the",
+        "`grpc-timeout` header (`grpc-timeout: 300m` = 300 ms left), so the server knows it too:",
+        "",
+        "- the **client** fails the call with `DEADLINE_EXCEEDED` when time is up, whatever the server is doing;",
+        "- the **server** sees `context.Deadline`, and `context.CancellationToken` fires when the deadline passes or the",
+        "  client cancels (an HTTP/2 RST_STREAM). Code that ignores the token keeps working for nobody;",
+        "- a server that calls other services should pass on **what is left** of its deadline, not start a fresh one.",
+        "",
+        "```csharp fragment",
+        "// client: always set one",
+        "var reply = await client.GetQuoteAsync(request, deadline: DateTime.UtcNow.AddMilliseconds(300));",
+        "",
+        "// server: hand the token to everything that can wait",
+        "var rows = await db.QueryAsync(sql, cancellationToken: context.CancellationToken);",
+        "",
+        "// server calling another service: same deadline, same token",
+        "var tax = await taxClient.GetTaxAsync(taxRequest, deadline: context.Deadline, cancellationToken: context.CancellationToken);",
+        "```",
+        "",
+        "With `Grpc.Net.ClientFactory` the last line is automatic: `AddGrpcClient<T>(...).EnableCallContextPropagation()`.",
+        "Without a deadline, gRPC waits **forever**: one slow dependency then holds threads, connections and memory in every",
+        "caller up the chain until the whole system stalls."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The checkout service has a 500 ms deadline. It calls pricing (with `deadline: DateTime.UtcNow.AddSeconds(2)`), which calls tax. Tax hangs. What happens?",
+      "options": [
+        "Checkout fails with DEADLINE_EXCEEDED at 500 ms, but pricing keeps waiting on tax for up to 2 s, holding its resources for an answer nobody wants",
+        "Pricing stops at 500 ms because deadlines always propagate",
+        "Checkout waits 2 s",
+        "Tax gets a 500 ms deadline from checkout directly"
+      ],
+      "answer": 0,
+      "explain": "A fresh deadline on an outgoing call breaks propagation. Pass `context.Deadline` and `context.CancellationToken` (or use `EnableCallContextPropagation()`), so the whole chain gives up together."
+    },
+    {
+      "type": "learn",
+      "title": "See it: the deadline fires",
+      "body": [
+        "A unary call with a 250 ms deadline to a server that needs 600 ms. The red line is the deadline. The client gives up",
+        "on time; the server's token fires at the same moment and it stops. Now untick **server passes",
+        "context.CancellationToken on** and run it again: the client still fails at 250 ms, but the server keeps working for",
+        "nobody. Then try a server-streaming call with a deadline shorter than the whole stream: the messages that arrived",
+        "in time were delivered."
+      ],
+      "rpcviz": {
+        "kind": "timeline",
+        "mode": "unary",
+        "serverDelayMs": 600,
+        "deadlineMs": 250,
+        "honorCancellation": true,
+        "expect": "DeadlineExceeded"
+      }
+    },
+    {
+      "type": "match",
+      "prompt": "Match each symptom to its most likely cause.",
+      "pairs": [
+        [
+          "Clients see DEADLINE_EXCEEDED, server logs show the work finished 3 s later",
+          "the server ignores context.CancellationToken"
+        ],
+        [
+          "A dependency outage makes every upstream service run out of threads",
+          "calls without deadlines wait forever"
+        ],
+        [
+          "Downstream services keep working long after the user gave up",
+          "deadlines are not propagated to outgoing calls"
+        ],
+        [
+          "Every call fails with DEADLINE_EXCEEDED immediately, even fast ones",
+          "the deadline was computed once (a static field at startup) and is now in the past"
+        ]
+      ],
+      "explain": "The last one is a real classic: a `static readonly DateTime Deadline = DateTime.UtcNow.AddSeconds(5);` (or `CallOptions` built once) works for five seconds after a deploy and then fails every call. A deadline is computed per call."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Inside the pricing service's `GetPrice`, call the tax service so that it gives up exactly when pricing's own caller does.",
+      "code": [
+        "var tax = await taxClient.GetTaxAsync(",
+        "    new GetTaxRequest { Sku = request.Sku },",
+        "    deadline: context.__1__,",
+        "    cancellationToken: context.__2__);"
+      ],
+      "blanks": [
+        "Deadline",
+        "CancellationToken"
+      ],
+      "bank": [
+        "Timeout",
+        "RequestAborted",
+        "Status",
+        "DateTime.UtcNow.AddSeconds(2)"
+      ],
+      "explain": "`context.Deadline` is the absolute UTC deadline the caller sent (or `DateTime.MaxValue` when it sent none). Passing it on means tax gets exactly the time that is left."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Which client deadline is correct for \"give up after 2 seconds\"?",
+      "options": [
+        "`deadline: DateTime.UtcNow.AddSeconds(2)`",
+        "`deadline: DateTime.Now.AddSeconds(2)`",
+        "`deadline: DateTime.UtcNow.AddSeconds(2).ToLocalTime()`",
+        "`deadline: new DateTime(2000)`"
+      ],
+      "answer": 0,
+      "explain": "A deadline is an absolute time, and gRPC works in UTC (`grpc-timeout` is computed from it). `DateTime.UtcNow` is unambiguous; a local `DateTime` invites conversions that are off by your UTC offset. Some teams add a client interceptor that sets a default deadline when a call has none."
+    },
+    {
+      "type": "code",
+      "framework": "web+grpc",
+      "title": "Stop when the caller gives up, and fall back",
+      "prompt": [
+        "The search service is slow on purpose: a search walks 20 index shards, 50 ms each (1 s in all). Two changes:",
+        "",
+        "1. **Server**: `Search` must stop as soon as the call's deadline passes or the client cancels. Pass",
+        "   `context.CancellationToken` to the shard walk (the given `ShardIndex.SearchShardAsync` takes a token).",
+        "2. **Client**: write `static class SearchClient` with `public static async Task<string> TopHitOrFallback(SearchService.SearchServiceClient client, string query)`:",
+        "   call `Search` with a **200 ms** deadline and return the first hit; when the deadline is exceeded return",
+        "   `\"(search is slow, showing popular items)\"`. Any other failure must still throw.",
+        "",
+        "```protobuf",
+        "service SearchService { rpc Search(SearchRequest) returns (SearchResponse); }",
+        "message SearchRequest { string query = 1; }",
+        "message SearchResponse { repeated string hits = 1; }",
+        "```",
+        "",
+        "The tests count how many shards the server walked after the client gave up."
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.search.v1;",
+        "option csharp_namespace = \"Shop.Search.V1\";",
+        "service SearchService { rpc Search(SearchRequest) returns (SearchResponse); }",
+        "message SearchRequest { string query = 1; }",
+        "message SearchResponse { repeated string hits = 1; }"
+      ],
+      "starter": [
+        "using Shop.Search.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "var app = builder.Build();",
+        "app.MapGrpcService<SearchApi>();",
+        "app.Run();",
+        "",
+        "public class SearchApi : SearchService.SearchServiceBase",
+        "{",
+        "    public override async Task<SearchResponse> Search(SearchRequest request, ServerCallContext context)",
+        "    {",
+        "        var reply = new SearchResponse();",
+        "        for (var shard = 0; shard < 20; shard++)",
+        "            reply.Hits.AddRange(await ShardIndex.SearchShardAsync(shard, request.Query, CancellationToken.None));",
+        "        return reply;",
+        "    }",
+        "}",
+        "",
+        "public static class SearchClient",
+        "{",
+        "}",
+        "",
+        "public static class ShardIndex",
+        "{",
+        "    public static int ShardsWalked;",
+        "    public static async Task<IEnumerable<string>> SearchShardAsync(int shard, string query, CancellationToken ct)",
+        "    {",
+        "        await Task.Delay(50, ct);",
+        "        Interlocked.Increment(ref ShardsWalked);",
+        "        return shard == 3 ? [$\"{query} keyboard\"] : [];",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Shop.Search.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "var app = builder.Build();",
+        "app.MapGrpcService<SearchApi>();",
+        "app.Run();",
+        "",
+        "public class SearchApi : SearchService.SearchServiceBase",
+        "{",
+        "    public override async Task<SearchResponse> Search(SearchRequest request, ServerCallContext context)",
+        "    {",
+        "        var reply = new SearchResponse();",
+        "        for (var shard = 0; shard < 20; shard++)",
+        "            reply.Hits.AddRange(await ShardIndex.SearchShardAsync(shard, request.Query, context.CancellationToken));",
+        "        return reply;",
+        "    }",
+        "}",
+        "",
+        "public static class SearchClient",
+        "{",
+        "    public static async Task<string> TopHitOrFallback(SearchService.SearchServiceClient client, string query)",
+        "    {",
+        "        try",
+        "        {",
+        "            var reply = await client.SearchAsync(new SearchRequest { Query = query }, deadline: DateTime.UtcNow.AddMilliseconds(200));",
+        "            return reply.Hits.FirstOrDefault() ?? \"\";",
+        "        }",
+        "        catch (RpcException e) when (e.StatusCode == StatusCode.DeadlineExceeded)",
+        "        {",
+        "            return \"(search is slow, showing popular items)\";",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "public static class ShardIndex",
+        "{",
+        "    public static int ShardsWalked;",
+        "    public static async Task<IEnumerable<string>> SearchShardAsync(int shard, string query, CancellationToken ct)",
+        "    {",
+        "        await Task.Delay(50, ct);",
+        "        Interlocked.Increment(ref ShardsWalked);",
+        "        return shard == 3 ? [$\"{query} keyboard\"] : [];",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "Server: replace `CancellationToken.None` with `context.CancellationToken`.",
+        "Client: `await client.SearchAsync(request, deadline: DateTime.UtcNow.AddMilliseconds(200))` inside `try`, and `catch (RpcException e) when (e.StatusCode == StatusCode.DeadlineExceeded)`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        using var channel = DojoGrpc.Channel(http);",
+        "        var c = new SearchService.SearchServiceClient(channel);",
+        "        var full = await c.SearchAsync(new SearchRequest { Query = \"mech\" }, deadline: DateTime.UtcNow.AddSeconds(5));",
+        "        Dojo.Eq(\"with enough time, the search finds its hit\", new List<string> { \"mech keyboard\" }, full.Hits.ToList());",
+        "        ShardIndex.ShardsWalked = 0;",
+        "        var text = await SearchClient.TopHitOrFallback(c, \"mech\");",
+        "        Dojo.Eq(\"with a 200 ms deadline, the client falls back\", \"(search is slow, showing popular items)\", text);",
+        "        await Task.Delay(700);",
+        "        Dojo.Check(\"the server stopped walking shards when the deadline passed\", ShardIndex.ShardsWalked <= 6,",
+        "            $\"the server walked {ShardIndex.ShardsWalked} of 20 shards for a caller that gave up after 200 ms\");",
+        "        var other = await DojoGrpc.Fails(async () => await SearchClient.TopHitOrFallback(new SearchService.SearchServiceClient(Grpc.Core.Interceptors.ChannelExtensions.Intercept(channel, new DojoUnavailable())), \"x\"));",
+        "        Dojo.Check(\"other failures (here: UNAVAILABLE) are not swallowed\", other?.StatusCode == StatusCode.Unavailable, other is null ? \"it returned a value\" : other.StatusCode.ToString());",
+        "    }",
+        "}",
+        "class DojoUnavailable : Grpc.Core.Interceptors.Interceptor",
+        "{",
+        "    public override AsyncUnaryCall<TResponse> AsyncUnaryCall<TRequest, TResponse>(TRequest request, Grpc.Core.Interceptors.ClientInterceptorContext<TRequest, TResponse> context,",
+        "        Grpc.Core.Interceptors.Interceptor.AsyncUnaryCallContinuation<TRequest, TResponse> continuation) =>",
+        "        throw new RpcException(new Status(StatusCode.Unavailable, \"search is down\"));",
+        "}"
+      ],
+      "explain": "Two habits, one on each side. Every outgoing call has a deadline (and a plan for when it fires), and every server passes `context.CancellationToken` down to I/O. Together they turn a slow dependency into a degraded feature instead of an outage."
+    }
+  ]
+}
