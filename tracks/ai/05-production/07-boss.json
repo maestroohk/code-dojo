@@ -1,0 +1,298 @@
+{
+  "title": "Boss: the bill that tripled",
+  "summary": "Cache reads fell to zero after a harmless-looking deploy and the bill tripled for a week. Find the invalidators, fix the request, add the alert that would have caught it, and the check that proves the fix.",
+  "minutes": 30,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The finance email",
+      "body": [
+        "> **Subject: Claude spend up 3x since 24 Nov?**",
+        "> Support assistant cost went from about $110 a day to $340 a day. Traffic is flat. Is this expected?",
+        "",
+        "The dashboard says it all: since Tuesday's deploy `cache_read_input_tokens` is zero and `cache_creation_input_tokens`",
+        "is the whole prompt on every request. The deploy \"added the current time to the system prompt so the bot knows what",
+        "day it is\", and moved tool registration into a `HashSet<Tool>`. Look at two requests from that day."
+      ],
+      "aiviz": {
+        "kind": "inspector",
+        "title": "Two requests a minute apart, after Tuesday's deploy",
+        "calls": [
+          {
+            "label": "10:41 question 1",
+            "status": 200,
+            "request": {
+              "model": "claude-opus-5-5",
+              "max_tokens": 2048,
+              "tools": [
+                {
+                  "name": "search_orders",
+                  "description": "…"
+                },
+                {
+                  "name": "get_order_status",
+                  "description": "…"
+                },
+                {
+                  "name": "issue_refund",
+                  "description": "…"
+                }
+              ],
+              "system": [
+                {
+                  "type": "text",
+                  "text": "Now: 2026-11-24 10:41:07Z. You are the support assistant … (20,000 tokens of policy)",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ],
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Where is A-1042?"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_01",
+              "type": "message",
+              "role": "assistant",
+              "model": "claude-opus-5-5",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "…"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 40,
+                "output_tokens": 300,
+                "cache_creation_input_tokens": 21500,
+                "cache_read_input_tokens": 0
+              }
+            },
+            "notes": {
+              "system": "The date is at the very start of the cached prefix: it changes every second, so no two requests share a prefix.",
+              "cache_creation_input_tokens": "Paid at 1.25x input on every request, and never read back."
+            }
+          },
+          {
+            "label": "10:42 question 2",
+            "status": 200,
+            "request": {
+              "model": "claude-opus-5-5",
+              "max_tokens": 2048,
+              "tools": [
+                {
+                  "name": "get_order_status",
+                  "description": "…"
+                },
+                {
+                  "name": "issue_refund",
+                  "description": "…"
+                },
+                {
+                  "name": "search_orders",
+                  "description": "…"
+                }
+              ],
+              "system": [
+                {
+                  "type": "text",
+                  "text": "Now: 2026-11-24 10:42:13Z. You are the support assistant … (20,000 tokens of policy)",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ],
+              "messages": [
+                {
+                  "role": "user",
+                  "content": "Can I get a refund?"
+                }
+              ]
+            },
+            "response": {
+              "id": "msg_02",
+              "type": "message",
+              "role": "assistant",
+              "model": "claude-opus-5-5",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "…"
+                }
+              ],
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 45,
+                "output_tokens": 280,
+                "cache_creation_input_tokens": 21500,
+                "cache_read_input_tokens": 0
+              }
+            },
+            "notes": {
+              "tools": "Same tools, different order (they come from a HashSet): the very first bytes of the prompt differ between requests and between servers."
+            }
+          }
+        ],
+        "caption": "Both calls write the cache and neither reads it. Compare the tools order and the first line of the system prompt."
+      }
+    },
+    {
+      "type": "code",
+      "title": "Make the prefix stable again",
+      "prompt": [
+        "Fix `SupportRequest` so every request shares the cached prefix:",
+        "",
+        "- the system prompt no longer contains the time (keep `You are the support assistant.` and the policy, with the",
+        "  breakpoint); the time goes at the start of the **user** turn: `Current time: {now:yyyy-MM-dd HH:mm}Z`, a blank line,",
+        "  then the question (minutes are enough);",
+        "- tools in a stable order: sorted by name (ordinal).",
+        "",
+        "The tests build requests at different times with the tools added in different orders and compare the bytes."
+      ],
+      "starter": [
+        "static MessageCreateParams SupportRequest(DateTimeOffset now, HashSet<Tool> tools, string policy, string question) => new()",
+        "{",
+        "    Model = \"claude-opus-5-5\",",
+        "    MaxTokens = 2048,",
+        "    Tools = tools.Select(t => (ToolUnion)t).ToList(),",
+        "    System = new List<TextBlockParam>",
+        "    {",
+        "        new() { Text = $\"Now: {now:yyyy-MM-dd HH:mm:ss}Z. You are the support assistant.\\n<policy>\\n{policy}\\n</policy>\", CacheControl = new CacheControlEphemeral() },",
+        "    },",
+        "    Messages = [new UserMessageParam { Content = question }],",
+        "};"
+      ],
+      "solution": [
+        "static MessageCreateParams SupportRequest(DateTimeOffset now, HashSet<Tool> tools, string policy, string question) => new()",
+        "{",
+        "    Model = \"claude-opus-5-5\",",
+        "    MaxTokens = 2048,",
+        "    Tools = tools.OrderBy(t => t.Name, StringComparer.Ordinal).Select(t => (ToolUnion)t).ToList(),",
+        "    System = new List<TextBlockParam>",
+        "    {",
+        "        new() { Text = $\"You are the support assistant.\\n<policy>\\n{policy}\\n</policy>\", CacheControl = new CacheControlEphemeral() },",
+        "    },",
+        "    Messages = [new UserMessageParam { Content = $\"Current time: {now:yyyy-MM-dd HH:mm}Z\\n\\n{question}\" }],",
+        "};"
+      ],
+      "template": [
+        "{{CODE}}",
+        "Tool T(string name) => new() { Name = name, Description = \"Tool \" + name, InputSchema = InputSchema.FromRawUnchecked(JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(\"{\\\"type\\\":\\\"object\\\",\\\"properties\\\":{}}\")!) };",
+        "var a = new HashSet<Tool> { T(\"search_orders\"), T(\"get_order_status\"), T(\"issue_refund\") };",
+        "var b = new HashSet<Tool> { T(\"issue_refund\"), T(\"search_orders\"), T(\"get_order_status\") };",
+        "var fake = new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"1\"))).Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"2\")));",
+        "var client = fake.Client();",
+        "await client.Messages.Create(SupportRequest(new DateTimeOffset(2026, 11, 24, 10, 41, 7, TimeSpan.Zero), a, \"Refunds within 30 days.\", \"Where is A-1042?\"));",
+        "await client.Messages.Create(SupportRequest(new DateTimeOffset(2026, 11, 24, 10, 42, 13, TimeSpan.Zero), b, \"Refunds within 30 days.\", \"Can I get a refund?\"));",
+        "var r1 = fake.Calls[0].Body; var r2 = fake.Calls[1].Body;",
+        "Dojo.Eq(\"tools are in the same order\", r1[\"tools\"]?.ToJsonString(), r2[\"tools\"]?.ToJsonString());",
+        "Dojo.Eq(\"sorted by name\", \"get_order_status,issue_refund,search_orders\", string.Join(\",\", (r1[\"tools\"] as JsonArray ?? []).Select(t => (string?)t?[\"name\"])));",
+        "Dojo.Eq(\"the system prompt is identical\", r1[\"system\"]?.ToJsonString(), r2[\"system\"]?.ToJsonString());",
+        "Dojo.Eq(\"still a breakpoint on it\", \"ephemeral\", (string?)r1[\"system\"]?[0]?[\"cache_control\"]?[\"type\"]);",
+        "Dojo.Check(\"the policy is still there\", (FakeClaude.SystemOf(r1)).Contains(\"<policy>\\nRefunds within 30 days.\\n</policy>\"), FakeClaude.SystemOf(r1));",
+        "Dojo.Eq(\"the time is in the user turn\", \"Current time: 2026-11-24 10:42Z\\n\\nCan I get a refund?\", FakeClaude.TextOf(r2[\"messages\"]?[0]?[\"content\"]));"
+      ],
+      "hints": [
+        "Remove `Now: ...` from the system text; build the user content as `$\"Current time: {now:yyyy-MM-dd HH:mm}Z\\\\n\\\\n{question}\"`.",
+        "`tools.OrderBy(t => t.Name, StringComparer.Ordinal)` before the `Select`."
+      ],
+      "mode": "fix"
+    },
+    {
+      "type": "code",
+      "title": "The alert that would have caught it",
+      "prompt": [
+        "Write `static List<string> CacheAlerts(IReadOnlyList<(DateOnly Day, long Input, long Write, long Read)> days)` for the",
+        "daily usage totals (oldest first). The hit rate of a day is `Read / (Input + Write + Read)` (0 for no traffic). Alert",
+        "on a day whose hit rate fell to **less than half** of the day before, when the day before was at least 50%:",
+        "`\"2026-11-24: cache hit rate fell from 91% to 0%\"` (format the rates with `P0`). A day with no traffic never alerts."
+      ],
+      "starter": [
+        "static List<string> CacheAlerts(IReadOnlyList<(DateOnly Day, long Input, long Write, long Read)> days)",
+        "{",
+        "    return [];",
+        "}"
+      ],
+      "solution": [
+        "static List<string> CacheAlerts(IReadOnlyList<(DateOnly Day, long Input, long Write, long Read)> days)",
+        "{",
+        "    var alerts = new List<string>();",
+        "    for (var i = 1; i < days.Count; i++)",
+        "    {",
+        "        double Rate((DateOnly Day, long Input, long Write, long Read) d) => d.Input + d.Write + d.Read == 0 ? 0 : (double)d.Read / (d.Input + d.Write + d.Read);",
+        "        var before = Rate(days[i - 1]);",
+        "        if (days[i].Input + days[i].Write + days[i].Read == 0) continue;",
+        "        var now = Rate(days[i]);",
+        "        if (before >= 0.5 && now < before / 2)",
+        "            alerts.Add($\"{days[i].Day:yyyy-MM-dd}: cache hit rate fell from {before:P0} to {now:P0}\");",
+        "    }",
+        "    return alerts;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var days = new List<(DateOnly, long, long, long)>",
+        "{",
+        "    (new(2026, 11, 22), 50_000, 400_000, 4_600_000), (new(2026, 11, 23), 60_000, 380_000, 4_400_000),",
+        "    (new(2026, 11, 24), 70_000, 4_900_000, 0), (new(2026, 11, 25), 65_000, 5_000_000, 0),",
+        "    (new(2026, 11, 26), 50_000, 400_000, 4_700_000),",
+        "};",
+        "Dojo.Eq(\"one alert, on the day it broke\", new List<string> { \"2026-11-24: cache hit rate fell from 91% to 0%\" }, CacheAlerts(days));",
+        "Dojo.Eq(\"a quiet week: no alerts\", new List<string>(), CacheAlerts([(new(2026, 1, 1), 10, 0, 90), (new(2026, 1, 2), 20, 0, 80), (new(2026, 1, 3), 0, 0, 0)]));"
+      ],
+      "hints": [
+        "Compute both days' rates; alert when `before >= 0.5 && now < before / 2`.",
+        "`$\"{days[i].Day:yyyy-MM-dd}: cache hit rate fell from {before:P0} to {now:P0}\"`"
+      ]
+    },
+    {
+      "type": "code",
+      "title": "A check that proves the cache works",
+      "prompt": [
+        "Add the standing check the incident review asked for (run after each deploy, against the real API in staging; here",
+        "against the fake): `static async Task<bool> CacheWorks(AnthropicClient client, MessageCreateParams request)` sends",
+        "the request **twice**, each with `MaxTokens = 1` (no long answer needed; the prompt is what is being cached), and",
+        "returns true when the **second** response read from the cache."
+      ],
+      "starter": [
+        "static async Task<bool> CacheWorks(AnthropicClient client, MessageCreateParams request)",
+        "{",
+        "    var m = await client.Messages.Create(request);",
+        "    return (m.Usage.CacheCreationInputTokens ?? 0) > 0;",
+        "}"
+      ],
+      "solution": [
+        "static async Task<bool> CacheWorks(AnthropicClient client, MessageCreateParams request)",
+        "{",
+        "    var first = await client.Messages.Create(request with { MaxTokens = 1 });",
+        "    var second = await client.Messages.Create(request with { MaxTokens = 1 });",
+        "    return (second.Usage.CacheReadInputTokens ?? 0) > 0;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var p = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 2048, Messages = [new UserMessageParam { Content = \"warm-up\" }] };",
+        "var healthy = new FakeClaude()",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(10, 1, cacheWrite: 21_500, cacheRead: 0), \"max_tokens\", FakeClaude.Text(\".\")))",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(10, 1, cacheWrite: 0, cacheRead: 21_500), \"max_tokens\", FakeClaude.Text(\".\")));",
+        "Dojo.Check(\"healthy: true\", await CacheWorks(healthy.Client(), p), \"\");",
+        "Dojo.Eq(\"two requests\", 2, healthy.Calls.Count);",
+        "Dojo.Eq(\"each with max_tokens 1\", \"1,1\", string.Join(\",\", healthy.Calls.Select(c => (int?)c.Body[\"max_tokens\"])));",
+        "var broken = new FakeClaude()",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(10, 1, cacheWrite: 21_500, cacheRead: 0), \"max_tokens\", FakeClaude.Text(\".\")))",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(10, 1, cacheWrite: 21_500, cacheRead: 0), \"max_tokens\", FakeClaude.Text(\".\")));",
+        "Dojo.Check(\"broken (writes every time, never reads): false\", !await CacheWorks(broken.Client(), p), \"\");"
+      ],
+      "hints": [
+        "`await client.Messages.Create(request with { MaxTokens = 1 })` twice.",
+        "Return `(second.Usage.CacheReadInputTokens ?? 0) > 0`."
+      ]
+    }
+  ]
+}

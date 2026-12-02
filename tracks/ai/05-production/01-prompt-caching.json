@@ -1,0 +1,291 @@
+{
+  "title": "Prompt caching, and proof that it works",
+  "summary": "Cache the stable prefix of your prompts with cache_control, keep it byte-identical between requests, and prove it is working from the usage numbers.",
+  "minutes": 14,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Pay a twentieth for the part that never changes",
+      "body": [
+        "Most of a production prompt repeats on every call: tool definitions, instructions, a handbook, the conversation so far.",
+        "**Prompt caching** stores that prefix for a few minutes; a later request with the **same bytes up to a breakpoint**",
+        "reads it instead of processing it again. On Claude Opus 5.5 a cache read costs $0.20 per million tokens instead of $4",
+        "(a write costs 1.25 × input once). Two requests within five minutes already pay it back.",
+        "",
+        "```csharp",
+        "System = new List<TextBlockParam>",
+        "{",
+        "    new() { Text = Instructions },",
+        "    new() { Text = $\"<policy>\\n{policy}\\n</policy>\", CacheControl = new CacheControlEphemeral() },",
+        "},",
+        "```",
+        "",
+        "- The prompt renders in the order **tools → system → messages**. A breakpoint on the last system block caches the",
+        "  tools and the system prompt together.",
+        "- It is a **prefix match**: one changed byte (a timestamp, a reordered tool, another model or effort) and everything",
+        "  after it is a miss. Keep the dynamic parts after the last breakpoint.",
+        "- Up to 4 breakpoints per request; prefixes under 512 tokens (Opus 5.5) are not cached, silently.",
+        "- A top-level `CacheControl` on the request places the breakpoint on the last block automatically: good for",
+        "  conversations that grow."
+      ],
+      "aiviz": {
+        "kind": "context",
+        "title": "A support bot's request, with the policy cached",
+        "model": "claude-opus-5-5",
+        "window": 1000000,
+        "maxTokens": 2048,
+        "segments": [
+          {
+            "label": "Tools (3)",
+            "kind": "tools",
+            "tokens": 900,
+            "cached": true
+          },
+          {
+            "label": "Instructions",
+            "kind": "system",
+            "tokens": 600,
+            "cached": true
+          },
+          {
+            "label": "Policy handbook",
+            "kind": "documents",
+            "tokens": 18000,
+            "cached": true
+          },
+          {
+            "label": "Question",
+            "kind": "user",
+            "tokens": 80
+          }
+        ],
+        "growth": {
+          "label": "Conversation",
+          "perTurn": 700,
+          "turns": 40,
+          "start": 3,
+          "at": 3
+        },
+        "caption": "Green underlines mark the cached prefix: tools, then system, then (with a breakpoint on the conversation) earlier turns. Compare the cost with and without the cache."
+      },
+      "toolkit": [
+        {
+          "cmd": "new TextBlockParam { Text = policy, CacheControl = new CacheControlEphemeral() }",
+          "what": "A cache breakpoint: everything up to and including this block is cached.",
+          "flags": [
+            [
+              "Ttl = Ttl.Ttl1h",
+              "the 1-hour cache: writes cost 2x instead of 1.25x"
+            ],
+            [
+              "max 4",
+              "breakpoints per request"
+            ],
+            [
+              "512 tokens",
+              "minimum cacheable prefix on Opus 5.5"
+            ]
+          ],
+          "example": "System = new List<TextBlockParam> { new() { Text = Instructions }, new() { Text = policy, CacheControl = new CacheControlEphemeral() } },",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "m.Usage.CacheReadInputTokens / CacheCreationInputTokens",
+          "what": "The only proof caching works: reads on the second identical request.",
+          "flags": [
+            [
+              "InputTokens",
+              "only the uncached tail"
+            ],
+            [
+              "full prompt",
+              "InputTokens + CacheCreation + CacheRead"
+            ]
+          ],
+          "example": "var hit = (double)read / (input + write + read);",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "SemaphoreSlim gate = new(8)",
+          "what": "Cap concurrent calls per instance so a burst does not turn into a 429 storm.",
+          "flags": [
+            [
+              "WaitAsync(ct)",
+              "queue, honouring cancellation"
+            ],
+            [
+              "Release in finally",
+              "never leak a slot"
+            ]
+          ],
+          "example": "await gate.WaitAsync(ct); try { return await call(); } finally { gate.Release(); }",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "log.LogInformation(\"Claude {Feature} {Model} {StopReason} in={In} read={Read} write={Write} out={Out} {Ms}ms\", ...)",
+          "what": "One structured log line per call: enough to build cost and latency dashboards.",
+          "flags": [
+            [
+              "no prompts by default",
+              "they hold personal data"
+            ],
+            [
+              "never the key",
+              "nor the Authorization header"
+            ],
+            [
+              "hash user ids",
+              "join on them without storing who"
+            ]
+          ],
+          "example": "log.LogInformation(\"Claude {Feature} {Model} {StopReason} ...\", feature, m.Model.Raw(), m.StopReason?.Raw(), ...);",
+          "lang": "csharp"
+        }
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "You put `Today is {DateTime.UtcNow:yyyy-MM-dd HH:mm}` at the top of the system prompt. What happens to caching?",
+      "options": [
+        "Every request misses: the first bytes change every minute, so nothing after them can match",
+        "Nothing: the cache ignores dates",
+        "Only that line is uncached",
+        "It caches once per day"
+      ],
+      "answer": 0,
+      "explain": "A prefix cache breaks at the first changed byte. Put per-request data in the user turn, after the breakpoint."
+    },
+    {
+      "type": "code",
+      "title": "Cache the policy",
+      "prompt": [
+        "A staff assistant answers questions from an 18,000-token policy handbook. Write",
+        "`static MessageCreateParams PolicyRequest(string policy, string question)`:",
+        "",
+        "- model `claude-opus-5-5`, `MaxTokens` 2048;",
+        "- `System` is a list of two text blocks: first the instructions",
+        "  `You answer staff questions using only the policy below. Quote the section number you used.`, then",
+        "  `<policy>\\n{policy}\\n</policy>` **with a cache breakpoint** (`CacheControlEphemeral`);",
+        "- the question is the user turn (after the breakpoint: it changes every time)."
+      ],
+      "starter": [
+        "static MessageCreateParams PolicyRequest(string policy, string question) => new()",
+        "{",
+        "    Model = \"claude-opus-5-5\",",
+        "    MaxTokens = 2048,",
+        "    System = $\"You answer staff questions using only the policy below. Quote the section number you used. Question: {question}\\n<policy>\\n{policy}\\n</policy>\",",
+        "    Messages = [new UserMessageParam { Content = question }],",
+        "};"
+      ],
+      "solution": [
+        "static MessageCreateParams PolicyRequest(string policy, string question) => new()",
+        "{",
+        "    Model = \"claude-opus-5-5\",",
+        "    MaxTokens = 2048,",
+        "    System = new List<TextBlockParam>",
+        "    {",
+        "        new() { Text = \"You answer staff questions using only the policy below. Quote the section number you used.\" },",
+        "        new() { Text = $\"<policy>\\n{policy}\\n</policy>\", CacheControl = new CacheControlEphemeral() },",
+        "    },",
+        "    Messages = [new UserMessageParam { Content = question }],",
+        "};"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var policy = string.Join(\"\\n\", Enumerable.Range(1, 40).Select(i => $\"Section {i}. Rules about topic {i}.\"));",
+        "var fake = new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"a\"))).Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"b\")));",
+        "var client = fake.Client();",
+        "await client.Messages.Create(PolicyRequest(policy, \"How many days of leave?\"));",
+        "await client.Messages.Create(PolicyRequest(policy, \"Can I work abroad?\"));",
+        "var a = fake.Calls[0].Body; var b = fake.Calls[1].Body;",
+        "var system = a[\"system\"] as JsonArray ?? [];",
+        "Dojo.Eq(\"two system blocks\", 2, system.Count);",
+        "Dojo.Eq(\"the instructions first\", \"You answer staff questions using only the policy below. Quote the section number you used.\", (string?)system.FirstOrDefault()?[\"text\"]);",
+        "Dojo.Check(\"the policy in tags, second\", ((string?)system.LastOrDefault()?[\"text\"] ?? \"\").StartsWith(\"<policy>\\nSection 1.\"), (string?)system.LastOrDefault()?[\"text\"] ?? \"\");",
+        "Dojo.Eq(\"a breakpoint on the policy block\", \"ephemeral\", (string?)system.LastOrDefault()?[\"cache_control\"]?[\"type\"]);",
+        "Dojo.Eq(\"the cached prefix is byte-identical for different questions\", a[\"system\"]?.ToJsonString(), b[\"system\"]?.ToJsonString());",
+        "Dojo.Eq(\"the question is the user turn\", \"Can I work abroad?\", FakeClaude.TextOf(b[\"messages\"]?[0]?[\"content\"]));"
+      ],
+      "hints": [
+        "`System = new List<TextBlockParam> { new() { Text = ... }, new() { Text = ..., CacheControl = new CacheControlEphemeral() } }`",
+        "Take the question out of the system prompt: it changes every call."
+      ],
+      "mode": "fix"
+    },
+    {
+      "type": "predict",
+      "prompt": "An 18,000-token policy is sent with each of 1,000 questions in an hour (Opus 5.5, $4 per million input, cache reads $0.20). What does the policy cost without the cache, and with it (ignoring the few writes)?",
+      "code": [
+        "long tokens = 18_000, requests = 1_000;",
+        "decimal withoutCache = tokens * requests * 4m / 1_000_000m;",
+        "decimal withCache = tokens * requests * 0.20m / 1_000_000m;",
+        "Console.WriteLine($\"{withoutCache:0.00} {withCache:0.00}\");"
+      ],
+      "answer": "72.00 3.60",
+      "explain": "$72 an hour without the cache, $3.60 with it: twenty times less for the same answers, and faster too, because cached tokens are not processed again."
+    },
+    {
+      "type": "code",
+      "title": "Measure the hit rate",
+      "prompt": [
+        "Caching that silently stops working shows up only on the bill. Write",
+        "`static (double HitRate, long PromptTokens) CacheStats(IEnumerable<Message> responses)`:",
+        "",
+        "- the prompt of one response is `InputTokens + CacheCreationInputTokens + CacheReadInputTokens` (the cache fields can",
+        "  be null: count them as 0);",
+        "- `HitRate` is all cache reads divided by all prompt tokens (0 when there are none); `PromptTokens` is that total."
+      ],
+      "starter": [
+        "static (double HitRate, long PromptTokens) CacheStats(IEnumerable<Message> responses)",
+        "{",
+        "    // TODO",
+        "    return (0, 0);",
+        "}"
+      ],
+      "solution": [
+        "static (double HitRate, long PromptTokens) CacheStats(IEnumerable<Message> responses)",
+        "{",
+        "    long read = 0, total = 0;",
+        "    foreach (var m in responses)",
+        "    {",
+        "        var u = m.Usage;",
+        "        var write = u.CacheCreationInputTokens ?? 0;",
+        "        var r = u.CacheReadInputTokens ?? 0;",
+        "        read += r;",
+        "        total += u.InputTokens + write + r;",
+        "    }",
+        "    return (total == 0 ? 0 : (double)read / total, total);",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var fake = new FakeClaude()",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(100, 50, cacheWrite: 19_000, cacheRead: 0), \"end_turn\", FakeClaude.Text(\"a\")))",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(120, 50, cacheWrite: 0, cacheRead: 19_000), \"end_turn\", FakeClaude.Text(\"b\")))",
+        "    .Reply(FakeClaude.Message(FakeClaude.Usage(80, 50, cacheWrite: 0, cacheRead: 19_000), \"end_turn\", FakeClaude.Text(\"c\")));",
+        "var client = fake.Client();",
+        "var p = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 64, Messages = [new UserMessageParam { Content = \"q\" }] };",
+        "var responses = new List<Message> { await client.Messages.Create(p), await client.Messages.Create(p), await client.Messages.Create(p) };",
+        "var (hit, prompt) = CacheStats(responses);",
+        "Dojo.Eq(\"prompt tokens include the cached ones\", 57_300L, prompt);",
+        "Dojo.Check(\"hit rate is reads / prompt\", Math.Abs(hit - 38_000.0 / 57_300) < 1e-9, $\"got {hit}\");",
+        "Dojo.Eq(\"no responses: 0\", 0.0, CacheStats([]).HitRate);"
+      ],
+      "hints": [
+        "`u.CacheReadInputTokens ?? 0` and `u.CacheCreationInputTokens ?? 0`.",
+        "Sum reads and the full prompt over all responses, then divide (as `double`)."
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "In which order does the API render a prompt for caching?",
+      "back": "tools, then system, then messages. A breakpoint on the last system block caches tools and system together."
+    },
+    {
+      "front": "How do you prove prompt caching works?",
+      "back": "A second identical request shows `cache_read_input_tokens > 0`. Keep that as a standing check; usage is the only ground truth."
+    }
+  ]
+}

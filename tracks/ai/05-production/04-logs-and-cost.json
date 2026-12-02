@@ -1,0 +1,158 @@
+{
+  "title": "Logs and cost numbers without leaking",
+  "summary": "One structured log line per call with model, stop reason, tokens, cache use and latency: enough for cost and latency dashboards, with no key, no prompt text and no raw user ids.",
+  "minutes": 12,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Log the numbers, not the people",
+      "body": [
+        "Every call should leave one structured log line: **feature**, **model**, **stop reason**, the four **token counts**,",
+        "**latency**, and a **hashed** user id. From that you build the dashboards that matter: cost per feature per day, cache",
+        "hit rate, p95 latency, refusal and `max_tokens` rates.",
+        "",
+        "What does **not** go in logs by default:",
+        "- **The API key**, ever. Not in exception messages, not in a logged `HttpRequestMessage`, not in a config dump.",
+        "- **Prompts and answers.** They contain what users typed: names, emails, card numbers, health details. If you need",
+        "  samples for evals, collect them deliberately, with consent and retention rules, after redaction.",
+        "- **Raw user ids or emails.** Log a hash you can join on.",
+        "",
+        "**Send less, too.** Redact what the model does not need before the call (a card number never helps an answer).",
+        "Know your organisation's data-retention settings and what your privacy notice promises before you send user content",
+        "to any API."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Fine in a production log line, or not?",
+      "buckets": [
+        "Log it",
+        "Keep it out"
+      ],
+      "items": [
+        [
+          "Model id",
+          0
+        ],
+        [
+          "Input, cache and output token counts",
+          0
+        ],
+        [
+          "Latency in ms",
+          0
+        ],
+        [
+          "SHA-256 of the user id",
+          0
+        ],
+        [
+          "The user's question",
+          1
+        ],
+        [
+          "The Authorization header",
+          1
+        ],
+        [
+          "The customer's email address",
+          1
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Redact before you send",
+      "prompt": [
+        "Write `static string Redact(string text)` that replaces",
+        "- email addresses with `[email]`;",
+        "- card-like numbers (13 to 19 digits, optionally separated by single spaces or dashes) with `[card]`.",
+        "",
+        "Short numbers (an order id like `A-1042`, a year, a phone extension) must stay."
+      ],
+      "starter": [
+        "static string Redact(string text)",
+        "{",
+        "    return text;",
+        "}"
+      ],
+      "solution": [
+        "static string Redact(string text)",
+        "{",
+        "    text = System.Text.RegularExpressions.Regex.Replace(text, @\"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\", \"[email]\");",
+        "    text = System.Text.RegularExpressions.Regex.Replace(text, @\"\\b(?:\\d[ -]?){12,18}\\d\\b\", \"[card]\");",
+        "    return text;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "Dojo.Eq(\"emails\", \"Contact [email] or [email].\", Redact(\"Contact dana.k@example.com or ops+billing@example.co.uk.\"));",
+        "Dojo.Eq(\"card numbers with spaces\", \"Card [card] was charged.\", Redact(\"Card 4111 1111 1111 1111 was charged.\"));",
+        "Dojo.Eq(\"card numbers with dashes\", \"[card]\", Redact(\"5500-0000-0000-0004\"));",
+        "Dojo.Eq(\"short numbers stay\", \"Order A-1042 from 2026, ext 4471.\", Redact(\"Order A-1042 from 2026, ext 4471.\"));"
+      ],
+      "hints": [
+        "`Regex.Replace(text, @\"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\", \"[email]\")`",
+        "Cards: `@\"\\b(?:\\d[ -]?){12,18}\\d\\b\"` is 13 to 19 digits with optional single separators."
+      ]
+    },
+    {
+      "type": "code",
+      "title": "One log line per call",
+      "prompt": [
+        "Write `static void LogCall(ILogger log, string feature, string userId, Message m, TimeSpan elapsed)` that logs **one**",
+        "Information line with a message **template** (structured logging, not string interpolation) and these named values:",
+        "`Feature`, `Model`, `StopReason`, `User`, `InputTokens`, `CacheWrite`, `CacheRead`, `OutputTokens`, `ElapsedMs`.",
+        "",
+        "`User` is the first 16 hex characters (lower case) of the SHA-256 of `userId` (UTF-8), never the id itself. The cache",
+        "values are 0 when null."
+      ],
+      "starter": [
+        "static void LogCall(ILogger log, string feature, string userId, Message m, TimeSpan elapsed)",
+        "{",
+        "    log.LogInformation($\"Claude call for {userId}: {m.Usage.InputTokens} in, {m.Usage.OutputTokens} out\");",
+        "}"
+      ],
+      "solution": [
+        "static void LogCall(ILogger log, string feature, string userId, Message m, TimeSpan elapsed)",
+        "{",
+        "    var u = m.Usage;",
+        "    var write = u.CacheCreationInputTokens ?? 0;",
+        "    var read = u.CacheReadInputTokens ?? 0;",
+        "    var user = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(userId)))[..16].ToLowerInvariant();",
+        "    log.LogInformation(\"Claude {Feature} {Model} {StopReason} user={User} in={InputTokens} write={CacheWrite} read={CacheRead} out={OutputTokens} {ElapsedMs} ms\",",
+        "        feature, m.Model.Raw(), m.StopReason?.Raw(), user, u.InputTokens, write, read, u.OutputTokens, (long)elapsed.TotalMilliseconds);",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var fake = new FakeClaude().Reply(FakeClaude.Message(FakeClaude.Usage(120, 340, cacheWrite: 0, cacheRead: 18_000), \"end_turn\", FakeClaude.Text(\"answer with dana@example.com\")));",
+        "var m = await fake.Client().Messages.Create(new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 512, Messages = [new UserMessageParam { Content = \"my email is dana@example.com\" }] });",
+        "var log = new FakeLogger();",
+        "LogCall(log, \"policy-bot\", \"dana@example.com\", m, TimeSpan.FromMilliseconds(1834));",
+        "Dojo.Eq(\"one log line\", 1, log.Entries.Count);",
+        "var e = log.Entries.FirstOrDefault();",
+        "string? V(string k) => e?.Values.TryGetValue(k, out var v) == true ? v?.ToString() : null;",
+        "Dojo.Check(\"a message template, not interpolation\", e?.Values.ContainsKey(\"{OriginalFormat}\") == true && (e?.Values[\"{OriginalFormat}\"]?.ToString() ?? \"\").Contains(\"{Feature}\"), e?.Message ?? \"\");",
+        "Dojo.Eq(\"Feature\", \"policy-bot\", V(\"Feature\"));",
+        "Dojo.Eq(\"Model\", \"claude-opus-5-5\", V(\"Model\"));",
+        "Dojo.Eq(\"StopReason\", \"end_turn\", V(\"StopReason\"));",
+        "Dojo.Eq(\"tokens\", \"120/0/18000/340\", $\"{V(\"InputTokens\")}/{V(\"CacheWrite\")}/{V(\"CacheRead\")}/{V(\"OutputTokens\")}\");",
+        "Dojo.Eq(\"ElapsedMs\", \"1834\", V(\"ElapsedMs\"));",
+        "Dojo.Eq(\"User is a hash\", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(\"dana@example.com\")))[..16].ToLowerInvariant(), V(\"User\"));",
+        "Dojo.Check(\"no email, prompt or answer in the log\", !log.All().Contains(\"dana@\") && !log.All().Contains(\"answer with\"), log.All());"
+      ],
+      "hints": [
+        "`log.LogInformation(\"Claude {Feature} {Model} {StopReason} user={User} in={InputTokens} ...\", feature, m.Model.Raw(), m.StopReason?.Raw(), ...)` (values in the same order as the placeholders).",
+        "`Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(userId)))[..16].ToLowerInvariant()`"
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "Three things that never go into an AI feature's logs by default?",
+      "back": "The API key (or Authorization header), the prompt and answer text, raw user ids or emails (log a hash)."
+    }
+  ]
+}

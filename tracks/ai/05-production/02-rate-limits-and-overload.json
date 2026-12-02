@@ -1,0 +1,157 @@
+{
+  "title": "Rate limits, overload and fallbacks",
+  "summary": "Know which limit you hit, let the SDK back off, cap your own concurrency, and fall back to another model when one is overloaded, without retrying what cannot succeed.",
+  "minutes": 12,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Three different 'try again later's",
+      "body": [
+        "- **429 `rate_limit_error`**: *your* organisation is over a limit for that model: requests per minute, input tokens",
+        "  per minute or output tokens per minute. The response says how long to wait (`retry-after`). The SDK waits and",
+        "  retries. If it keeps happening, you need fewer or smaller requests (caching helps), a queue, or a higher tier.",
+        "- **429 for a spend cap**: the monthly limit is reached. There is no `retry-after` and retrying cannot help until it",
+        "  resets: alert a human.",
+        "- **529 `overloaded_error`**: the *API* is busy for everyone. Retry with backoff; a different model (Haiku 5.5 is",
+        "  often less loaded) can be a sensible fallback for features that tolerate it.",
+        "",
+        "What you add on top of the SDK's retries:",
+        "1. **A concurrency cap** per instance (`SemaphoreSlim`), so a traffic burst queues instead of firing 200 requests at",
+        "   once and turning one 429 into a storm.",
+        "2. **A fallback model** for overload, used only for 5xx, logged, and checked by your eval to be good enough.",
+        "3. **A clear user message** when everything fails, not a spinner."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the response to the right reaction.",
+      "pairs": [
+        [
+          "429 with `retry-after: 12`",
+          "Let the SDK wait 12 s and retry"
+        ],
+        [
+          "429, monthly spend cap reached",
+          "Stop and alert a human; retries cannot help"
+        ],
+        [
+          "529 `overloaded_error` after retries",
+          "Fall back to another model, or tell the user to try again"
+        ],
+        [
+          "400 `invalid_request_error`",
+          "Fix the request; never retry"
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Cap concurrency",
+      "prompt": [
+        "Write `sealed class Throttle(int max)` with",
+        "`public async Task<T> Run<T>(Func<Task<T>> call, CancellationToken ct = default)` that lets at most `max` calls run at",
+        "once (the rest wait their turn) and always frees its slot, even when the call throws."
+      ],
+      "starter": [
+        "sealed class Throttle(int max)",
+        "{",
+        "    public async Task<T> Run<T>(Func<Task<T>> call, CancellationToken ct = default) => await call();",
+        "}"
+      ],
+      "solution": [
+        "sealed class Throttle(int max)",
+        "{",
+        "    readonly SemaphoreSlim gate = new(max, max);",
+        "",
+        "    public async Task<T> Run<T>(Func<Task<T>> call, CancellationToken ct = default)",
+        "    {",
+        "        await gate.WaitAsync(ct);",
+        "        try { return await call(); }",
+        "        finally { gate.Release(); }",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var throttle = new Throttle(3);",
+        "var now = 0; var peak = 0; var gate = new object();",
+        "async Task<int> Work(int i)",
+        "{",
+        "    lock (gate) { now++; peak = Math.Max(peak, now); }",
+        "    await Task.Delay(40);",
+        "    lock (gate) now--;",
+        "    if (i == 4) throw new InvalidOperationException(\"boom\");",
+        "    return i;",
+        "}",
+        "var tasks = Enumerable.Range(0, 10).Select(i => throttle.Run(() => Work(i))).ToList();",
+        "try { await Task.WhenAll(tasks); } catch (InvalidOperationException) { }",
+        "Dojo.Eq(\"never more than 3 at once\", 3, peak);",
+        "Dojo.Eq(\"every call ran\", 9, tasks.Count(t => t.IsCompletedSuccessfully));",
+        "Dojo.Eq(\"a throwing call still frees its slot\", 7, await throttle.Run(() => Task.FromResult(7)));",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "`readonly SemaphoreSlim gate = new(max, max);`",
+        "`await gate.WaitAsync(ct); try { return await call(); } finally { gate.Release(); }`"
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Fall back when the model is overloaded",
+      "prompt": [
+        "Write `static async Task<Message> CreateWithFallback(AnthropicClient client, MessageCreateParams p, string fallbackModel, ILogger log)`:",
+        "",
+        "- send `p`; if it still fails with a **5xx** (`Anthropic5xxException`, which includes 529) after the SDK's own retries,",
+        "  log a warning with `{Model}`, `{Status}` and `{Fallback}` and send the same request with `Model = fallbackModel`",
+        "  (`p with { Model = fallbackModel }`);",
+        "- any other error (400, 401, 429) is not a reason to switch models: let it throw."
+      ],
+      "starter": [
+        "static async Task<Message> CreateWithFallback(AnthropicClient client, MessageCreateParams p, string fallbackModel, ILogger log)",
+        "{",
+        "    return await client.Messages.Create(p);",
+        "}"
+      ],
+      "solution": [
+        "static async Task<Message> CreateWithFallback(AnthropicClient client, MessageCreateParams p, string fallbackModel, ILogger log)",
+        "{",
+        "    try",
+        "    {",
+        "        return await client.Messages.Create(p);",
+        "    }",
+        "    catch (Anthropic5xxException e)",
+        "    {",
+        "        log.LogWarning(\"Claude {Model} unavailable ({Status}); falling back to {Fallback}\", p.Model.Raw(), (int)e.StatusCode, fallbackModel);",
+        "        return await client.Messages.Create(p with { Model = fallbackModel });",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var p = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 256, Messages = [new UserMessageParam { Content = \"q\" }] };",
+        "var log = new FakeLogger();",
+        "var fake = new FakeClaude().Reply(FakeClaude.Error(\"overloaded_error\", \"Overloaded\"), 529).Reply(FakeClaude.MessageFrom(\"claude-haiku-5-5\", FakeClaude.Usage(), \"end_turn\", FakeClaude.Text(\"from haiku\")));",
+        "Message? m = null;",
+        "await Dojo.TryAsync(\"falls back on 529\", async () => m = await CreateWithFallback(fake.Client(), p, \"claude-haiku-5-5\", log));",
+        "Dojo.Eq(\"the second request uses the fallback model\", \"claude-haiku-5-5\", (string?)fake.Calls.LastOrDefault()?.Body[\"model\"]);",
+        "Dojo.Eq(\"the answer comes back\", \"from haiku\", m is null ? null : string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\")));",
+        "Dojo.Check(\"a warning names both models\", log.Entries.Any(e => e.Level == LogLevel.Warning && e.Values.Values.Select(v => v?.ToString()).Contains(\"claude-haiku-5-5\") && e.Message.Contains(\"claude-opus-5-5\")), log.All());",
+        "var bad = new FakeClaude().Reply(FakeClaude.Error(\"invalid_request_error\", \"messages: empty\"), 400);",
+        "await Dojo.ThrowsAsync<AnthropicBadRequestException>(\"a 400 is not hidden by a fallback\", () => CreateWithFallback(bad.Client(), p, \"claude-haiku-5-5\", log));",
+        "Dojo.Eq(\"and is sent only once\", 1, bad.Calls.Count);",
+        "var limited = new FakeClaude().Reply(FakeClaude.Error(\"rate_limit_error\", \"limited\"), 429);",
+        "await Dojo.ThrowsAsync<AnthropicRateLimitException>(\"a 429 is not a reason to switch models\", () => CreateWithFallback(limited.Client(), p, \"claude-haiku-5-5\", log));"
+      ],
+      "hints": [
+        "`catch (Anthropic5xxException e)` only.",
+        "`return await client.Messages.Create(p with { Model = fallbackModel });` and log with `p.Model.Raw()`."
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "429 versus 529 from the Claude API?",
+      "back": "429: your organisation's rate limit (or spend cap) for that model; wait `retry-after`. 529: the API is overloaded for everyone; back off, or fall back."
+    }
+  ]
+}
