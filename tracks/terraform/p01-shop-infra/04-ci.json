@@ -1,0 +1,122 @@
+{
+  "title": "Stage 4: a CI pipeline with a policy gate",
+  "summary": "Make the repository's make ci pass honestly: fix what the linter finds without disabling rules, then write and test the policy that stops any plan destroying a server or a secret while letting ordinary config changes through.",
+  "minutes": 25,
+  "prereqs": ["terraform/05-team-workflow/02-ci-pipeline", "terraform/05-team-workflow/023-policy-as-code"],
+  "steps": [
+    {
+      "type": "learn",
+      "title": "One command for every pull request",
+      "body": [
+        "`~/shop-infra/Makefile` has the pipeline: `make ci` runs, cheapest first,",
+        "",
+        "```text",
+        "fmt       terraform fmt -recursive -check -diff",
+        "lint      tflint --recursive                      (.tflint.hcl: the terraform ruleset, recommended preset)",
+        "validate  init + validate in each envs/<env>",
+        "test      terraform test in modules/web",
+        "plan      the plan of each environment, saved, and as JSON in out/<env>.json",
+        "policy    conftest verify (the rules' tests), then conftest test out/*.json",
+        "```",
+        "",
+        "CI runs the same command, so a green `make ci` on your laptop means a green pipeline. The `policy/` folder is",
+        "still empty, and the linter has found something left over in `envs/prod`."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "tflint reports `variable \"region\" is declared but not used` in `envs/prod`. What is the right fix?",
+      "options": [
+        "Delete the unused variable (after checking nothing passes `-var region=...` to prod)",
+        "Add `# tflint-ignore: terraform_unused_declarations` above it",
+        "Remove the `recommended` preset from `.tflint.hcl`",
+        "Use `var.region` in an output so the warning goes away"
+      ],
+      "answer": 0,
+      "explain": "Unused inputs mislead the next reader (*does prod depend on the region?*). Ignores and weaker presets silence every future finding of that kind too. Check the callers first: a CI job passing `-var region=` would now fail, which you want to find out in the pull request, not at 2 a.m."
+    },
+    {
+      "type": "terminal",
+      "image": "terraform",
+      "title": "Make CI green, with a policy that means something",
+      "prompt": [
+        "In `~/shop-infra`:",
+        "",
+        "1. `make ci` stops at `lint`: fix the code (do not change the `Makefile` or `.tflint.hcl`).",
+        "2. Write `policy/plan.rego` (package `main`, `import rego.v1`): **deny** any plan that destroys or replaces a",
+        "   `random_pet` (a server) or a `random_password` (a secret), with the address in the message. Config files",
+        "   (`local_file`) may be replaced.",
+        "3. Write `policy/plan_test.rego` with at least two tests (a server replacement is denied, a file replacement",
+        "   is allowed).",
+        "",
+        "`make ci` must pass. The checks then try a destructive and a harmless change in a copy. Commit."
+      ],
+      "setup": ["bash \"$DOJO_FILES/s4.sh\""],
+      "checks": [
+        { "name": "make ci passes",
+          "cmd": "cd ~/shop-infra && make ci >/tmp/ci.log 2>&1",
+          "fail": "`make ci` should pass: `fmt`, `lint`, `validate`, `test`, `plan` and `policy`." },
+        { "name": "the pipeline was not weakened",
+          "cmd": "cd ~/shop-infra && test \"$(cat Makefile .tflint.hcl | sha256sum | cut -d' ' -f1)\" = \"$(cat /opt/dojo/state/ci)\" && ! grep -rq 'tflint-ignore' --include='*.tf' .",
+          "fail": "Fix the code: the `Makefile` and `.tflint.hcl` should be unchanged, with no `tflint-ignore` comments." },
+        { "name": "the policy's tests pass",
+          "cmd": "cd ~/shop-infra && conftest verify -p policy --no-color 2>&1 | tail -n1 | grep -Eq '^([2-9]|[1-9][0-9]+) tests, \\1 passed, 0 warnings, 0 failures'",
+          "fail": "`conftest verify -p policy` should run at least two tests, all passing." },
+        { "name": "a server replacement is blocked",
+          "cmd": "w=$(mktemp -d) && cp -a ~/shop-infra/. $w/ && cd $w && sed -i 's/length = 2/length = 3/' modules/web/main.tf && make plan >/dev/null 2>&1 && ! conftest test out/*.json -p policy --no-color >$w/c 2>&1 && grep -q 'module.web.random_pet.this' $w/c",
+          "fail": "When a change replaces `module.web.random_pet.this`, `conftest test out/*.json -p policy` should fail and name that address." },
+        { "name": "a config change passes",
+          "cmd": "w=$(mktemp -d) && cp -a ~/shop-infra/. $w/ && cd $w && sed -i 's/replicas = 3/replicas = 4/' envs/prod/main.tf && make plan >/dev/null 2>&1 && conftest test out/*.json -p policy --no-color >/dev/null 2>&1",
+          "fail": "Changing prod to 4 replicas only replaces a config file: the policy should let it through." },
+        { "name": "committed",
+          "cmd": "cd ~/shop-infra && test -z \"$(git status --porcelain)\" && git ls-files | grep -q '^policy/plan_test.rego$'",
+          "fail": "Commit the fix and the policy with its tests." }
+      ],
+      "hints": [
+        "`make lint` shows the finding: `variable \"region\"` in `envs/prod/main.tf` is not used. Delete the block.",
+        "`deny contains msg if { some rc in input.resource_changes; rc.type in {\"random_pet\", \"random_password\"}; \"delete\" in rc.change.actions; msg := sprintf(\"%s would be destroyed or replaced\", [rc.address]) }`",
+        "Tests: `test_server_replacement_denied if { count(deny) == 1 with input as {...} }` with a `resource_changes` entry of type `random_pet` and actions `[\"delete\", \"create\"]`, and one of type `local_file` where `count(deny) == 0`."
+      ],
+      "solution": [
+        "cd ~/shop-infra",
+        "make ci",
+        "sed -i '/^variable \"region\" {/,/^}/d' envs/prod/main.tf",
+        "terraform fmt envs/prod",
+        "cat > policy/plan.rego <<'EOF'",
+        "package main",
+        "",
+        "import rego.v1",
+        "",
+        "# Servers and secrets are never destroyed or replaced by a pull request.",
+        "protected := {\"random_pet\", \"random_password\"}",
+        "",
+        "deny contains msg if {",
+        "  some rc in input.resource_changes",
+        "  rc.type in protected",
+        "  \"delete\" in rc.change.actions",
+        "  msg := sprintf(\"%s would be destroyed or replaced\", [rc.address])",
+        "}",
+        "EOF",
+        "cat > policy/plan_test.rego <<'EOF'",
+        "package main",
+        "",
+        "import rego.v1",
+        "",
+        "replacing(address, type) := {\"resource_changes\": [{\"address\": address, \"type\": type, \"change\": {\"actions\": [\"delete\", \"create\"]}}]}",
+        "",
+        "test_server_replacement_denied if {",
+        "  count(deny) == 1 with input as replacing(\"module.web.random_pet.this\", \"random_pet\")",
+        "}",
+        "",
+        "test_config_file_replacement_allowed if {",
+        "  count(deny) == 0 with input as replacing(\"module.web.local_file.conf\", \"local_file\")",
+        "}",
+        "EOF",
+        "make ci",
+        "git add -A",
+        "git commit -m \"CI green: lint fix, policy with tests\""
+      ],
+      "explain": "The two checks after `make ci` are the policy's real tests: a gate that blocks everything gets switched off within a week, and a gate that blocks nothing is theatre. You now have the shape of a real infrastructure repository: tested modules, one state per environment, and a pipeline whose every step a reviewer can run locally."
+    }
+  ]
+}
