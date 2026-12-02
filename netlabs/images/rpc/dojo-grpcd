@@ -1,0 +1,159 @@
+#!/opt/grpcd/bin/python3
+# dojo-grpcd: the example shop's catalog service (catalog.proto) for the gRPC terminal steps of tracks/rpc. Step
+# containers have no network, so this is the server grpcurl talks to, on 127.0.0.1:50051 without TLS (-plaintext).
+# It is a real gRPC server (grpcio): server reflection, the standard health service (grpc.health.v1), rich errors
+# (google.rpc.Status with a BadRequest detail in grpc-status-details-bin), metadata and deadlines all work for real.
+# Every call is logged to /var/log/dojo-grpcd.log with the deadline the caller sent (the grpc-timeout header).
+#
+#   dojo-grpcd start [--port 50051] [--search-ms 1200] [--no-reflection] [--auth] [--unhealthy] [--ignore-deadline]
+#   dojo-grpcd stop
+#   dojo-grpcd serve [flags]       in the foreground
+import argparse, os, signal, subprocess, sys, threading, time
+from concurrent import futures
+
+sys.path.insert(0, "/usr/local/lib/dojo/grpcd")
+import grpc
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from grpc_reflection.v1alpha import reflection
+from grpc_status import rpc_status
+from google.protobuf import any_pb2, timestamp_pb2
+from google.rpc import code_pb2, error_details_pb2, status_pb2
+import catalog_pb2, catalog_pb2_grpc
+
+LOG = "/var/log/dojo-grpcd.log"
+PIDFILE = "/run/dojo-grpcd.pid"
+
+PRODUCTS = [
+    ("KB-101", "Mechanical keyboard", 8900, 14),
+    ("MS-202", "Wireless mouse", 2900, 0),
+    ("MN-303", "27-inch monitor", 23900, 6),
+    ("HD-404", "Noise-cancelling headphones", 17900, 3),
+    ("DK-505", "USB-C dock", 12900, 21),
+]
+
+
+def log(line):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%H:%M:%S ") + line + "\n")
+
+
+def product(sku, name, price, stock):
+    ts = timestamp_pb2.Timestamp()
+    ts.FromSeconds(1764547200)  # 2025-12-01T00:00:00Z: fixed, so outputs are the same every run
+    return catalog_pb2.Product(sku=sku, name=name, price_cents=price, stock=stock, updated_at=ts)
+
+
+class Catalog(catalog_pb2_grpc.CatalogServiceServicer):
+    def __init__(self, opts):
+        self.opts = opts
+
+    def _start(self, method, context):
+        md = dict(context.invocation_metadata())
+        remaining = context.time_remaining()
+        deadline = "none" if remaining is None or remaining > 1e8 else "%.3fs" % remaining
+        log("%s deadline=%s request-id=%s user-agent=%s" % (method, deadline, md.get("x-request-id", "-"), md.get("user-agent", "-")))
+        if "x-request-id" in md:
+            context.set_trailing_metadata((("x-request-id", md["x-request-id"]),))
+        if self.opts.auth and md.get("authorization") != "Bearer dojo-dev-token":
+            log("%s -> UNAUTHENTICATED" % method)
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "missing or invalid bearer token")
+
+    def GetProduct(self, request, context):
+        self._start("GetProduct", context)
+        if not request.sku:
+            detail = any_pb2.Any()
+            detail.Pack(error_details_pb2.BadRequest(field_violations=[
+                error_details_pb2.BadRequest.FieldViolation(field="sku", description="sku is required, for example KB-101")]))
+            log("GetProduct -> INVALID_ARGUMENT")
+            context.abort_with_status(rpc_status.to_status(status_pb2.Status(
+                code=code_pb2.INVALID_ARGUMENT, message="sku is required", details=[detail])))
+        for p in PRODUCTS:
+            if p[0] == request.sku:
+                log("GetProduct -> OK")
+                return product(*p)
+        log("GetProduct -> NOT_FOUND")
+        context.abort(grpc.StatusCode.NOT_FOUND, "no product with sku %s" % request.sku)
+
+    def ListProducts(self, request, context):
+        self._start("ListProducts", context)
+        n = request.page_size or len(PRODUCTS)
+        for p in PRODUCTS[:n]:
+            yield product(*p)
+        log("ListProducts -> OK")
+
+    def SearchProducts(self, request, context):
+        self._start("SearchProducts", context)
+        end = time.monotonic() + self.opts.search_ms / 1000.0
+        while time.monotonic() < end:
+            if not self.opts.ignore_deadline and not context.is_active():
+                log("SearchProducts -> stopped: the caller's deadline passed or it cancelled")
+                return catalog_pb2.SearchProductsResponse()
+            time.sleep(0.02)
+        q = request.query.lower()
+        found = [product(*p) for p in PRODUCTS if q in p[1].lower()]
+        log("SearchProducts -> OK (%d found after %d ms)" % (len(found), self.opts.search_ms))
+        return catalog_pb2.SearchProductsResponse(products=found)
+
+
+def serve(opts):
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    catalog_pb2_grpc.add_CatalogServiceServicer_to_server(Catalog(opts), server)
+    hs = health.HealthServicer()
+    health_pb2_grpc.add_HealthServicer_to_server(hs, server)
+    status = health_pb2.HealthCheckResponse.NOT_SERVING if opts.unhealthy else health_pb2.HealthCheckResponse.SERVING
+    hs.set("", status)
+    hs.set("shop.catalog.v1.CatalogService", status)
+    if not opts.no_reflection:
+        names = (catalog_pb2.DESCRIPTOR.services_by_name["CatalogService"].full_name,
+                 health_pb2.DESCRIPTOR.services_by_name["Health"].full_name, reflection.SERVICE_NAME)
+        reflection.enable_server_reflection(names, server)
+    server.add_insecure_port("127.0.0.1:%d" % opts.port)
+    server.start()
+    log("listening on 127.0.0.1:%d reflection=%s auth=%s search-ms=%d" % (opts.port, not opts.no_reflection, opts.auth, opts.search_ms))
+    server.wait_for_termination()
+
+
+def alive(port):
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="dojo-grpcd")
+    ap.add_argument("cmd", choices=["start", "stop", "serve"])
+    ap.add_argument("--port", type=int, default=50051)
+    ap.add_argument("--search-ms", type=int, default=1200)
+    ap.add_argument("--no-reflection", action="store_true")
+    ap.add_argument("--auth", action="store_true")
+    ap.add_argument("--unhealthy", action="store_true")
+    ap.add_argument("--ignore-deadline", action="store_true")
+    opts = ap.parse_args()
+    if opts.cmd == "serve":
+        serve(opts)
+    elif opts.cmd == "start":
+        if alive(opts.port):
+            return
+        out = open(LOG, "a")
+        args = [sys.executable, os.path.abspath(__file__), "serve"] + sys.argv[2:]
+        p = subprocess.Popen(args, stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(PIDFILE, "w") as f:
+            f.write(str(p.pid))
+        for _ in range(100):
+            if alive(opts.port):
+                return
+            time.sleep(0.1)
+        sys.exit("dojo-grpcd did not start; see " + LOG)
+    elif opts.cmd == "stop":
+        try:
+            os.kill(int(open(PIDFILE).read()), signal.SIGTERM)
+            os.remove(PIDFILE)
+        except (OSError, ValueError):
+            pass
+
+
+if __name__ == "__main__":
+    main()

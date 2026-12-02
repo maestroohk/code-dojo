@@ -106,6 +106,7 @@ public sealed partial class CSharpRunner
             try { all.AddRange(_ef.Value.Refs); } catch { }      // no EF assemblies next to the server: intelligence still works for everything else
             try { all.AddRange(_tests.Value.Refs); } catch { }   // the same for the test libraries
             try { all.AddRange(_otel.Value.Refs); } catch { }    // and OpenTelemetry
+            try { all.AddRange(_rpc.Value.Refs); } catch { }     // and gRPC / Hot Chocolate
             return all;
         });
     }

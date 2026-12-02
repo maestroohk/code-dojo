@@ -223,7 +223,6 @@ public sealed partial class CSharpRunner
         global using Grpc.Core;
         global using Grpc.Net.Client;
         global using Google.Protobuf;
-        global using Google.Protobuf.WellKnownTypes;
 
         #nullable enable
         public static class DojoGrpc

@@ -1,0 +1,236 @@
+{
+  "title": "Four styles, one order",
+  "summary": "The same \"get order 1042\" as REST, gRPC, GraphQL and a message on a broker: what each puts on the wire, and what contract file describes it.",
+  "minutes": 14,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The same question, four ways",
+      "body": [
+        "A checkout page needs order 1042. Here is that call in the four styles you will meet at work.",
+        "",
+        "```text",
+        "REST       GET /orders/1042                        HTTP/1.1 or HTTP/2, JSON body",
+        "           Accept: application/json                described by an OpenAPI document",
+        "",
+        "gRPC       POST /shop.v1.OrderService/GetOrder     HTTP/2 only, protobuf body",
+        "           content-type: application/grpc          described by a .proto file",
+        "",
+        "GraphQL    POST /graphql                           one endpoint, JSON body",
+        "           { \"query\": \"{ order(id: 1042) { total lines { sku } } }\" }   described by a schema (SDL)",
+        "",
+        "Messaging  publish OrderRequested to a broker      asynchronous: nobody waits for a reply",
+        "           (Kafka topic, RabbitMQ exchange)        described by AsyncAPI or a schema registry",
+        "```",
+        "",
+        "- **REST** models *resources* with URLs and HTTP verbs. Every tool on earth speaks it: browsers, `curl`, caches, proxies.",
+        "- **gRPC** models *procedure calls* on a service. A `.proto` file is the contract, and a code generator turns it into a",
+        "  typed client and a server base class in C#, Go, Java, Python and a dozen more languages.",
+        "- **GraphQL** models a *graph* of types. The client writes a query that names exactly the fields it wants, and gets",
+        "  exactly that shape back from one endpoint.",
+        "- **Messaging** decouples in time: the sender does not wait and may not know who listens. (The messaging topic covers it.)",
+        "",
+        "None of them is \"best\". Each one is a set of trade-offs, and this module is about choosing on purpose."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each style to the file that is its contract.",
+      "pairs": [
+        ["REST", "`openapi.yaml` (OpenAPI 3.1)"],
+        ["gRPC", "`orders.proto` (Protocol Buffers)"],
+        ["GraphQL", "`schema.graphql` (SDL)"],
+        ["Event-driven messaging", "`asyncapi.yaml` (AsyncAPI 3)"]
+      ],
+      "explain": "Every style has a machine-readable contract. Teams that keep it in Git, review changes to it and generate code from it break each other far less often."
+    },
+    {
+      "type": "learn",
+      "title": "What gRPC really sends",
+      "body": [
+        "A gRPC call is an ordinary HTTP/2 request with strict rules. This is the unary call above, frame by frame:",
+        "",
+        "```text",
+        "HEADERS   :method POST  :path /shop.v1.OrderService/GetOrder  :scheme http",
+        "          content-type: application/grpc   te: trailers   grpc-timeout: 300m",
+        "DATA      00 00 00 00 03  08 92 08            <- 1 byte \"compressed?\" flag, 4 bytes length, then the protobuf message",
+        "                                              (08 92 08 is field 1 = 1042)",
+        "HEADERS   :status 200   content-type: application/grpc          <- response headers",
+        "DATA      00 00 00 00 27  08 92 08 12 04 ...  <- the reply, length-prefixed the same way",
+        "HEADERS   grpc-status: 0   grpc-message:                         <- TRAILERS: the real outcome of the call",
+        "```",
+        "",
+        "Three things to remember, because each one causes real bugs:",
+        "",
+        "1. **The status is in the trailers**, after the body. HTTP status 200 only means \"the gRPC machinery worked\"; the",
+        "   call can still have failed with `grpc-status: 5` (NOT_FOUND). Proxies and tools that drop trailers break gRPC.",
+        "2. **The body is binary protobuf**, so you cannot read it in a browser's network tab or with plain `curl`. You use",
+        "   `grpcurl`, Postman or a generated client.",
+        "3. **One HTTP/2 connection carries many calls at once** (streams). That is why gRPC is fast, and also why a plain",
+        "   layer-4 load balancer spreads it badly: a later module shows the fix."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A front-end developer tries to call your gRPC service with `fetch()` from the browser and it does not work. What is the real reason?",
+      "options": [
+        "Browsers give JavaScript no access to HTTP/2 frames or response trailers, and gRPC puts its status in the trailers; you need gRPC-Web (or JSON transcoding) in between",
+        "Browsers cannot send POST requests with a binary body",
+        "gRPC only works over TLS and the browser was on HTTP",
+        "Browsers block port 50051"
+      ],
+      "answer": 0,
+      "explain": "`fetch()` can send binary bodies, but the page cannot read HTTP/2 trailers or control framing. **gRPC-Web** moves the trailers into the body so a browser can read them; **JSON transcoding** exposes the same service as REST + JSON. Both come later in this topic."
+    },
+    {
+      "type": "sort",
+      "prompt": "Which style does each statement describe best?",
+      "buckets": ["REST", "gRPC", "GraphQL"],
+      "items": [
+        ["A `GET` response can be cached by a CDN with plain `Cache-Control`", 0],
+        ["The client lists the exact fields it wants, and nothing else comes back", 2],
+        ["Status codes travel in HTTP/2 trailers", 1],
+        ["Streaming in both directions on one call is built in", 1],
+        ["One endpoint serves every query, usually `POST /graphql`", 2],
+        ["Each resource has its own URL, and the verb says what you do to it", 0]
+      ],
+      "explain": "These are the differences people argue about in design reviews: caching, payload shape, error transport and streaming."
+    },
+    {
+      "type": "learn",
+      "title": "Protobuf is small because the schema is not on the wire",
+      "body": [
+        "JSON repeats every field name in every message, and writes numbers as text. Protobuf writes only a small **tag**",
+        "(the field *number* and how the value is encoded) and the value in a compact binary form. Both sides know the",
+        "names from the `.proto` file, so they never travel.",
+        "",
+        "```text",
+        "JSON      {\"id\":\"1042\",\"customerId\":\"c-77\"}     33 bytes, readable",
+        "protobuf  08 92 08 12 04 63 2D 37 37               9 bytes, needs the .proto to read",
+        "```",
+        "",
+        "In .NET the code generator gives every message `CalculateSize()` and `ToByteArray()`, and Google.Protobuf has",
+        "`JsonFormatter.Default.Format(message)` for the official JSON mapping (camelCase names, 64-bit integers as strings,",
+        "because JavaScript numbers cannot hold every int64)."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "In protobuf's JSON mapping, `int64 id = 1;` with value 1042 is written as `\"id\": \"1042\"`, a string. Why?",
+      "options": [
+        "A JavaScript number is a double and loses precision above 2^53, so 64-bit integers are written as strings to survive any JSON parser",
+        "Protobuf has no number type in JSON",
+        "To make the JSON smaller",
+        "It is a bug in Google.Protobuf that everybody works around"
+      ],
+      "answer": 0,
+      "explain": "Order ids, account numbers and Twitter-style snowflake ids are all int64. Sent as JSON numbers, ids above 9007199254740991 silently change in a browser. The protobuf JSON mapping avoids that by design; parsers accept either form."
+    },
+    {
+      "type": "code",
+      "framework": "grpc",
+      "title": "Measure it: protobuf against JSON",
+      "prompt": [
+        "The `.proto` below is compiled for you by **protoc** (the same compiler `Grpc.Tools` runs in a real project), so the",
+        "classes `Shop.V1.Order` and `Shop.V1.OrderLine` exist in your program.",
+        "",
+        "```protobuf",
+        "syntax = \"proto3\";",
+        "package shop.v1;",
+        "option csharp_namespace = \"Shop.V1\";",
+        "",
+        "message OrderLine {",
+        "  string sku = 1;",
+        "  int32 quantity = 2;",
+        "  int64 unit_price_cents = 3;",
+        "}",
+        "message Order {",
+        "  int64 id = 1;",
+        "  string customer_id = 2;",
+        "  repeated OrderLine lines = 3;",
+        "}",
+        "```",
+        "",
+        "Write two methods:",
+        "",
+        "- `Order Build()` returns order **1042** for customer **`c-77`** with two lines: `KB-101` x 1 at 8900 cents, then",
+        "  `MS-202` x 2 at 2900 cents. (A `repeated` field is a read-only collection: use `order.Lines.Add(...)` or a collection",
+        "  initializer `Lines = { ... }`.)",
+        "- `(int Proto, int Json) Sizes(Order order)` returns the size of the protobuf encoding and of the official JSON",
+        "  (`JsonFormatter.Default.Format`) in UTF-8 bytes.",
+        "",
+        "**Run checks** builds the order and compares the sizes."
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.v1;",
+        "option csharp_namespace = \"Shop.V1\";",
+        "",
+        "message OrderLine {",
+        "  string sku = 1;",
+        "  int32 quantity = 2;",
+        "  int64 unit_price_cents = 3;",
+        "}",
+        "message Order {",
+        "  int64 id = 1;",
+        "  string customer_id = 2;",
+        "  repeated OrderLine lines = 3;",
+        "}"
+      ],
+      "starter": [
+        "using Shop.V1;",
+        "",
+        "Order Build()",
+        "{",
+        "    return new Order();",
+        "}",
+        "",
+        "(int Proto, int Json) Sizes(Order order)",
+        "{",
+        "    return (0, 0);",
+        "}"
+      ],
+      "solution": [
+        "using Shop.V1;",
+        "",
+        "Order Build()",
+        "{",
+        "    return new Order",
+        "    {",
+        "        Id = 1042,",
+        "        CustomerId = \"c-77\",",
+        "        Lines =",
+        "        {",
+        "            new OrderLine { Sku = \"KB-101\", Quantity = 1, UnitPriceCents = 8900 },",
+        "            new OrderLine { Sku = \"MS-202\", Quantity = 2, UnitPriceCents = 2900 },",
+        "        },",
+        "    };",
+        "}",
+        "",
+        "(int Proto, int Json) Sizes(Order order)",
+        "{",
+        "    var json = JsonFormatter.Default.Format(order);",
+        "    return (order.CalculateSize(), Encoding.UTF8.GetByteCount(json));",
+        "}"
+      ],
+      "hints": [
+        "Generated properties use PascalCase: `customer_id` becomes `CustomerId`, `unit_price_cents` becomes `UnitPriceCents`.",
+        "`order.CalculateSize()` (or `order.ToByteArray().Length`) is the protobuf size; `Encoding.UTF8.GetByteCount(JsonFormatter.Default.Format(order))` is the JSON size."
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoOrder = Build();",
+        "Dojo.Eq(\"the order id\", 1042L, dojoOrder.Id);",
+        "Dojo.Eq(\"the customer\", \"c-77\", dojoOrder.CustomerId);",
+        "Dojo.Eq(\"two lines, in order\", new List<string> { \"KB-101\", \"MS-202\" }, dojoOrder.Lines.Select(l => l.Sku).ToList());",
+        "Dojo.Eq(\"the second line's quantity\", 2, dojoOrder.Lines.ElementAtOrDefault(1)?.Quantity ?? 0);",
+        "var (dojoProto, dojoJson) = Sizes(dojoOrder);",
+        "Dojo.Eq(\"protobuf size in bytes\", 39, dojoProto);",
+        "Dojo.Eq(\"JSON size in bytes\", Encoding.UTF8.GetByteCount(JsonFormatter.Default.Format(dojoOrder)), dojoJson);",
+        "Console.WriteLine($\"{dojoProto} bytes as protobuf, {dojoJson} bytes as JSON\");"
+      ],
+      "explain": "39 bytes against well over 150. On one call it does not matter; on a service doing 20,000 calls a second between data centres it is bandwidth, CPU spent parsing text, and garbage for the GC. That, plus generated clients, is why internal service-to-service traffic so often moves to gRPC."
+    }
+  ]
+}

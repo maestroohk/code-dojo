@@ -1,0 +1,211 @@
+{
+  "title": "Picking for the job",
+  "summary": "The trade-offs a design review asks about (browsers, streaming, caching, tooling, coupling, errors), the usual answers per situation, and a first GraphQL endpoint that shows what \"the client picks the fields\" means.",
+  "minutes": 16,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The trade-offs, in one table",
+      "body": [
+        "| | REST + JSON | gRPC | GraphQL |",
+        "|---|---|---|---|",
+        "| **Browsers** | native | needs gRPC-Web or JSON transcoding | native (POST JSON) |",
+        "| **Streaming** | server-sent events, WebSockets on the side | built in: server, client and bidirectional | subscriptions (WebSocket or SSE) |",
+        "| **HTTP caching** | `GET` + `Cache-Control` + ETags: CDNs just work | none (every call is a POST) | hard: POST to one URL; persisted queries over GET help |",
+        "| **Payload** | text, verbose, readable | binary, small, needs the schema | text; exactly the fields asked for |",
+        "| **Contract** | OpenAPI (often written after the code) | `.proto` first, always | schema, introspectable at runtime |",
+        "| **Codegen** | optional (Kiota, NSwag) | the normal way to call it | common (Strawberry Shake, graphql-codegen) |",
+        "| **Errors** | HTTP status + problem details (RFC 9457) | 17 status codes in trailers + rich details | `errors` array next to partial `data`, usually HTTP 200 |",
+        "| **Coupling** | loose: clients ignore what they do not read | tighter: shared `.proto`, careful evolution rules | the server owns the graph, clients own their queries |",
+        "| **Debug with** | browser, `curl`, Postman | `grpcurl`, Postman, buf | Nitro / GraphiQL, `curl` with a JSON body |",
+        "",
+        "The usual answers at work:",
+        "",
+        "- **Public or partner API**: REST + OpenAPI. Everybody can call it, caching and gateways work, and it is easy to version.",
+        "- **Internal service-to-service calls with high volume or streaming**: gRPC. Small payloads, deadlines that",
+        "  propagate, generated clients in every language, and one long-lived HTTP/2 connection.",
+        "- **Many front-ends with different screens over many back-end services**: GraphQL, often as a",
+        "  *backend for front-ends* that aggregates REST and gRPC services behind one graph.",
+        "- **\"Something happened\" that several systems care about, and nobody should wait**: an event on a broker.",
+        "",
+        "Real systems mix them: a public REST API, gRPC between the services behind it, a GraphQL layer for the apps, and",
+        "events for everything asynchronous."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "A design review lists these new interfaces. Which style would most teams pick?",
+      "buckets": ["REST + OpenAPI", "gRPC", "GraphQL", "Event on a broker"],
+      "items": [
+        ["Partners integrate their shops with our product catalogue", 0],
+        ["The pricing service calls the tax service 30,000 times a second", 1],
+        ["The mobile app's home screen needs data from five services in one round trip", 2],
+        ["When an order is paid, billing, shipping and analytics each need to react", 3],
+        ["A live dashboard streams position updates from the tracking service", 1],
+        ["A web shop front-end where each page needs a different slice of product data", 2]
+      ],
+      "explain": "Each answer follows the table: who calls (outside or inside), how often, whether they wait, and how much the shape of the data varies per caller."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Your team proposes gRPC for a new **public** API that small partners will call from PHP scripts and low-code tools. What is the strongest objection in review?",
+      "options": [
+        "The callers' tools speak plain HTTP and JSON; requiring HTTP/2, protobuf and generated clients raises the bar for every partner. Offer REST (JSON transcoding can expose the gRPC service as REST if you build it in gRPC)",
+        "gRPC is slower than REST",
+        "gRPC cannot be secured with TLS",
+        "gRPC has no way to describe the API"
+      ],
+      "answer": 0,
+      "explain": "gRPC is usually *faster*, it runs over TLS in production, and the `.proto` describes it precisely. The cost is on the caller's side: tooling and skills. You can serve both from one implementation with `Microsoft.AspNetCore.Grpc.JsonTranscoding`."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A product page is served through a CDN today with `Cache-Control: public, max-age=60` on `GET /products/{sku}`. Someone wants to move it to GraphQL `POST /graphql`. What do you lose unless you plan for it?",
+      "options": [
+        "CDN caching: a POST to one URL with the query in the body is not cacheable by default. Persisted queries sent as GET (with the query hash in the URL) bring it back",
+        "Nothing: CDNs cache GraphQL automatically",
+        "The ability to send JSON",
+        "TLS"
+      ],
+      "answer": 0,
+      "explain": "Caching is the most underestimated cost of GraphQL. The usual fixes are persisted (trusted) documents fetched with GET, response caching in the GraphQL server, and caching data in the client (Apollo, Relay, Strawberry Shake stores)."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: calling any API from a terminal",
+      "body": "The first thing a senior does with an unfamiliar API is call it by hand. These four commands cover every style in this topic.",
+      "toolkit": [
+        { "cmd": "curl -sS -i https://api.example.com/orders/1042 -H 'Accept: application/json'",
+          "what": "Call a REST endpoint and see the status line and headers too.",
+          "flags": [["-i", "include the response headers"], ["-sS", "no progress bar, but still show errors"], ["-H", "add a request header"]],
+          "example": "curl -sS -i https://api.example.com/orders/1042 -H \"Authorization: Bearer $TOKEN\"",
+          "when": "checking caching headers, redirects or the exact error body" },
+        { "cmd": "grpcurl -plaintext localhost:5000 list",
+          "what": "Ask a gRPC server (with reflection on) which services it has; `describe` shows their methods and messages.",
+          "flags": [["-plaintext", "no TLS (local development only)"], ["list", "services, or the methods of one service"], ["describe", "the .proto definition of a service, method or message"]],
+          "example": "grpcurl -plaintext localhost:5000 describe shop.v1.OrderService",
+          "when": "finding out what a gRPC service offers without its .proto" },
+        { "cmd": "grpcurl -plaintext -d '{\"id\": 1042}' localhost:5000 shop.v1.OrderService/GetOrder",
+          "what": "Call a gRPC method with a JSON request; grpcurl converts it to protobuf and the reply back to JSON.",
+          "flags": [["-d", "the request as JSON (`-d @` reads it from stdin)"], ["-H", "add metadata, like `-H 'authorization: Bearer ...'`"], ["-max-time", "a deadline in seconds"]],
+          "example": "grpcurl -plaintext -max-time 2 -H 'x-request-id: r-1' -d '{\"id\": 1042}' localhost:5000 shop.v1.OrderService/GetOrder",
+          "when": "reproducing a failing call outside the application" },
+        { "cmd": "curl -sS https://api.example.com/graphql -H 'Content-Type: application/json' -d '{\"query\":\"{ order(id: 1042) { total } }\"}'",
+          "what": "A GraphQL call is just a POST with a JSON body holding `query` (and `variables`).",
+          "flags": [["-d", "the JSON body: `query`, `variables`, `operationName`"], ["Content-Type: application/json", "required by every GraphQL server"]],
+          "example": "curl -sS localhost:5000/graphql -H 'Content-Type: application/json' -d '{\"query\":\"query($id: Int!) { order(id: $id) { total } }\",\"variables\":{\"id\":1042}}'",
+          "when": "checking what the server really returns, errors included, without a client library" }
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the grpcurl call: no TLS, a 2-second deadline, a request body, against `localhost:5000`.",
+      "code": ["grpcurl __1__ __2__ 2 __3__ '{\"id\": 1042}' localhost:5000 shop.v1.OrderService/GetOrder"],
+      "blanks": ["-plaintext", "-max-time", "-d"],
+      "bank": ["-insecure", "-timeout", "-data", "--json"],
+      "explain": "`-insecure` is different from `-plaintext`: it still uses TLS but skips certificate checks. `-plaintext` means no TLS at all."
+    },
+    {
+      "type": "learn",
+      "title": "GraphQL in ten lines of C#",
+      "body": [
+        "Hot Chocolate (ChilliCream, MIT licence) is the GraphQL server most .NET teams use. Version 16 is current. A public",
+        "method `GetProduct` on the query class becomes a field `product`; a record's properties become its fields:",
+        "",
+        "```csharp fragment",
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>();",
+        "app.MapGraphQL();                         // POST /graphql (and the Nitro IDE on GET in a browser)",
+        "",
+        "public class Query",
+        "{",
+        "    public Product? GetProduct(string sku) => Catalog.Find(sku);",
+        "}",
+        "public record Product(string Sku, string Name, int PriceCents, string Description, int Stock);",
+        "```",
+        "",
+        "The client asks `{ product(sku: \"KB-101\") { name priceCents } }` and gets `{\"data\":{\"product\":{\"name\":...,",
+        "\"priceCents\":...}}}`: no description, no stock. The same endpoint serves a product page that wants everything."
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "web+graphql",
+      "title": "A product query that returns only what is asked",
+      "prompt": [
+        "Expose the catalogue below through GraphQL with Hot Chocolate:",
+        "",
+        "- register the server with `AddGraphQLServer().AddQueryType<Query>()` and map it with `app.MapGraphQL()`;",
+        "- a `Query` class with `GetProduct(string sku)` returning the product with that SKU, or `null`;",
+        "- the record `Product(string Sku, string Name, int PriceCents, string Description, int Stock)` is given.",
+        "",
+        "**Run checks** starts your server and POSTs queries to `/graphql`, the way every GraphQL client does."
+      ],
+      "starter": [
+        "var builder = WebApplication.CreateBuilder(args);",
+        "",
+        "var app = builder.Build();",
+        "",
+        "app.Run();",
+        "",
+        "public record Product(string Sku, string Name, int PriceCents, string Description, int Stock);",
+        "",
+        "static class Catalog",
+        "{",
+        "    public static readonly List<Product> All =",
+        "    [",
+        "        new(\"KB-101\", \"Mechanical keyboard\", 8900, \"Hot-swappable switches, aluminium case.\", 14),",
+        "        new(\"MS-202\", \"Wireless mouse\", 2900, \"Six buttons, 70 days per charge.\", 0),",
+        "    ];",
+        "}"
+      ],
+      "solution": [
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>();",
+        "",
+        "var app = builder.Build();",
+        "app.MapGraphQL();",
+        "app.Run();",
+        "",
+        "public class Query",
+        "{",
+        "    public Product? GetProduct(string sku) => Catalog.All.FirstOrDefault(p => p.Sku == sku);",
+        "}",
+        "",
+        "public record Product(string Sku, string Name, int PriceCents, string Description, int Stock);",
+        "",
+        "static class Catalog",
+        "{",
+        "    public static readonly List<Product> All =",
+        "    [",
+        "        new(\"KB-101\", \"Mechanical keyboard\", 8900, \"Hot-swappable switches, aluminium case.\", 14),",
+        "        new(\"MS-202\", \"Wireless mouse\", 2900, \"Six buttons, 70 days per charge.\", 0),",
+        "    ];",
+        "}"
+      ],
+      "hints": [
+        "`builder.Services.AddGraphQLServer().AddQueryType<Query>();` before `Build()`, and `app.MapGraphQL();` after it.",
+        "`public Product? GetProduct(string sku) => Catalog.All.FirstOrDefault(p => p.Sku == sku);` in `public class Query`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        var small = await DojoGraphQL.Post(http, \"{ product(sku: \\\"KB-101\\\") { name priceCents } }\");",
+        "        Dojo.Check(\"the query has no errors\", DojoGraphQL.Errors(small).Count == 0, string.Join(\"; \", DojoGraphQL.Errors(small)));",
+        "        Dojo.Eq(\"product.name\", \"Mechanical keyboard\", DojoGraphQL.At(small, \"data.product.name\"));",
+        "        Dojo.Eq(\"product.priceCents\", \"8900\", DojoGraphQL.At(small, \"data.product.priceCents\"));",
+        "        Dojo.Check(\"fields that were not asked for are not sent\", DojoGraphQL.At(small, \"data.product.description\") is null && DojoGraphQL.At(small, \"data.product.stock\") is null, \"The response had more fields than the query selected.\");",
+        "        var full = await DojoGraphQL.Post(http, \"{ product(sku: \\\"MS-202\\\") { sku stock description } }\");",
+        "        Dojo.Eq(\"another query on the same endpoint picks other fields\", \"0\", DojoGraphQL.At(full, \"data.product.stock\"));",
+        "        var none = await DojoGraphQL.Post(http, \"{ product(sku: \\\"NOPE\\\") { name } }\");",
+        "        Dojo.Check(\"an unknown sku gives product: null\", none.TryGetProperty(\"data\", out var d) && d.GetProperty(\"product\").ValueKind == JsonValueKind.Null, none.ToString());",
+        "    }",
+        "}"
+      ],
+      "explain": "One endpoint, two callers, two shapes. The REST equivalent would either send every field to both or grow `?fields=` parameters. The cost of that flexibility (caching, query cost, N+1) is what the GraphQL modules are about."
+    }
+  ]
+}
