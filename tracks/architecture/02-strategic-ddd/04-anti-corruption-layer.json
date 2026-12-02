@@ -1,0 +1,236 @@
+{
+  "title": "The anti-corruption layer",
+  "summary": "Translate another system's model into yours at the boundary, so its codes, names and quirks stay in one class.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why translate",
+      "body": [
+        "The legacy ERP stores customers like this:",
+        "",
+        "```text",
+        "CUSTNO   CUST_NM            CTRY_CD  STAT_CD  CRED_LIM   CREATED",
+        "0004711  ACME TRADING LTD   UK       H        150000     20190304",
+        "```",
+        "",
+        "If Ordering uses these rows directly, `\"H\"` (on hold) and `\"UK\"` (not an ISO code: the ISO code is `GB`) spread through its code, every `if` repeats the ERP's rules, and replacing the ERP later means touching everything.",
+        "",
+        "An **anti-corruption layer** (ACL) is the downstream's translator. It has three parts, all in the downstream's *outer* layer (Infrastructure):",
+        "",
+        "- a **facade or client** that talks to the other system (`IErpClient`);",
+        "- a **translator** that turns its model into yours (`ErpCustomerTranslator`);",
+        "- an **adapter** that implements *your* port (`ICustomerDirectory`) using both.",
+        "",
+        "The rest of Ordering only sees `Customer`, `CustomerId`, `CountryCode` and `CustomerStanding`."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Where does `ErpCustomerTranslator` belong in Ordering's solution?",
+      "options": [
+        "Ordering's Infrastructure, next to the ERP client, implementing a port declared in Application",
+        "Ordering's Domain, so the domain knows how to read the ERP",
+        "Inside the ERP, so the ERP team maintains it",
+        "A shared library both teams reference"
+      ],
+      "answer": 0,
+      "explain": "The ACL protects the downstream, so the downstream owns it, and it knows an outside system, so it is outer. The domain only sees the translated model."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each legacy quirk to how the ACL handles it.",
+      "pairs": [
+        [
+          "`STAT_CD` is `A`, `H` or `X`",
+          "map to an enum `CustomerStanding { Good, OnHold, Closed }`"
+        ],
+        [
+          "`CTRY_CD` uses `UK` for the United Kingdom",
+          "translate to the ISO 3166 code `GB`"
+        ],
+        [
+          "`CRED_LIM` is a string of cents, blank when unlimited",
+          "parse to `Money?`, `null` meaning no limit"
+        ],
+        [
+          "`CUSTNO` has leading zeros",
+          "a `CustomerId` value object that normalises them"
+        ]
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "The translator maps status codes like this. What does it print?",
+      "code": [
+        "Console.WriteLine(string.Join(\" \", new[] { \"A\", \"h\", \" X \" }.Select(Map)));",
+        "",
+        "static string Map(string code) => code.Trim().ToUpperInvariant() switch",
+        "{",
+        "    \"A\" => \"Good\",",
+        "    \"H\" => \"OnHold\",",
+        "    \"X\" => \"Closed\",",
+        "    var other => throw new FormatException($\"unknown status {other}\"),",
+        "};"
+      ],
+      "answer": "Good OnHold Closed",
+      "explain": "Legacy data is dirty: trim and normalise case at the boundary. An unknown code throws a clear error *in the ACL*, instead of becoming a silent default deep inside the domain."
+    },
+    {
+      "type": "learn",
+      "title": "Strict on structure, explicit on gaps",
+      "body": [
+        "Two decisions every ACL makes:",
+        "",
+        "1. **What is invalid?** A missing customer number is a broken row: refuse it with a clear exception (or a failed result) that names the field and the record. Do not invent values.",
+        "2. **What is unknown but legal?** A blank credit limit means \"no limit\" in this ERP. Make that explicit in your model (`Money? CreditLimit`) rather than using `0` or `decimal.MaxValue`.",
+        "",
+        "```csharp fragment",
+        "public static Customer ToCustomer(CustMasterRow row) => new(",
+        "    CustomerId.Parse(row.CUSTNO),",
+        "    TitleCase(row.CUST_NM),",
+        "    Country(row.CTRY_CD),",
+        "    Standing(row.STAT_CD),",
+        "    string.IsNullOrWhiteSpace(row.CRED_LIM) ? null : Money.FromCents(long.Parse(row.CRED_LIM), \"GBP\"));",
+        "```",
+        "",
+        "Test the translator with **real rows** copied from the legacy system (anonymised). It is the cheapest place to find out what the data really looks like."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "A legacy row arrives. Refuse it, or translate it?",
+      "buckets": [
+        "Refuse (clear error)",
+        "Translate"
+      ],
+      "items": [
+        [
+          "`CUSTNO` is empty",
+          0
+        ],
+        [
+          "`STAT_CD` is `Q`, a code nobody documented",
+          0
+        ],
+        [
+          "`CREATED` is `20191340` (month 13)",
+          0
+        ],
+        [
+          "`CUST_NM` is in capitals with trailing spaces",
+          1
+        ],
+        [
+          "`CRED_LIM` is blank",
+          1
+        ],
+        [
+          "`CTRY_CD` is `uk` in lower case",
+          1
+        ]
+      ],
+      "explain": "Formatting noise is the ACL's job to clean. Data that cannot mean anything valid should fail loudly at the boundary, with the record number in the message, so someone can fix it at the source."
+    },
+    {
+      "type": "code",
+      "title": "Translate the legacy customer",
+      "prompt": [
+        "Write `public static class ErpCustomerTranslator` with `public static Customer ToCustomer(CustMasterRow row)`. The legacy row and Ordering's model are already in the tests:",
+        "",
+        "```csharp",
+        "public sealed record CustMasterRow(string CUSTNO, string CUST_NM, string CTRY_CD, string STAT_CD, string CRED_LIM, string CREATED);",
+        "",
+        "public enum CustomerStanding { Good, OnHold, Closed }",
+        "public sealed record Customer(int Id, string Name, string Country, CustomerStanding Standing, decimal? CreditLimit, DateOnly CustomerSince);",
+        "```",
+        "",
+        "Rules:",
+        "",
+        "- `Id`: `CUSTNO` as a number (`\"0004711\"` is 4711). Empty or not a number: throw `FormatException` whose message contains `CUSTNO`.",
+        "- `Name`: trimmed, each word with a capital first letter and the rest lower case (`\"ACME TRADING LTD \"` is `\"Acme Trading Ltd\"`); words are separated by single spaces.",
+        "- `Country`: trimmed, upper case; `UK` becomes `GB`.",
+        "- `Standing`: `A` Good, `H` OnHold, `X` Closed (trim, any case); anything else throws `FormatException` containing `STAT_CD`.",
+        "- `CreditLimit`: blank means `null` (no limit); otherwise cents, so `\"150000\"` is `1500.00m`.",
+        "- `CustomerSince`: `CREATED` is `yyyyMMdd`; an invalid date throws `FormatException` containing `CREATED`."
+      ],
+      "starter": [
+        "public static class ErpCustomerTranslator",
+        "{",
+        "    public static Customer ToCustomer(CustMasterRow row)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public static class ErpCustomerTranslator",
+        "{",
+        "    public static Customer ToCustomer(CustMasterRow row) => new(",
+        "        Id(row.CUSTNO),",
+        "        Name(row.CUST_NM),",
+        "        Country(row.CTRY_CD),",
+        "        Standing(row.STAT_CD),",
+        "        string.IsNullOrWhiteSpace(row.CRED_LIM) ? null : long.Parse(row.CRED_LIM.Trim()) / 100m,",
+        "        Since(row.CREATED));",
+        "",
+        "    static int Id(string raw) =>",
+        "        int.TryParse(raw?.Trim(), out var id) && id > 0",
+        "            ? id : throw new FormatException($\"CUSTNO '{raw}' is not a customer number\");",
+        "",
+        "    static string Name(string raw) => string.Join(\" \",",
+        "        (raw ?? \"\").Split(' ', StringSplitOptions.RemoveEmptyEntries)",
+        "            .Select(w => char.ToUpperInvariant(w[0]) + w[1..].ToLowerInvariant()));",
+        "",
+        "    static string Country(string raw) => (raw ?? \"\").Trim().ToUpperInvariant() switch",
+        "    {",
+        "        \"UK\" => \"GB\",",
+        "        var code => code,",
+        "    };",
+        "",
+        "    static CustomerStanding Standing(string raw) => (raw ?? \"\").Trim().ToUpperInvariant() switch",
+        "    {",
+        "        \"A\" => CustomerStanding.Good,",
+        "        \"H\" => CustomerStanding.OnHold,",
+        "        \"X\" => CustomerStanding.Closed,",
+        "        var other => throw new FormatException($\"STAT_CD '{other}' is not a known status\"),",
+        "    };",
+        "",
+        "    static DateOnly Since(string raw) =>",
+        "        DateOnly.TryParseExact(raw?.Trim(), \"yyyyMMdd\", out var d)",
+        "            ? d : throw new FormatException($\"CREATED '{raw}' is not a yyyyMMdd date\");",
+        "}"
+      ],
+      "template": [
+        "var dojoAcme = ErpCustomerTranslator.ToCustomer(new(\"0004711\", \"ACME TRADING LTD \", \"UK\", \"H\", \"150000\", \"20190304\"));",
+        "Dojo.Eq(\"a real row translates\", new Customer(4711, \"Acme Trading Ltd\", \"GB\", CustomerStanding.OnHold, 1500.00m, new DateOnly(2019, 3, 4)), dojoAcme);",
+        "var dojoBlank = ErpCustomerTranslator.ToCustomer(new(\"12\", \"  NORTH   WIND  \", \"de\", \" a \", \"  \", \"20240229\"));",
+        "Dojo.Eq(\"messy spacing in the name\", \"North Wind\", dojoBlank.Name);",
+        "Dojo.Eq(\"lower-case country\", \"DE\", dojoBlank.Country);",
+        "Dojo.Eq(\"status with spaces and lower case\", CustomerStanding.Good, dojoBlank.Standing);",
+        "Dojo.Eq(\"a blank credit limit means no limit\", (decimal?)null, dojoBlank.CreditLimit);",
+        "Dojo.Eq(\"closed\", CustomerStanding.Closed, ErpCustomerTranslator.ToCustomer(new(\"9\", \"X\", \"FR\", \"X\", \"0\", \"20200101\")).Standing);",
+        "DojoRefuses(\"an empty CUSTNO is refused\", \"CUSTNO\", new(\"\", \"A\", \"GB\", \"A\", \"\", \"20200101\"));",
+        "DojoRefuses(\"an unknown status is refused\", \"STAT_CD\", new(\"1\", \"A\", \"GB\", \"Q\", \"\", \"20200101\"));",
+        "DojoRefuses(\"month 13 is refused\", \"CREATED\", new(\"1\", \"A\", \"GB\", \"A\", \"\", \"20191340\"));",
+        "",
+        "static void DojoRefuses(string name, string field, CustMasterRow row)",
+        "{",
+        "    try { ErpCustomerTranslator.ToCustomer(row); Dojo.Check(name, false, \"it was accepted\"); }",
+        "    catch (FormatException e) { Dojo.Check(name, e.Message.Contains(field), $\"the message should name {field}: {e.Message}\"); }",
+        "    catch (Exception e) { Dojo.Check(name, false, $\"expected a FormatException, got {e.GetType().Name}\"); }",
+        "}",
+        "{{CODE}}",
+        "public sealed record CustMasterRow(string CUSTNO, string CUST_NM, string CTRY_CD, string STAT_CD, string CRED_LIM, string CREATED);",
+        "public enum CustomerStanding { Good, OnHold, Closed }",
+        "public sealed record Customer(int Id, string Name, string Country, CustomerStanding Standing, decimal? CreditLimit, DateOnly CustomerSince);"
+      ],
+      "hints": [
+        "Write one small private method per field: `Id`, `Name`, `Country`, `Standing`, `Since`.",
+        "`int.TryParse(raw.Trim(), out var id)` and `DateOnly.TryParseExact(raw.Trim(), \"yyyyMMdd\", out var d)`.",
+        "For the name: `Split(' ', StringSplitOptions.RemoveEmptyEntries)`, then upper-case `w[0]` and lower-case `w[1..]`, joined with single spaces."
+      ],
+      "explain": "Everything the ERP gets wrong is now fixed in one tested class. When the ERP is replaced, you rewrite this translator, and nothing in Ordering's domain notices."
+    }
+  ]
+}

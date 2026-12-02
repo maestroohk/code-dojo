@@ -1,0 +1,537 @@
+{
+  "title": "Extracting a bounded context",
+  "summary": "Find a context hiding in the mud, give it its own model and a published contract, and protect it from the legacy model with an anti-corruption layer.",
+  "minutes": 18,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Where the contexts are hiding",
+      "body": [
+        "In a big ball of mud the bounded contexts still exist; they are just tangled. Clues: the same word means different things (an **order** in Sales has prices and coupons, in Shipping it is a parcel and an address); one class is edited by three teams; files always change together in `git log`.",
+        "",
+        "This graph maps each namespace to a context and applies one rule: **contexts do not reference each other's classes**. Count the red arrows, and look at the cycles: Sales and Billing need each other, and so do Sales and Shipping. Shipping even reads the legacy customer table directly."
+      ],
+      "archgraph": {
+        "title": "Sales, Billing and Shipping today",
+        "code": [
+          "// File: Sales/Order.cs",
+          "namespace Shop.Sales",
+          "{",
+          "    using Shop.Billing;",
+          "    using Shop.Legacy;",
+          "    using Shop.Shipping;",
+          "",
+          "    public class Order",
+          "    {",
+          "        public int Id;",
+          "        public decimal Total;",
+          "        public string Status = \"NEW\";",
+          "        public Invoice? Invoice;",
+          "        public Shipment? Shipment;",
+          "        public CUSTOMER_MASTER? Customer;",
+          "",
+          "        public void Complete(InvoiceRepository invoices, Carrier carrier)",
+          "        {",
+          "            Invoice = invoices.CreateFor(this);",
+          "            Shipment = carrier.Book(this);",
+          "            Status = \"COMPLETE\";",
+          "        }",
+          "    }",
+          "}",
+          "// File: Billing/Invoice.cs",
+          "namespace Shop.Billing",
+          "{",
+          "    using Shop.Sales;",
+          "",
+          "    public class Invoice",
+          "    {",
+          "        public int Id;",
+          "        public Order? Order;",
+          "        public decimal Amount;",
+          "    }",
+          "",
+          "    public class InvoiceRepository",
+          "    {",
+          "        public Invoice CreateFor(Order order)",
+          "        {",
+          "            if (order.Status == \"CANCELLED\") throw new InvalidOperationException();",
+          "            return new Invoice { Order = order, Amount = order.Total };",
+          "        }",
+          "    }",
+          "}",
+          "// File: Shipping/Carrier.cs",
+          "namespace Shop.Shipping",
+          "{",
+          "    using Shop.Billing;",
+          "    using Shop.Legacy;",
+          "    using Shop.Sales;",
+          "",
+          "    public class Shipment",
+          "    {",
+          "        public Order? Order;",
+          "        public string Country = \"\";",
+          "    }",
+          "",
+          "    public class Carrier",
+          "    {",
+          "        public Shipment Book(Order order)",
+          "        {",
+          "            if (order.Invoice is null) throw new InvalidOperationException(\"bill first\");",
+          "            return new Shipment { Order = order, Country = order.Customer!.CTRY.Trim().ToUpper() };",
+          "        }",
+          "    }",
+          "}",
+          "// File: Legacy/CustomerMaster.cs",
+          "namespace Shop.Legacy",
+          "{",
+          "    public class CUSTOMER_MASTER",
+          "    {",
+          "        public string CUST_NO = \"\";",
+          "        public string CTRY = \"\";",
+          "    }",
+          "}"
+        ],
+        "map": {
+          "Shop.Sales": "Sales",
+          "Shop.Billing": "Billing",
+          "Shop.Shipping": "Shipping",
+          "Shop.Legacy": "Legacy"
+        },
+        "layers": [
+          "Sales",
+          "Billing",
+          "Shipping",
+          "Legacy"
+        ],
+        "rules": {
+          "Sales": [],
+          "Billing": [],
+          "Shipping": []
+        },
+        "expect": 10
+      }
+    },
+    {
+      "type": "mcq",
+      "prompt": "Shipping's `Carrier.Book` refuses an order with no invoice. What does that dependency tell you?",
+      "options": [
+        "A business rule (bill before shipping) is enforced by reaching into another context's data; it should become an explicit contract, such as reacting to an event or asking a published API",
+        "Shipping should own invoices",
+        "Nothing: checking a field is harmless",
+        "Billing and Shipping should be merged into one class"
+      ],
+      "answer": 0,
+      "explain": "Cross-context rules are real, but expressed through another context's internals they make both impossible to change alone. Make the rule visible: Shipping books when it hears `InvoiceIssued`, or calls Billing's published API."
+    },
+    {
+      "type": "learn",
+      "title": "Draw the target first",
+      "body": [
+        "Before moving code, agree the target **context map** with the teams: which contexts, who is upstream, and how each relationship works. Sales publishes `OrderPlaced` in a small, versioned **published language**; Billing and Shipping react to it. Shipping still needs addresses from the legacy customer table, so it reads them through an **anti-corruption layer**. Click a relationship for what each pattern means."
+      ],
+      "dddviz": {
+        "kind": "contextmap",
+        "contexts": [
+          {
+            "id": "sales",
+            "name": "Sales",
+            "type": "core",
+            "items": [
+              "Order",
+              "Coupon",
+              "Price"
+            ],
+            "note": "Where the business competes. Publishes `OrderPlaced`."
+          },
+          {
+            "id": "billing",
+            "name": "Billing",
+            "type": "supporting",
+            "items": [
+              "Invoice",
+              "Payment"
+            ],
+            "note": "Issues invoices when an order is placed."
+          },
+          {
+            "id": "shipping",
+            "name": "Shipping",
+            "type": "supporting",
+            "items": [
+              "Shipment",
+              "Destination"
+            ],
+            "note": "Its own model of parcels and destinations."
+          },
+          {
+            "id": "legacy",
+            "name": "Legacy CRM",
+            "type": "legacy",
+            "items": [
+              "CUSTOMER_MASTER"
+            ],
+            "note": "Still the only source of customer addresses."
+          }
+        ],
+        "relations": [
+          {
+            "up": "sales",
+            "down": "billing",
+            "upstream": [
+              "OHS",
+              "PL"
+            ],
+            "downstream": [],
+            "kind": "customer-supplier",
+            "label": "OrderPlaced",
+            "note": "Billing consumes the published event; it never sees `Order`."
+          },
+          {
+            "up": "sales",
+            "down": "shipping",
+            "upstream": [
+              "OHS",
+              "PL"
+            ],
+            "downstream": [],
+            "kind": "customer-supplier",
+            "label": "OrderPlaced"
+          },
+          {
+            "up": "legacy",
+            "down": "shipping",
+            "upstream": [],
+            "downstream": [
+              "ACL"
+            ],
+            "label": "LegacyCustomerAddresses",
+            "note": "The ACL turns `CUSTOMER_MASTER` rows into `Destination`s; `CTRY` quirks stop here."
+          }
+        ]
+      }
+    },
+    {
+      "type": "match",
+      "prompt": "Match each part of the target design to the DDD pattern it is.",
+      "pairs": [
+        [
+          "`record OrderPlaced(int OrderId, string CustomerNo, decimal Total)` in `Shop.Contracts`",
+          "published language"
+        ],
+        [
+          "`LegacyCustomerAddresses : ICustomerAddresses`",
+          "anti-corruption layer"
+        ],
+        [
+          "Sales offers the same event to every consumer",
+          "open host service"
+        ],
+        [
+          "Billing's needs go into Sales' planning",
+          "customer / supplier"
+        ]
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "After the extraction",
+      "body": [
+        "The same features, untangled. Contexts only share the small `Shop.Contracts` namespace; the ACL is the only code that knows both Shipping and Legacy. No red arrows, no cycles. Each context could now be a separate project, and later a separate service, without changing a line of the others."
+      ],
+      "archgraph": {
+        "title": "After: contexts talk through contracts",
+        "code": [
+          "// File: Contracts/OrderPlaced.cs",
+          "namespace Shop.Contracts",
+          "{",
+          "    // The published language between contexts: small, versioned, no behaviour.",
+          "    public sealed record OrderPlaced(int OrderId, string CustomerNo, decimal Total);",
+          "}",
+          "// File: Sales/Order.cs",
+          "namespace Shop.Sales",
+          "{",
+          "    using Shop.Contracts;",
+          "",
+          "    public enum OrderStatus { New, Placed, Cancelled }",
+          "",
+          "    public class Order(int id, string customerNo, decimal total)",
+          "    {",
+          "        public int Id { get; } = id;",
+          "        public string CustomerNo { get; } = customerNo;",
+          "        public decimal Total { get; } = total;",
+          "        public OrderStatus Status { get; private set; } = OrderStatus.New;",
+          "",
+          "        public OrderPlaced Place()",
+          "        {",
+          "            if (Status != OrderStatus.New) throw new InvalidOperationException(\"already placed\");",
+          "            Status = OrderStatus.Placed;",
+          "            return new OrderPlaced(Id, CustomerNo, Total);",
+          "        }",
+          "    }",
+          "}",
+          "// File: Billing/InvoiceOnOrderPlaced.cs",
+          "namespace Shop.Billing",
+          "{",
+          "    using Shop.Contracts;",
+          "",
+          "    public sealed record Invoice(int OrderId, decimal Amount);",
+          "",
+          "    public class InvoiceOnOrderPlaced",
+          "    {",
+          "        public Invoice Handle(OrderPlaced e) => new(e.OrderId, e.Total);",
+          "    }",
+          "}",
+          "// File: Shipping/BookShipment.cs",
+          "namespace Shop.Shipping",
+          "{",
+          "    using Shop.Contracts;",
+          "",
+          "    public sealed record Destination(string CountryCode);",
+          "    public sealed record Shipment(int OrderId, Destination To);",
+          "",
+          "    public interface ICustomerAddresses",
+          "    {",
+          "        Destination For(string customerNo);",
+          "    }",
+          "",
+          "    public class BookShipmentOnOrderPlaced(ICustomerAddresses addresses)",
+          "    {",
+          "        public Shipment Handle(OrderPlaced e) => new(e.OrderId, addresses.For(e.CustomerNo));",
+          "    }",
+          "}",
+          "// File: Shipping/Acl/LegacyCustomerAddresses.cs",
+          "namespace Shop.Shipping.Acl",
+          "{",
+          "    using Shop.Legacy;",
+          "    using Shop.Shipping;",
+          "",
+          "    public class LegacyCustomerAddresses(Dictionary<string, CUSTOMER_MASTER> table) : ICustomerAddresses",
+          "    {",
+          "        public Destination For(string customerNo)",
+          "        {",
+          "            var code = table[customerNo].CTRY.Trim().ToUpperInvariant();",
+          "            return new Destination(code is \"\" or \"UK\" ? \"GB\" : code);",
+          "        }",
+          "    }",
+          "}",
+          "// File: Legacy/CustomerMaster.cs",
+          "namespace Shop.Legacy",
+          "{",
+          "    public class CUSTOMER_MASTER",
+          "    {",
+          "        public string CUST_NO = \"\";",
+          "        public string CTRY = \"\";",
+          "    }",
+          "}"
+        ],
+        "map": {
+          "Shop.Sales": "Sales",
+          "Shop.Billing": "Billing",
+          "Shop.Shipping": "Shipping",
+          "Shop.Legacy": "Legacy",
+          "Shop.Contracts": "Contracts",
+          "Shop.Shipping.Acl": "Shipping ACL"
+        },
+        "layers": [
+          "Sales",
+          "Billing",
+          "Shipping",
+          "Shipping ACL",
+          "Contracts",
+          "Legacy"
+        ],
+        "rules": {
+          "Sales": [
+            "Contracts"
+          ],
+          "Billing": [
+            "Contracts"
+          ],
+          "Shipping": [
+            "Contracts"
+          ],
+          "Shipping ACL": [
+            "Shipping",
+            "Legacy"
+          ],
+          "Contracts": []
+        },
+        "expect": 0
+      }
+    },
+    {
+      "type": "order",
+      "prompt": "Order the steps for extracting the Shipping context.",
+      "lines": [
+        "Pin the current shipping behaviour with characterization tests",
+        "Name the context's own model and words with the shipping team",
+        "Define the contract it receives (OrderPlaced) and the port it needs (ICustomerAddresses)",
+        "Move the shipping rules into the new context behind that contract",
+        "Write the ACL that reads the legacy customer table",
+        "Switch callers to the new context and delete the old code"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The legacy billing export has a `STAT` code your translator does not know. What should the ACL do?",
+      "options": [
+        "Fail loudly with a clear message (and alert), so the unknown case is investigated instead of silently mistranslated",
+        "Default to `Open`, to keep things running",
+        "Pass the raw string through to the new model",
+        "Skip the record without telling anyone"
+      ],
+      "answer": 0,
+      "explain": "A lenient default turns an unknown legacy value into a wrong fact in the new model, and nobody notices until money is involved. At a boundary, refuse what you do not understand. (In a batch import you might quarantine the record and continue, but still loudly.)"
+    },
+    {
+      "type": "code",
+      "title": "An ACL for the legacy billing export",
+      "prompt": [
+        "The new Collections context chases unpaid invoices. Its data comes from the old billing system's export (`LegacyBilling.INVOICE_REC`, given). Write `Collections.Acl.LegacyInvoiceTranslator.Translate(INVOICE_REC rec)` that returns a clean `Collections.Invoice`:",
+        "",
+        "- **Number**: `INV_NO` trimmed, padded to 6 digits with zeros: `\"  4711\"` becomes `INV-004711`.",
+        "- **Amount**: `AMT` is German format (`\"1.234,50\"`: dots group thousands, the comma is the decimal point; spaces may appear). Empty: throw `AclException(\"AMT is empty on INV-000004\")`.",
+        "- **Currency**: `CCY` trimmed and upper-cased; blank means `EUR`.",
+        "- **Status**: `O` Open, `P` Paid, `V` or `X` Void (any case). Anything else: throw `AclException(\"unknown STAT 'Q' on INV-000003\")` (the raw value in quotes).",
+        "- **DueDate**: `DUE_DT` as `yyyyMMdd`; blank or `00000000` means `null`.",
+        "- **CustomerId**: `CUST_REF` like `C-00042` is `42`.",
+        "",
+        "Do not use culture-specific parsing (the server runs `en-US`); parse with `CultureInfo.InvariantCulture`. The `Collections` model must not mention `LegacyBilling`."
+      ],
+      "starter": [
+        "namespace LegacyBilling",
+        "{",
+        "    // A row from the old billing system's export. Field names and formats are theirs, not ours.",
+        "    public sealed class INVOICE_REC",
+        "    {",
+        "        public string INV_NO = \"\";    // \"  4711\" (space padded)",
+        "        public string AMT = \"\";       // German format: \"1.234,50\"",
+        "        public string CCY = \"\";       // blank means EUR",
+        "        public string STAT = \"\";      // O open, P paid, V void (X: void, from the system before)",
+        "        public string DUE_DT = \"\";    // yyyyMMdd, \"00000000\" when there is none",
+        "        public string CUST_REF = \"\";  // \"C-00042\"",
+        "    }",
+        "}",
+        "",
+        "namespace Collections",
+        "{",
+        "    public enum InvoiceStatus { Open, Paid, Void }",
+        "",
+        "    public sealed record Invoice(string Number, decimal Amount, string Currency, InvoiceStatus Status, DateOnly? DueDate, int CustomerId);",
+        "}",
+        "",
+        "namespace Collections.Acl",
+        "{",
+        "    using System.Globalization;",
+        "    using Collections;",
+        "    using LegacyBilling;",
+        "",
+        "    public sealed class AclException(string message) : Exception(message);",
+        "",
+        "    public static class LegacyInvoiceTranslator",
+        "    {",
+        "        public static Invoice Translate(INVOICE_REC rec)",
+        "        {",
+        "            throw new NotImplementedException();",
+        "        }",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "namespace LegacyBilling",
+        "{",
+        "    // A row from the old billing system's export. Field names and formats are theirs, not ours.",
+        "    public sealed class INVOICE_REC",
+        "    {",
+        "        public string INV_NO = \"\";    // \"  4711\" (space padded)",
+        "        public string AMT = \"\";       // German format: \"1.234,50\"",
+        "        public string CCY = \"\";       // blank means EUR",
+        "        public string STAT = \"\";      // O open, P paid, V void (X: void, from the system before)",
+        "        public string DUE_DT = \"\";    // yyyyMMdd, \"00000000\" when there is none",
+        "        public string CUST_REF = \"\";  // \"C-00042\"",
+        "    }",
+        "}",
+        "",
+        "namespace Collections",
+        "{",
+        "    public enum InvoiceStatus { Open, Paid, Void }",
+        "",
+        "    public sealed record Invoice(string Number, decimal Amount, string Currency, InvoiceStatus Status, DateOnly? DueDate, int CustomerId);",
+        "}",
+        "",
+        "namespace Collections.Acl",
+        "{",
+        "    using System.Globalization;",
+        "    using Collections;",
+        "    using LegacyBilling;",
+        "",
+        "    public sealed class AclException(string message) : Exception(message);",
+        "",
+        "    public static class LegacyInvoiceTranslator",
+        "    {",
+        "        public static Invoice Translate(INVOICE_REC rec)",
+        "        {",
+        "            var number = \"INV-\" + rec.INV_NO.Trim().PadLeft(6, '0');",
+        "            return new Invoice(number, Amount(rec.AMT, number), Currency(rec.CCY), Status(rec.STAT, number), DueDate(rec.DUE_DT), Customer(rec.CUST_REF));",
+        "        }",
+        "",
+        "        // \"1.234,50\" -> 1234.50: dots group thousands, the comma is the decimal point.",
+        "        static decimal Amount(string amt, string number)",
+        "        {",
+        "            var text = amt.Replace(\" \", \"\");",
+        "            if (text.Length == 0) throw new AclException($\"AMT is empty on {number}\");",
+        "            return decimal.Parse(text.Replace(\".\", \"\").Replace(\",\", \".\"), NumberStyles.Number, CultureInfo.InvariantCulture);",
+        "        }",
+        "",
+        "        static string Currency(string ccy) => ccy.Trim() is { Length: > 0 } c ? c.ToUpperInvariant() : \"EUR\";",
+        "",
+        "        static InvoiceStatus Status(string stat, string number) => stat.Trim().ToUpperInvariant() switch",
+        "        {",
+        "            \"O\" => InvoiceStatus.Open,",
+        "            \"P\" => InvoiceStatus.Paid,",
+        "            \"V\" or \"X\" => InvoiceStatus.Void,",
+        "            _ => throw new AclException($\"unknown STAT '{stat}' on {number}\"),",
+        "        };",
+        "",
+        "        static DateOnly? DueDate(string due) =>",
+        "            due.Trim() is \"\" or \"00000000\" ? null : DateOnly.ParseExact(due.Trim(), \"yyyyMMdd\", CultureInfo.InvariantCulture);",
+        "",
+        "        static int Customer(string reference) => int.Parse(reference.Trim().Replace(\"C-\", \"\"), CultureInfo.InvariantCulture);",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "static LegacyBilling.INVOICE_REC DojoRec(string no, string amt, string ccy, string stat, string due, string cust) =>",
+        "    new() { INV_NO = no, AMT = amt, CCY = ccy, STAT = stat, DUE_DT = due, CUST_REF = cust };",
+        "var dojoA = Collections.Acl.LegacyInvoiceTranslator.Translate(DojoRec(\"  4711\", \"1.234,50\", \"eur\", \"O\", \"20261231\", \"C-00042\"));",
+        "Dojo.Eq(\"INV_NO becomes INV-004711\", \"INV-004711\", dojoA.Number);",
+        "Dojo.Eq(\"\\\"1.234,50\\\" is 1234.50\", 1234.50m, dojoA.Amount);",
+        "Dojo.Eq(\"currency upper-cased\", \"EUR\", dojoA.Currency);",
+        "Dojo.Eq(\"O is Open\", Collections.InvoiceStatus.Open, dojoA.Status);",
+        "Dojo.Eq(\"DUE_DT parsed\", (DateOnly?)new DateOnly(2026, 12, 31), dojoA.DueDate);",
+        "Dojo.Eq(\"CUST_REF C-00042 is customer 42\", 42, dojoA.CustomerId);",
+        "var dojoB = Collections.Acl.LegacyInvoiceTranslator.Translate(DojoRec(\"12\", \"0,99\", \" \", \"p\", \"00000000\", \"C-7\"));",
+        "Dojo.Eq(\"small amounts: \\\"0,99\\\"\", 0.99m, dojoB.Amount);",
+        "Dojo.Eq(\"blank currency is EUR\", \"EUR\", dojoB.Currency);",
+        "Dojo.Eq(\"p (any case) is Paid\", Collections.InvoiceStatus.Paid, dojoB.Status);",
+        "Dojo.Eq(\"00000000 means no due date\", (DateOnly?)null, dojoB.DueDate);",
+        "Dojo.Eq(\"big amounts: \\\"12.345.678,9\\\"\", 12345678.9m, Collections.Acl.LegacyInvoiceTranslator.Translate(DojoRec(\"1\", \"12.345.678,9\", \"\", \"V\", \"\", \"C-1\")).Amount);",
+        "Dojo.Eq(\"X (the old void code) is Void\", Collections.InvoiceStatus.Void, Collections.Acl.LegacyInvoiceTranslator.Translate(DojoRec(\"2\", \"1,00\", \"\", \"X\", \"\", \"C-1\")).Status);",
+        "Dojo.Check(\"an unknown STAT fails loudly at the boundary\",",
+        "    Dojo.Capture(() => { try { Collections.Acl.LegacyInvoiceTranslator.Translate(DojoRec(\"3\", \"1,00\", \"\", \"Q\", \"\", \"C-1\")); } catch (Collections.Acl.AclException e) { Console.Write(e.Message); } }) == \"unknown STAT 'Q' on INV-000003\",",
+        "    \"throw new AclException($\\\"unknown STAT '{stat}' on {number}\\\")\");",
+        "Dojo.Check(\"an empty AMT fails loudly\", Dojo.Capture(() => { try { Collections.Acl.LegacyInvoiceTranslator.Translate(DojoRec(\"4\", \" \", \"\", \"O\", \"\", \"C-1\")); } catch (Collections.Acl.AclException e) { Console.Write(e.Message); } }) == \"AMT is empty on INV-000004\",",
+        "    \"throw new AclException($\\\"AMT is empty on {number}\\\")\");",
+        "Dojo.Check(\"Collections (the context) knows nothing about LegacyBilling\",",
+        "    typeof(Collections.Invoice).GetProperties().All(p => p.PropertyType.Namespace?.StartsWith(\"LegacyBilling\") != true), \"keep legacy types out of the Invoice record\");",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "Build the number first; you need it in the error messages.",
+        "Amount: remove spaces, check empty, then `text.Replace(\".\", \"\").Replace(\",\", \".\")` and `decimal.Parse(..., NumberStyles.Number, CultureInfo.InvariantCulture)`.",
+        "Status: a `switch` on `stat.Trim().ToUpperInvariant()` with `\"V\" or \"X\" => InvoiceStatus.Void` and `_ => throw new AclException(...)`."
+      ],
+      "explain": "Everything odd about the old export (padding, German decimals, two void codes, a zero date, prefixed references) lives in one class with one test file. Collections works with a clean `Invoice`, and when the old billing system is retired only this translator is deleted."
+    }
+  ]
+}

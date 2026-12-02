@@ -1,0 +1,242 @@
+{
+  "title": "Strangler fig, branch by abstraction, parallel run",
+  "summary": "Replace a system piece by piece without a big-bang rewrite: route behind a facade, switch with a flag, compare old and new on real traffic.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why not rewrite it?",
+      "body": [
+        "The big rewrite is tempting and usually fails: the old system keeps changing while you rebuild it, the new one has to reach full feature parity before it ships anything, and the undocumented behaviour (the quirks callers depend on) is only discovered in production.",
+        "",
+        "The **strangler fig** pattern (Martin Fowler, 2004, after the vine that grows around a tree until it can stand alone) replaces a system incrementally:",
+        "",
+        "1. Put an **interception point** in front of the old code: a facade class, an interface, or at HTTP level a reverse proxy such as **YARP**.",
+        "2. Build one capability in the new code.",
+        "3. Route that capability's traffic to the new code; everything else still goes to the old.",
+        "4. Repeat, then delete the old code when nothing routes to it.",
+        "",
+        "Every step ships. If one goes wrong, you route back."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "Order the steps for strangling the shipping calculation out of a monolith.",
+      "lines": [
+        "Pin today's shipping behaviour with characterization tests",
+        "Put an IShippingQuote interface in front of the old calculation",
+        "Build the new shipping context behind the same interface",
+        "Compare old and new on real traffic (shadow) and fix the differences",
+        "Route traffic to the new implementation",
+        "Delete the old calculation and the switch"
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Branch by abstraction and rollout switches",
+      "body": [
+        "**Branch by abstraction** is the strangler fig inside one codebase: introduce an abstraction over the code you want to replace, move all callers to the abstraction, build the new implementation behind it, switch, delete. Everyone keeps working on trunk; there is no long-lived branch that rots.",
+        "",
+        "The switch is usually a **feature flag** (`Microsoft.FeatureManagement`, LaunchDarkly, Unleash). For risky changes, move traffic gradually: 1%, 10%, 50%, 100%. Pick the group by a **stable key**, not per request:",
+        "",
+        "```csharp fragment",
+        "var bucket = customerId % 100;              // the same customer always lands in the same bucket",
+        "if (bucket < percentToNew()) return modern.PriceFor(customerId, sku);",
+        "```",
+        "",
+        "Read the percentage on every call, so turning it to 0 is an instant **kill switch** without a deploy."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Why route by `customerId % 100` instead of `Random.Shared.Next(100)` per request?",
+      "options": [
+        "Each customer gets consistent prices across requests, and a reported problem can be tied to the path that served it",
+        "Random numbers are too slow",
+        "Modulo is more secure",
+        "It sends more traffic to the new code"
+      ],
+      "answer": 0,
+      "explain": "A customer whose basket price changes between page loads files a ticket. A stable bucket also makes support questions answerable: \"customer 1234 is in bucket 34, which was on the new path from 10:00\". (Use a hash for string keys; `string.GetHashCode()` is randomised per process in .NET, so use a stable hash such as `XxHash32`.)"
+    },
+    {
+      "type": "learn",
+      "title": "Parallel run: let production test the new code",
+      "body": [
+        "Tests only cover the cases someone thought of. A **parallel run** (or *shadow* run) sends real traffic through both paths: the old code answers the user, the new code runs on the side, and every difference is recorded. GitHub built its **Scientist** library for this; the .NET port is the `Scientist` package:",
+        "",
+        "```csharp fragment",
+        "var price = Scientist.Science<decimal>(\"pricing\", e =>",
+        "{",
+        "    e.Use(() => legacy.PriceFor(customerId, sku));   // the answer the user gets",
+        "    e.Try(() => modern.PriceFor(customerId, sku));   // the candidate: run, compared, never returned",
+        "});",
+        "```",
+        "",
+        "Rules that keep it safe: the candidate must have **no side effects** (no emails, payments or writes); its exceptions are caught and reported, never shown to the user; and it doubles the work, so watch latency and load, or sample."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Is it safe to run this code in shadow mode on production traffic?",
+      "buckets": [
+        "Safe to shadow",
+        "Not as it is"
+      ],
+      "items": [
+        [
+          "Calculating a price or a tax total",
+          0
+        ],
+        [
+          "A read-only query for the order history page",
+          0
+        ],
+        [
+          "Validating an address against the new rules",
+          0
+        ],
+        [
+          "Charging the customer's card",
+          1
+        ],
+        [
+          "Sending the order confirmation email",
+          1
+        ],
+        [
+          "Inserting the order into the new database",
+          1
+        ]
+      ],
+      "explain": "Shadowing a side effect does it twice: two charges, two emails, duplicate rows. For writes, compare at another level (write to a scratch store, or compare the commands the new code *would* send) or migrate with dual writes and reconciliation instead."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the Scientist experiment: the legacy result is returned, the new one is only compared.",
+      "code": [
+        "var total = Scientist.Science<decimal>(\"vat-total\", e =>",
+        "{",
+        "    e.__1__(() => LegacyVat.Total(lines));",
+        "    e.__2__(() => NewVat.Total(lines.Select(VatAcl.ToLine)));",
+        "});"
+      ],
+      "blanks": [
+        "Use",
+        "Try"
+      ],
+      "bank": [
+        "Run",
+        "Return",
+        "Compare"
+      ],
+      "explain": "`Use` is the control (its value is returned, its exceptions propagate). `Try` is the candidate. `e.Compare(...)` customises equality and `Scientist.ResultPublisher` decides where mismatches go (logs, metrics)."
+    },
+    {
+      "type": "code",
+      "title": "A rollout router with a shadow run",
+      "prompt": [
+        "Write the router that moves pricing from the legacy engine to the new one:",
+        "",
+        "```csharp",
+        "public interface IPricing { decimal PriceFor(int customerId, string sku); }",
+        "public sealed class PricingRouter(IPricing legacy, IPricing modern, Func<int> percentToNew, bool shadow, Action<string> report) : IPricing",
+        "```",
+        "",
+        "- `bucket = customerId % 100`. If `bucket < percentToNew()`, answer with `modern` and compare nothing.",
+        "- Otherwise answer with `legacy`. When `shadow` is true, also ask `modern`: if the prices differ, report `mismatch customer 1234 sku KB-01: legacy 10.00 new 12.50`; if it throws, report `error customer 1234 sku KB-01: <message>`. The user always gets the legacy price.",
+        "- When `shadow` is false the legacy path must not call `modern` at all.",
+        "- Read `percentToNew()` on every call (it is the kill switch)."
+      ],
+      "starter": [
+        "public interface IPricing",
+        "{",
+        "    decimal PriceFor(int customerId, string sku);",
+        "}",
+        "",
+        "public sealed class PricingRouter(IPricing legacy, IPricing modern, Func<int> percentToNew, bool shadow, Action<string> report) : IPricing",
+        "{",
+        "    public decimal PriceFor(int customerId, string sku)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public interface IPricing",
+        "{",
+        "    decimal PriceFor(int customerId, string sku);",
+        "}",
+        "",
+        "public sealed class PricingRouter(IPricing legacy, IPricing modern, Func<int> percentToNew, bool shadow, Action<string> report) : IPricing",
+        "{",
+        "    public decimal PriceFor(int customerId, string sku)",
+        "    {",
+        "        var bucket = customerId % 100;",
+        "        if (bucket < percentToNew()) return modern.PriceFor(customerId, sku);",
+        "",
+        "        var old = legacy.PriceFor(customerId, sku);",
+        "        if (shadow)",
+        "        {",
+        "            try",
+        "            {",
+        "                var candidate = modern.PriceFor(customerId, sku);",
+        "                if (candidate != old) report($\"mismatch customer {customerId} sku {sku}: legacy {old} new {candidate}\");",
+        "            }",
+        "            catch (Exception e)",
+        "            {",
+        "                report($\"error customer {customerId} sku {sku}: {e.Message}\");",
+        "            }",
+        "        }",
+        "        return old;",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var dojoOld = new DojoPrice(10.00m);",
+        "var dojoNew = new DojoPrice(12.50m);",
+        "var dojoReports = new List<string>();",
+        "var dojoPercent = 0;",
+        "var dojoRouter = new PricingRouter(dojoOld, dojoNew, () => dojoPercent, true, dojoReports.Add);",
+        "Dojo.Eq(\"0%: customer 1234 gets the legacy price\", 10.00m, dojoRouter.PriceFor(1234, \"KB-01\"));",
+        "Dojo.Eq(\"shadow: the difference is reported\", \"mismatch customer 1234 sku KB-01: legacy 10.00 new 12.50\", dojoReports.LastOrDefault());",
+        "dojoPercent = 35;",
+        "Dojo.Eq(\"35%: customer 1234 (bucket 34) moves to the new code\", 12.50m, dojoRouter.PriceFor(1234, \"KB-01\"));",
+        "Dojo.Eq(\"... and nothing is compared for customers on the new path\", 1, dojoReports.Count);",
+        "dojoPercent = 34;",
+        "Dojo.Eq(\"34%: bucket 34 stays on legacy\", 10.00m, dojoRouter.PriceFor(1234, \"KB-01\"));",
+        "dojoPercent = 100;",
+        "Dojo.Eq(\"100%: everyone is on the new code\", 12.50m, dojoRouter.PriceFor(99, \"KB-01\"));",
+        "dojoPercent = 0;",
+        "Dojo.Eq(\"kill switch: back to 0% takes effect on the next call\", 10.00m, dojoRouter.PriceFor(99, \"KB-01\"));",
+        "var dojoCalls = dojoNew.Calls;",
+        "var dojoQuiet = new PricingRouter(dojoOld, dojoNew, () => 0, false, dojoReports.Add);",
+        "dojoQuiet.PriceFor(1, \"KB-01\");",
+        "Dojo.Eq(\"shadow off: the new code is not called at all\", dojoCalls, dojoNew.Calls);",
+        "var dojoErrors = new List<string>();",
+        "var dojoBroken = new PricingRouter(dojoOld, new DojoThrows(), () => 0, true, dojoErrors.Add);",
+        "Dojo.Eq(\"shadow: a crash in the new code still returns the legacy price\", 10.00m, dojoBroken.PriceFor(7, \"MS-02\"));",
+        "Dojo.Eq(\"... and is reported\", \"error customer 7 sku MS-02: price list not loaded\", dojoErrors.SingleOrDefault());",
+        "var dojoSameReports = new List<string>();",
+        "new PricingRouter(dojoOld, new DojoPrice(10.00m), () => 0, true, dojoSameReports.Add).PriceFor(5, \"KB-01\");",
+        "Dojo.Eq(\"equal prices report nothing\", 0, dojoSameReports.Count);",
+        "{{CODE}}",
+        "sealed class DojoPrice(decimal price) : IPricing",
+        "{",
+        "    public int Calls;",
+        "    public decimal PriceFor(int customerId, string sku) { Calls++; return price; }",
+        "}",
+        "sealed class DojoThrows : IPricing",
+        "{",
+        "    public decimal PriceFor(int customerId, string sku) => throw new InvalidOperationException(\"price list not loaded\");",
+        "}"
+      ],
+      "hints": [
+        "Start with `var bucket = customerId % 100; if (bucket < percentToNew()) return modern.PriceFor(customerId, sku);`.",
+        "Then `var old = legacy.PriceFor(...)`; only if `shadow`, call modern inside `try`/`catch` and compare.",
+        "The messages use the decimals as they print: `$\"mismatch customer {customerId} sku {sku}: legacy {old} new {candidate}\"`."
+      ],
+      "explain": "This is the core of every safe migration switch: a stable bucket, a percentage read at run time, and a comparison that can only report. In production the percentage comes from a feature flag and the report goes to structured logs and a dashboard you watch during the rollout."
+    }
+  ]
+}

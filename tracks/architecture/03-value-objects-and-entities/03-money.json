@@ -1,0 +1,233 @@
+{
+  "title": "Money, done right",
+  "summary": "The value object every business needs and most get wrong: currency, rounding and splitting an amount without losing a cent. Then prove it with tests that catch planted bugs.",
+  "minutes": 18,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why `decimal Price` is not enough",
+      "body": [
+        "A `decimal` has no currency. `price + shipping` happily adds euros to pounds, and nothing stops a negative price or 0.333333 of a cent. **Primitive obsession** (using `decimal`, `string`, `int` for domain concepts) moves those rules into every caller.",
+        "",
+        "A `Money` value object carries the amount *and* the currency, and owns the rules:",
+        "",
+        "- **Same currency only**: `Add` and `Subtract` refuse to mix currencies. Converting is a separate, explicit operation with a rate and a date.",
+        "- **Rounding at a defined point**, with a defined mode. Finance usually rounds half **away from zero** (0.125 to 0.13); .NET's `Math.Round` defaults to half **to even** (banker's rounding: 0.125 to 0.12).",
+        "- **`decimal`, never `double`**: `0.1 + 0.2` is not `0.3` in binary floating point.",
+        "",
+        "Some currencies do not have 2 decimals (JPY has 0, KWD has 3). A production `Money` asks a currency table for the minor units; this lesson uses 2 to stay small."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "What does this print?",
+      "code": [
+        "Console.WriteLine($\"{Math.Round(0.125m, 2)} {Math.Round(0.135m, 2)} {Math.Round(0.125m, 2, MidpointRounding.AwayFromZero)}\");"
+      ],
+      "answer": "0.12 0.14 0.13",
+      "explain": "The default `MidpointRounding.ToEven` rounds a half to the nearest even digit: 0.125 becomes 0.12, 0.135 becomes 0.14. It avoids bias over many sums, which is why it is the default, but invoices and tax rules usually say \"round half up\": pass the mode explicitly, every time."
+    },
+    {
+      "type": "learn",
+      "title": "Splitting without losing a cent",
+      "body": [
+        "Split 100.00 three ways. `100.00 / 3` is 33.333..., rounded 33.33, and three of those make 99.99: a cent has vanished. Over a million invoices that is real money and an audit finding.",
+        "",
+        "**Allocation** works in whole minor units (cents) and hands out the remainder one cent at a time:",
+        "",
+        "```csharp",
+        "static decimal[] Allocate(decimal amount, int parts)",
+        "{",
+        "    var cents = (long)(amount * 100);",
+        "    long share = cents / parts, remainder = cents % parts;",
+        "    return [.. Enumerable.Range(0, parts).Select(i => (share + (i < remainder ? 1 : 0)) / 100m)];",
+        "}",
+        "",
+        "Console.WriteLine(string.Join(\" + \", Allocate(100.00m, 3)));   // 33.34 + 33.33 + 33.33",
+        "```",
+        "",
+        "The parts always add up to the original, and differ by at most one cent. Allocation by **ratios** (split 70/30 between two cost centres) works the same way: compute each share in cents, then hand out what is left."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A rent of 1000.00 is split between 3 flatmates and each pays `Math.Round(1000.00m / 3, 2)`. What goes wrong?",
+      "options": [
+        "They pay 333.33 each, 999.99 in total: one cent short every month",
+        "Nothing: rounding is exact for decimals",
+        "They pay 333.34 each and overpay",
+        "`decimal` division throws for amounts that do not divide evenly"
+      ],
+      "answer": 0,
+      "explain": "Rounding each share separately loses (or invents) the remainder. Allocate in cents and give the leftover cents to the first parts."
+    },
+    {
+      "type": "match",
+      "prompt": "Match the Money rule to the bug it prevents.",
+      "pairs": [
+        ["`Add` refuses different currencies", "a basket total of 10 EUR + 5 GBP = 15 \"something\""],
+        ["round half away from zero, explicitly", "invoices that differ by a cent from the tax office's figure"],
+        ["allocate in cents with the remainder spread", "split bills whose parts do not add up"],
+        ["normalise the currency code to upper case", "`eur` and `EUR` amounts that are never equal"]
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the currency guard on `Add`.",
+      "code": [
+        "public Money Add(Money other)",
+        "{",
+        "    if (other.__1__ != Currency)",
+        "        throw new __2__($\"cannot add {other.Currency} to {Currency}\");",
+        "    return new Money(Amount + other.Amount, Currency);",
+        "}"
+      ],
+      "blanks": ["Currency", "InvalidOperationException"],
+      "bank": ["Amount", "ArgumentNullException", "FormatException"],
+      "explain": "Mixing currencies is a programming error in the caller, not bad input from a user: `InvalidOperationException` (or a dedicated `CurrencyMismatchException`) says so."
+    },
+    {
+      "type": "code",
+      "framework": "xunit",
+      "title": "Test the Money type",
+      "prompt": [
+        "Here is the team's `Money`. Write `public class MoneyTests` with xUnit tests that pin down its rules. Your tests must pass on this code, and at least one must fail on each of five planted bugs.",
+        "",
+        "```csharp",
+        "public sealed record Money",
+        "{",
+        "    public decimal Amount { get; }",
+        "    public string Currency { get; }",
+        "",
+        "    public Money(decimal amount, string currency)",
+        "    {",
+        "        if (string.IsNullOrWhiteSpace(currency) || currency.Trim().Length != 3)",
+        "            throw new ArgumentException(\"currency must be a 3-letter ISO 4217 code\", nameof(currency));",
+        "        Currency = currency.Trim().ToUpperInvariant();",
+        "        Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);",
+        "    }",
+        "",
+        "    public Money Add(Money other) { SameCurrency(other); return new(Amount + other.Amount, Currency); }",
+        "    public Money Subtract(Money other) { SameCurrency(other); return new(Amount - other.Amount, Currency); }",
+        "",
+        "    // Splits a non-negative amount into parts that add up exactly; the first parts get the extra cents.",
+        "    public IReadOnlyList<Money> Allocate(int parts)",
+        "    {",
+        "        if (parts <= 0) throw new ArgumentOutOfRangeException(nameof(parts));",
+        "        var cents = (long)(Amount * 100);",
+        "        long share = cents / parts, remainder = cents % parts;",
+        "        return [.. Enumerable.Range(0, parts).Select(i => new Money((share + (i < remainder ? 1 : 0)) / 100m, Currency))];",
+        "    }",
+        "",
+        "    void SameCurrency(Money other)",
+        "    {",
+        "        if (other.Currency != Currency)",
+        "            throw new InvalidOperationException($\"cannot combine {Currency} and {other.Currency}\");",
+        "    }",
+        "}",
+        "```",
+        "",
+        "Think about: mixing currencies, rounding a half cent, the remainder when splitting, which parts get it, and equality of `\"eur\"` with `\"EUR\"`. Note: C# attributes cannot hold `decimal` values, so `[InlineData(0.125)]` passes a `double`; convert with `(decimal)` or use `[Fact]`s."
+      ],
+      "xunit": {
+        "file": "Money.cs",
+        "minTests": 5,
+        "target": [
+          "public sealed record Money",
+          "{",
+          "    public decimal Amount { get; }",
+          "    public string Currency { get; }",
+          "",
+          "    public Money(decimal amount, string currency)",
+          "    {",
+          "        if (string.IsNullOrWhiteSpace(currency) || currency.Trim().Length != 3)",
+          "            throw new ArgumentException(\"currency must be a 3-letter ISO 4217 code\", nameof(currency));",
+          "        Currency = currency.Trim().ToUpperInvariant();",
+          "        Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);",
+          "    }",
+          "",
+          "    public Money Add(Money other) { SameCurrency(other); return new(Amount + other.Amount, Currency); }",
+          "    public Money Subtract(Money other) { SameCurrency(other); return new(Amount - other.Amount, Currency); }",
+          "",
+          "    // Splits a non-negative amount into parts that add up exactly; the first parts get the extra cents.",
+          "    public IReadOnlyList<Money> Allocate(int parts)",
+          "    {",
+          "        if (parts <= 0) throw new ArgumentOutOfRangeException(nameof(parts));",
+          "        var cents = (long)(Amount * 100);",
+          "        long share = cents / parts, remainder = cents % parts;",
+          "        return [.. Enumerable.Range(0, parts).Select(i => new Money((share + (i < remainder ? 1 : 0)) / 100m, Currency))];",
+          "    }",
+          "",
+          "    void SameCurrency(Money other)",
+          "    {",
+          "        if (other.Currency != Currency)",
+          "            throw new InvalidOperationException($\"cannot combine {Currency} and {other.Currency}\");",
+          "    }",
+          "}"
+        ],
+        "mutants": [
+          { "name": "Add no longer checks the currency", "replace": [["public Money Add(Money other) { SameCurrency(other); return", "public Money Add(Money other) { return"]], "hint": "Add 10 EUR to 5 GBP and expect an `InvalidOperationException`." },
+          { "name": "rounding switched to banker's rounding", "replace": [["MidpointRounding.AwayFromZero", "MidpointRounding.ToEven"]], "hint": "Build `new Money(0.125m, \"EUR\")`: the amount should be 0.13." },
+          { "name": "allocation drops the remainder", "replace": [["(share + (i < remainder ? 1 : 0))", "(share + 0)"]], "hint": "Allocate 100.00 in 3 parts and check that the parts add up to 100.00." },
+          { "name": "the extra cents go to the last parts", "replace": [["i < remainder ? 1 : 0", "i >= parts - remainder ? 1 : 0"]], "hint": "The first part of 100.00 / 3 should be 33.34." },
+          { "name": "the currency is not normalised", "replace": [["Currency = currency.Trim().ToUpperInvariant();", "Currency = currency.Trim();"]], "hint": "`new Money(5, \"eur\")` should equal `new Money(5, \"EUR\")`." }
+        ]
+      },
+      "starter": [
+        "public class MoneyTests",
+        "{",
+        "    [Fact]",
+        "    public void Adds_amounts_in_the_same_currency()",
+        "    {",
+        "        var sum = new Money(10.00m, \"EUR\").Add(new Money(2.50m, \"EUR\"));",
+        "        Assert.Equal(new Money(12.50m, \"EUR\"), sum);",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public class MoneyTests",
+        "{",
+        "    [Fact]",
+        "    public void Adds_amounts_in_the_same_currency()",
+        "    {",
+        "        var sum = new Money(10.00m, \"EUR\").Add(new Money(2.50m, \"EUR\"));",
+        "        Assert.Equal(new Money(12.50m, \"EUR\"), sum);",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public void Refuses_to_add_different_currencies() =>",
+        "        Assert.Throws<InvalidOperationException>(() => new Money(10m, \"EUR\").Add(new Money(5m, \"GBP\")));",
+        "",
+        "    [Theory]",
+        "    [InlineData(0.125, 0.13)]",
+        "    [InlineData(0.135, 0.14)]",
+        "    [InlineData(2.5, 2.5)]",
+        "    public void Rounds_half_away_from_zero(double raw, double expected) =>",
+        "        Assert.Equal((decimal)expected, new Money((decimal)raw, \"EUR\").Amount);",
+        "",
+        "    [Fact]",
+        "    public void Allocation_adds_up_and_gives_the_extra_cent_to_the_first_part()",
+        "    {",
+        "        var parts = new Money(100.00m, \"EUR\").Allocate(3);",
+        "        Assert.Equal([33.34m, 33.33m, 33.33m], parts.Select(p => p.Amount));",
+        "        Assert.Equal(100.00m, parts.Sum(p => p.Amount));",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public void Currency_codes_are_normalised() =>",
+        "        Assert.Equal(new Money(5m, \"EUR\"), new Money(5m, \" eur \"));",
+        "",
+        "    [Fact]",
+        "    public void Refuses_a_currency_that_is_not_three_letters() =>",
+        "        Assert.Throws<ArgumentException>(() => new Money(1m, \"EURO\"));",
+        "}"
+      ],
+      "hints": [
+        "One test per rule: currency mismatch, rounding, allocation sum, allocation order, normalisation.",
+        "`Assert.Throws<InvalidOperationException>(() => a.Add(b))` for the mismatch.",
+        "For allocation, assert the exact parts: `Assert.Equal([33.34m, 33.33m, 33.33m], parts.Select(p => p.Amount));`."
+      ],
+      "explain": "Each planted bug is one a real team has shipped. A test suite that only checks `10 + 2.50` passes on all of them; tests aimed at the boundaries (a half cent, a remainder, a lower-case code) are what make `Money` trustworthy."
+    }
+  ]
+}
