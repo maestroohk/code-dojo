@@ -1,0 +1,405 @@
+{
+  "title": "Presence, oneof, maps and well-known types",
+  "summary": "When \"not set\" and \"zero\" must differ (optional, wrappers), one-of-several fields, maps, enums done right, Timestamp and Duration in C#, and protoc --decode_raw on a payload from production.",
+  "minutes": 22,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Zero or not set?",
+      "body": [
+        "In proto3 a plain scalar field has **no presence**: `int32 discount_percent = 7;` set to 0 is not written, and the",
+        "reader cannot tell \"0 %\" from \"nobody said\". Often that is fine. When it is not, mark the field `optional`:",
+        "",
+        "```protobuf",
+        "optional int32 discount_percent = 7;   // written even when 0; C# gets HasDiscountPercent and ClearDiscountPercent()",
+        "```",
+        "",
+        "```csharp fragment",
+        "if (payment.HasDiscountPercent) Apply(payment.DiscountPercent);   // 0 is now a real, explicit value",
+        "```",
+        "",
+        "- **Message-typed fields always have presence**: they are `null` in C# until set.",
+        "- The older way is a **wrapper** from `google/protobuf/wrappers.proto` (`google.protobuf.Int32Value`): a message",
+        "  holding one value. The C# generator maps it to `int?`. You will see wrappers in older schemas; prefer `optional`",
+        "  in new ones.",
+        "- `repeated` and `map` fields have no presence: empty and missing are the same."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A price update has `int64 sale_price_cents = 4;`. The business wants \"no sale price\" and \"free (0)\" to be different. Smallest correct change?",
+      "options": [
+        "`optional int64 sale_price_cents = 4;`: the field gets presence (`HasSalePriceCents`), and existing bytes stay compatible",
+        "Use -1 to mean \"no sale price\"",
+        "Change the type to `string` and send \"none\"",
+        "Add a new field number for free items"
+      ],
+      "answer": 0,
+      "explain": "Adding `optional` to an existing proto3 scalar is wire compatible: the bytes are the same, only presence tracking changes. Magic values like -1 leak into every client and eventually into a report as a negative price."
+    },
+    {
+      "type": "learn",
+      "title": "See it: optional writes the zero",
+      "body": [
+        "Both fields below hold 0. Look at the bytes: only the `optional` one is on the wire. Then delete `discountPercent`",
+        "from the JSON: now the reader sees it as not set, which it can tell apart from 0."
+      ],
+      "rpcviz": {
+        "kind": "wire",
+        "type": "Payment",
+        "proto": [
+          "syntax = \"proto3\";",
+          "message Payment {",
+          "  string id = 1;",
+          "  int32 fee_cents = 2;",
+          "  optional int32 discount_percent = 7;",
+          "}"
+        ],
+        "json": {
+          "id": "pay-1",
+          "feeCents": 0,
+          "discountPercent": 0
+        }
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "Can the reader tell \"set to the default\" from \"not set\"?",
+      "buckets": [
+        "Has presence",
+        "No presence"
+      ],
+      "items": [
+        [
+          "`optional int32 discount_percent = 7;`",
+          0
+        ],
+        [
+          "`int32 fee_cents = 2;`",
+          1
+        ],
+        [
+          "`Card card = 4;` (a message)",
+          0
+        ],
+        [
+          "`repeated string tags = 9;`",
+          1
+        ],
+        [
+          "`google.protobuf.Int32Value limit = 10;`",
+          0
+        ],
+        [
+          "`string note = 11;`",
+          1
+        ],
+        [
+          "a member of a `oneof`",
+          0
+        ],
+        [
+          "`map<string, string> labels = 6;`",
+          1
+        ]
+      ],
+      "explain": "Messages, `optional` scalars, wrappers and oneof members track presence. Plain proto3 scalars, repeated fields and maps do not: their default and \"missing\" look the same on the wire."
+    },
+    {
+      "type": "learn",
+      "title": "oneof, maps and enums",
+      "body": [
+        "```protobuf",
+        "message Payment {",
+        "  oneof method {                 // at most one of these is set; setting one clears the others",
+        "    Card card = 4;",
+        "    BankTransfer bank_transfer = 5;",
+        "  }",
+        "  map<string, string> labels = 6;  // key: any integer or string type; value: anything but another map",
+        "}",
+        "",
+        "enum PaymentState {",
+        "  PAYMENT_STATE_UNSPECIFIED = 0;  // the first value must be 0: it is the default, so it must mean \"unknown\"",
+        "  PAYMENT_STATE_AUTHORIZED = 1;   // prefix values with the enum name: enum values share one scope per package",
+        "  PAYMENT_STATE_CAPTURED = 2;",
+        "}",
+        "```",
+        "",
+        "In C# a oneof becomes a `MethodCase` property and an enum `Payment.MethodOneofCase`:",
+        "",
+        "```csharp fragment",
+        "var text = payment.MethodCase switch",
+        "{",
+        "    Payment.MethodOneofCase.Card => $\"card {payment.Card.Network} ending {payment.Card.Last4}\",",
+        "    Payment.MethodOneofCase.BankTransfer => \"bank transfer\",",
+        "    _ => \"no payment method\",                  // MethodOneofCase.None",
+        "};",
+        "foreach (var (key, value) in payment.Labels) { }  // a MapField<string, string>",
+        "```",
+        "",
+        "The C# generator strips the enum-name prefix: `PAYMENT_STATE_CAPTURED` is `PaymentState.Captured`."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each well-known type to what it is for and its C# helper.",
+      "pairs": [
+        [
+          "`google.protobuf.Timestamp`",
+          "a point in time (UTC): `Timestamp.FromDateTime(utc)`, `.ToDateTime()`"
+        ],
+        [
+          "`google.protobuf.Duration`",
+          "a length of time: `Duration.FromTimeSpan(t)`, `.ToTimeSpan()`"
+        ],
+        [
+          "`google.protobuf.Empty`",
+          "no request or no reply: `rpc Ping(Empty) returns (Empty)`"
+        ],
+        [
+          "`google.protobuf.Int32Value`",
+          "a nullable int (wrapper), `int?` in C#"
+        ],
+        [
+          "`google.protobuf.FieldMask`",
+          "which fields an update touches: `paths: [\"name\", \"price_cents\"]`"
+        ]
+      ],
+      "explain": "Well-known types ship with protoc and Google.Protobuf (`using Google.Protobuf.WellKnownTypes;`). `Timestamp.FromDateTime` throws for a `DateTime` whose Kind is not Utc: convert first. Their JSON forms are special too: a Timestamp is `\"2026-11-30T09:15:00Z\"`, a Duration `\"1.5s\"`."
+    },
+    {
+      "type": "code",
+      "framework": "grpc",
+      "title": "Describe a payment",
+      "prompt": [
+        "Write `string Describe(Payment p)` for the payments schema (compiled for you by protoc):",
+        "",
+        "```protobuf",
+        "message Payment {",
+        "  string id = 1;",
+        "  int64 amount_cents = 2;",
+        "  string currency = 3;",
+        "  oneof method { Card card = 4; BankTransfer bank_transfer = 5; }",
+        "  map<string, string> labels = 6;",
+        "  optional int32 discount_percent = 7;",
+        "  google.protobuf.Timestamp created_at = 8;",
+        "}",
+        "message Card { string last4 = 1; string network = 2; }",
+        "message BankTransfer { string iban_last4 = 1; }",
+        "```",
+        "",
+        "The result is these parts joined with `\" | \"`:",
+        "",
+        "1. `pay-7781 129.00 EUR` (id, amount in units with two decimals, currency);",
+        "2. the method: `card visa *4242`, `transfer *0019`, or `no method`;",
+        "3. `discount 0%` when the discount is **set** (even to 0), `no discount` when it is not;",
+        "4. only if there are labels: `channel=web, region=eu` (sorted by key, `key=value`, joined with `\", \"`);",
+        "5. `created 2026-11-30T09:15:00Z` (UTC, `yyyy-MM-ddTHH:mm:ssZ`), or `created ?` when missing.",
+        "",
+        "Example: `pay-7781 129.00 EUR | card visa *4242 | discount 0% | channel=web | created 2026-11-30T09:15:00Z`"
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.payments.v1;",
+        "import \"google/protobuf/timestamp.proto\";",
+        "option csharp_namespace = \"Shop.Payments.V1\";",
+        "",
+        "message Payment {",
+        "  string id = 1;",
+        "  int64 amount_cents = 2;",
+        "  string currency = 3;",
+        "  oneof method {",
+        "    Card card = 4;",
+        "    BankTransfer bank_transfer = 5;",
+        "  }",
+        "  map<string, string> labels = 6;",
+        "  optional int32 discount_percent = 7;",
+        "  google.protobuf.Timestamp created_at = 8;",
+        "}",
+        "message Card { string last4 = 1; string network = 2; }",
+        "message BankTransfer { string iban_last4 = 1; }"
+      ],
+      "starter": [
+        "using Shop.Payments.V1;",
+        "",
+        "string Describe(Payment p)",
+        "{",
+        "    return \"\";",
+        "}"
+      ],
+      "solution": [
+        "using Shop.Payments.V1;",
+        "",
+        "string Describe(Payment p)",
+        "{",
+        "    var parts = new List<string> { $\"{p.Id} {p.AmountCents / 100m:F2} {p.Currency}\" };",
+        "    parts.Add(p.MethodCase switch",
+        "    {",
+        "        Payment.MethodOneofCase.Card => $\"card {p.Card.Network} *{p.Card.Last4}\",",
+        "        Payment.MethodOneofCase.BankTransfer => $\"transfer *{p.BankTransfer.IbanLast4}\",",
+        "        _ => \"no method\",",
+        "    });",
+        "    parts.Add(p.HasDiscountPercent ? $\"discount {p.DiscountPercent}%\" : \"no discount\");",
+        "    if (p.Labels.Count > 0)",
+        "        parts.Add(string.Join(\", \", p.Labels.OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => $\"{l.Key}={l.Value}\")));",
+        "    parts.Add(p.CreatedAt is null ? \"created ?\" : $\"created {p.CreatedAt.ToDateTime():yyyy-MM-ddTHH:mm:ss}Z\");",
+        "    return string.Join(\" | \", parts);",
+        "}"
+      ],
+      "hints": [
+        "`p.MethodCase` tells you which oneof member is set; `p.HasDiscountPercent` exists because the field is `optional`.",
+        "`p.Labels.OrderBy(l => l.Key, StringComparer.Ordinal)` sorts the map; `p.CreatedAt is null` checks the Timestamp."
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoCard = new Payment { Id = \"pay-7781\", AmountCents = 12900, Currency = \"EUR\",",
+        "    Card = new Card { Last4 = \"4242\", Network = \"visa\" }, DiscountPercent = 0,",
+        "    CreatedAt = Google.Protobuf.WellKnownTypes.Timestamp.FromDateTime(new DateTime(2026, 11, 30, 9, 15, 0, DateTimeKind.Utc)) };",
+        "dojoCard.Labels.Add(\"region\", \"eu\");",
+        "dojoCard.Labels.Add(\"channel\", \"web\");",
+        "Dojo.Eq(\"a card payment with a 0% discount and two labels\", \"pay-7781 129.00 EUR | card visa *4242 | discount 0% | channel=web, region=eu | created 2026-11-30T09:15:00Z\", Describe(dojoCard));",
+        "var dojoBank = new Payment { Id = \"pay-7782\", AmountCents = 4500, Currency = \"EUR\", BankTransfer = new BankTransfer { IbanLast4 = \"0019\" } };",
+        "Dojo.Eq(\"a bank transfer without discount, labels or date\", \"pay-7782 45.00 EUR | transfer *0019 | no discount | created ?\", Describe(dojoBank));",
+        "var dojoSwitched = new Payment { Id = \"pay-7783\", AmountCents = 100, Currency = \"GBP\", Card = new Card { Last4 = \"1111\", Network = \"amex\" } };",
+        "dojoSwitched.BankTransfer = new BankTransfer { IbanLast4 = \"7000\" };",
+        "Dojo.Eq(\"setting another oneof member replaces the card\", \"pay-7783 1.00 GBP | transfer *7000 | no discount | created ?\", Describe(dojoSwitched));",
+        "var dojoParsed = Payment.Parser.ParseFrom(dojoCard.ToByteArray());",
+        "Dojo.Eq(\"after a round trip through bytes, the 0% discount is still set\", Describe(dojoCard), Describe(dojoParsed));"
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: protoc and buf for payloads",
+      "body": "When a payload is \"corrupt\" or \"missing a field\", decode it yourself before you believe anybody, including the code.",
+      "toolkit": [
+        {
+          "cmd": "protoc --decode_raw < payload.bin",
+          "what": "Decode any protobuf bytes without the schema: field numbers, wire types and values.",
+          "flags": [
+            [
+              "--decode_raw",
+              "no schema needed; nested messages are guessed from LEN fields"
+            ]
+          ],
+          "example": "base64 -d <<< \"$BODY\" | protoc --decode_raw",
+          "when": "you have bytes from a queue, a log or a capture and do not know (or trust) the schema"
+        },
+        {
+          "cmd": "protoc -I proto --decode shop.v1.Order shop/v1/orders.proto < payload.bin",
+          "what": "Decode with the schema: field names, enum names, nested types.",
+          "flags": [
+            [
+              "-I",
+              "an import root (repeatable); file paths are relative to it"
+            ],
+            [
+              "--decode TYPE",
+              "the fully qualified message type"
+            ]
+          ],
+          "example": "protoc -I proto --decode shop.payments.v1.Payment shop/payments/v1/payments.proto < dlq/pay-7781.bin",
+          "when": "you know the type and want readable output"
+        },
+        {
+          "cmd": "protoc -I proto --encode shop.v1.Order shop/v1/orders.proto < order.txt > order.bin",
+          "what": "The reverse: text format in, binary out. Handy to craft a test payload or replay a message.",
+          "flags": [
+            [
+              "--encode TYPE",
+              "reads protobuf text format from stdin"
+            ]
+          ],
+          "example": "echo 'id: 1042 customer_id: \"c-77\"' | protoc -I proto --encode shop.v1.Order shop/v1/orders.proto | xxd",
+          "when": "reproducing a consumer bug with an exact payload"
+        },
+        {
+          "cmd": "buf build -o image.binpb",
+          "what": "Compile every .proto in a buf module into one descriptor set (what reflection serves and `buf breaking` compares).",
+          "flags": [
+            [
+              "-o",
+              "output file; `.binpb` binary, `.json` for JSON"
+            ],
+            [
+              "--path",
+              "only some files"
+            ]
+          ],
+          "example": "buf build -o -#format=json | jq '.file[].name'",
+          "when": "checking that the whole schema compiles before you push"
+        }
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Decode a captured payload with its schema. The schema root is `~/proto`.",
+      "code": [
+        "protoc __1__ ~/proto __2__ shop.payments.v1.Payment shop/payments/v1/payments.proto __3__ ~/dlq/pay-7781.bin"
+      ],
+      "blanks": [
+        "-I",
+        "--decode",
+        "<"
+      ],
+      "bank": [
+        "--proto",
+        "--decode_raw",
+        ">",
+        "--type"
+      ],
+      "explain": "protoc reads the payload on stdin. With `--decode_raw` you would leave out the type and the file."
+    },
+    {
+      "type": "terminal",
+      "image": "rpc",
+      "title": "Read the payloads in the dead-letter queue",
+      "prompt": [
+        "Three payments ended up in the dead-letter queue; their bodies are in `~/dlq/*.bin` and the schema is",
+        "`~/proto/shop/payments/v1/payments.proto`. Use **protoc** to find out what is in them:",
+        "",
+        "1. Decode `~/dlq/pay-7790.bin` **without** the schema into `~/answers/raw-7790.txt`.",
+        "2. Decode `~/dlq/pay-7781.bin` **with** the schema (type `shop.payments.v1.Payment`, import root `~/proto`) into",
+        "   `~/answers/pay-7781.txt`.",
+        "3. `pay-7790` carries a field this schema does not have. Write its **field number** (just the number) into",
+        "   `~/answers/unknown-field.txt`.",
+        "",
+        "Look at the decoded `pay-7781` too: why is `discount_percent: 0` printed at all?"
+      ],
+      "setup": [
+        "payments.sh"
+      ],
+      "checks": [
+        {
+          "name": "raw-7790.txt is protoc's raw decoding",
+          "cmd": "diff -q /opt/dojo/state/raw-7790.txt ~/answers/raw-7790.txt",
+          "fail": "Run `protoc --decode_raw < ~/dlq/pay-7790.bin > ~/answers/raw-7790.txt`."
+        },
+        {
+          "name": "pay-7781.txt is decoded with the schema",
+          "cmd": "diff -q /opt/dojo/state/decoded-7781.txt ~/answers/pay-7781.txt",
+          "fail": "From `~/proto`: `protoc -I . --decode shop.payments.v1.Payment shop/payments/v1/payments.proto < ~/dlq/pay-7781.bin`."
+        },
+        {
+          "name": "the unknown field is 9",
+          "cmd": "tr -d ' \\n' < ~/answers/unknown-field.txt",
+          "expectOutput": "9",
+          "fail": "Compare the field numbers in the raw output with the numbers in payments.proto. Which one is not in the schema?"
+        }
+      ],
+      "hints": [
+        "`protoc --decode_raw` reads the bytes on stdin: `protoc --decode_raw < ~/dlq/pay-7790.bin`.",
+        "With the schema: `cd ~/proto && protoc -I . --decode shop.payments.v1.Payment shop/payments/v1/payments.proto < ~/dlq/pay-7781.bin > ~/answers/pay-7781.txt`.",
+        "The raw output of pay-7790 has a `9: \"refunds\"` line; payments.proto stops at 8."
+      ],
+      "solution": [
+        "protoc --decode_raw < ~/dlq/pay-7790.bin > ~/answers/raw-7790.txt",
+        "cd ~/proto",
+        "protoc -I . --decode shop.payments.v1.Payment shop/payments/v1/payments.proto < ~/dlq/pay-7781.bin > ~/answers/pay-7781.txt",
+        "cat ~/answers/pay-7781.txt",
+        "echo 9 > ~/answers/unknown-field.txt"
+      ],
+      "explain": "`discount_percent` is `optional`, so a 0 that was set is written and decoded. Field 9 came from a newer producer: a parser built from this schema skips it by its wire type and keeps it as an unknown field, which is exactly what makes adding fields safe. The next module is about those rules."
+    }
+  ]
+}

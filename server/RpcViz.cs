@@ -206,7 +206,7 @@ public static class RpcViz
                 if (value.ValueKind != JsonValueKind.Array) throw new InvalidOperationException($"{fpath}: a repeated field is a JSON array");
                 var items = value.EnumerateArray().ToList();
                 if (items.Count == 0) continue;
-                if (f.IsPacked)
+                if (f.IsPacked && WireOf(f) != 2)
                 {
                     using var pm = new MemoryStream();
                     var pc = new CodedOutputStream(pm, leaveOpen: true);
@@ -352,7 +352,7 @@ public static class RpcViz
                     }
                     else if (f is { FieldType: FieldType.String })
                         segs.Add(new Seg(start, end, "string", number, name, fpath, wire, depth, JsonSerializer.Serialize(Encoding.UTF8.GetString(data, start, len)), "UTF-8 bytes", unknown));
-                    else if (f is { IsPacked: true })
+                    else if (f is { IsPacked: true, FieldType: not (FieldType.Bytes or FieldType.String or FieldType.Message) })
                     {
                         segs.Add(new Seg(start, end, "packed", number, name, fpath, wire, depth, "packed repeated " + f.FieldType.ToString().ToLowerInvariant(), "one length prefix, then the values back to back with no tags", unknown));
                         var p = start; var i = 0;

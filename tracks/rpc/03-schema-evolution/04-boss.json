@@ -1,0 +1,256 @@
+{
+  "title": "Boss: the pull request that would have broken the app",
+  "summary": "A red CI run on a schema pull request, then the migration done properly: expand, dual-write, read both.",
+  "minutes": 40,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The red build",
+      "body": [
+        "The mobile app (v4.2, still installed on most phones) uses catalog API **v1.4**. Pull request #318 on branch",
+        "`checkout-v2` looks like tidying plus one feature. CI says otherwise (this is buf 1.75's real output):",
+        "",
+        "```text",
+        "$ buf build",
+        "proto/shop/catalog/v1/catalog.proto:27:21:use of reserved field number `6`",
+        "",
+        "$ buf breaking --against '.git#branch=main'          # once the number is fixed",
+        "proto/shop/catalog/v1/catalog.proto:18:27:Enum value \"2\" on enum \"Availability\" changed name from",
+        "  \"AVAILABILITY_OUT_OF_STOCK\" to \"AVAILABILITY_SOLD_OUT\".",
+        "proto/shop/catalog/v1/catalog.proto:29:3:Field \"5\" with name \"labels\" on message \"Product\" changed option",
+        "  \"json_name\" from \"tags\" to \"labels\".",
+        "proto/shop/catalog/v1/catalog.proto:29:19:Field \"5\" on message \"Product\" changed name from \"tags\" to \"labels\".",
+        "proto/shop/catalog/v1/catalog.proto:43:3:Field \"2\" with name \"page_size\" on message \"ListProductsRequest\"",
+        "  changed type from \"int32\" to \"int64\".",
+        "```",
+        "",
+        "Each line is a real outage for somebody: number 6 was `weight_grams` (old apps would read the currency's bytes as",
+        "a weight), the app's JSON cache keys on `tags` and on the enum *names*, and an int64 is a string in JSON while an",
+        "int32 is a number. Fix the pull request, then do the price migration the way it should have been done."
+      ]
+    },
+    {
+      "type": "terminal",
+      "image": "rpc",
+      "title": "Get pull request #318 green",
+      "prompt": [
+        "In `~/catalog` (branch `checkout-v2`), make the pull request pass CI **and** keep its one real feature:",
+        "",
+        "- `Product` gets `string currency` on a **new** field number (6 is reserved: why?);",
+        "- every other change in the pull request is reverted: the enum value name, the `tags` field name and the `page_size` type;",
+        "- `buf build`, `buf lint` and `buf breaking --against '.git#branch=main'` all pass; `buf.yaml` is untouched;",
+        "- commit.",
+        "",
+        "`git diff main -- proto` shows what the pull request changed."
+      ],
+      "setup": [
+        "bash \"$DOJO_FILES/buf.sh\" boss"
+      ],
+      "checks": [
+        {
+          "name": "buf build passes",
+          "cmd": "cd ~/catalog && buf build",
+          "fail": "The schema does not compile. `buf build` says why."
+        },
+        {
+          "name": "buf breaking against main passes",
+          "cmd": "cd ~/catalog && buf breaking --against '.git#branch=main'",
+          "fail": "`buf breaking --against '.git#branch=main'` still reports changes."
+        },
+        {
+          "name": "buf lint passes",
+          "cmd": "cd ~/catalog && buf lint"
+        },
+        {
+          "name": "buf.yaml is unchanged",
+          "cmd": "sha256sum ~/catalog/buf.yaml | cut -d' ' -f1 | diff -q - /opt/dojo/state/buf-yaml.sha",
+          "fail": "Fix the schema, not the configuration."
+        },
+        {
+          "name": "Product has a string currency on a new number",
+          "cmd": "cd ~/catalog && buf build -o -#format=json | jq -r '.file[] | select(.name == \"shop/catalog/v1/catalog.proto\") | .messageType[] | select(.name == \"Product\") | .field[] | select(.name == \"currency\") | \"\\(.type) \\(.number > 7)\"'",
+          "expectOutput": "TYPE_STRING true",
+          "fail": "Add `string currency = 8;` (or any unused number above 7) to Product."
+        },
+        {
+          "name": "committed",
+          "cmd": "cd ~/catalog && test -z \"$(git status --porcelain)\"",
+          "fail": "Commit your fix."
+        }
+      ],
+      "hints": [
+        "`git diff main -- proto` lists the four changes. Only `currency` should stay, on number 8.",
+        "Revert the three renames with sed: `AVAILABILITY_SOLD_OUT` back to `AVAILABILITY_OUT_OF_STOCK`, `labels` back to `tags`, `int64 page_size` back to `int32 page_size`.",
+        "`sed -i 's/string currency = 6;/string currency = 8;/; s/AVAILABILITY_SOLD_OUT/AVAILABILITY_OUT_OF_STOCK/; s/repeated string labels = 5;/repeated string tags = 5;/; s/int64 page_size = 2;/int32 page_size = 2;/' proto/shop/catalog/v1/catalog.proto`"
+      ],
+      "solution": [
+        "cd ~/catalog",
+        "git diff main -- proto",
+        "sed -i 's/string currency = 6;/string currency = 8;/; s/AVAILABILITY_SOLD_OUT/AVAILABILITY_OUT_OF_STOCK/; s/repeated string labels = 5;/repeated string tags = 5;/; s/int64 page_size = 2;/int32 page_size = 2;/' proto/shop/catalog/v1/catalog.proto",
+        "buf build && buf lint && buf breaking --against '.git#branch=main'",
+        "git commit -qam \"Add Product.currency (8); revert breaking renames\""
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "grpc",
+      "title": "Expand: write the old and the new field",
+      "prompt": [
+        "Prices move from `int64 total_cents` (always euros) to a `Money total` with a currency. Old apps only read",
+        "`total_cents`, so for a while the server must write **both** (\"expand\"). The v2 schema, compiled for you:",
+        "",
+        "```protobuf",
+        "message Money { string currency_code = 1; int64 units = 2; int32 nanos = 3; }   // like google.type.Money",
+        "message Order {",
+        "  int64 id = 1;",
+        "  int64 total_cents = 2 [deprecated = true];   // old apps read this: euros only",
+        "  string channel = 3;",
+        "  Money total = 8;",
+        "}",
+        "```",
+        "",
+        "Write `Order ToWire(long id, decimal amount, string currency)`:",
+        "",
+        "- always set `total`: `units` is the whole part, `nanos` the fraction in billionths (12.34 → units 12, nanos",
+        "  340000000);",
+        "- set `total_cents` too, but **only for EUR** (an old app would show 129.00 USD as 129.00 €). For other",
+        "  currencies leave it unset."
+      ],
+      "proto": {
+        "orders_v2.proto": [
+          "syntax = \"proto3\";",
+          "package shop.v2;",
+          "option csharp_namespace = \"Shop.V2\";",
+          "message Money { string currency_code = 1; int64 units = 2; int32 nanos = 3; }",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2 [deprecated = true];",
+          "  string channel = 3;",
+          "  Money total = 8;",
+          "}"
+        ],
+        "orders_v1.proto": [
+          "syntax = \"proto3\";",
+          "package shop.v1;",
+          "option csharp_namespace = \"Shop.V1\";",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2;",
+          "  string source = 3;",
+          "}"
+        ]
+      },
+      "starter": [
+        "using Shop.V2;",
+        "",
+        "Order ToWire(long id, decimal amount, string currency)",
+        "{",
+        "    return new Order { Id = id };",
+        "}"
+      ],
+      "solution": [
+        "using Shop.V2;",
+        "",
+        "Order ToWire(long id, decimal amount, string currency)",
+        "{",
+        "    var units = (long)decimal.Truncate(amount);",
+        "    var nanos = (int)((amount - units) * 1_000_000_000m);",
+        "    var order = new Order { Id = id, Total = new Money { CurrencyCode = currency, Units = units, Nanos = nanos } };",
+        "#pragma warning disable CS0612 // TotalCents is [deprecated]: we write it on purpose, for old apps",
+        "    if (currency == \"EUR\") order.TotalCents = (long)(amount * 100m);",
+        "#pragma warning restore CS0612",
+        "    return order;",
+        "}"
+      ],
+      "hints": [
+        "`(long)decimal.Truncate(amount)` is the units; `(int)((amount - units) * 1_000_000_000m)` the nanos.",
+        "Only when `currency == \"EUR\"`: `order.TotalCents = (long)(amount * 100m);`. The compiler warns because the field is deprecated; that warning is the point of `[deprecated = true]`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoEur = ToWire(1042, 129.99m, \"EUR\");",
+        "Dojo.Eq(\"total.units\", 129L, dojoEur.Total?.Units ?? -1);",
+        "Dojo.Eq(\"total.nanos\", 990000000, dojoEur.Total?.Nanos ?? -1);",
+        "Dojo.Eq(\"total.currency_code\", \"EUR\", dojoEur.Total?.CurrencyCode);",
+        "var dojoOld = Shop.V1.Order.Parser.ParseFrom(dojoEur.ToByteArray());",
+        "Dojo.Eq(\"an old app reading the bytes sees total_cents = 12999\", 12999L, dojoOld.TotalCents);",
+        "var dojoUsd = ToWire(1043, 12.34m, \"USD\");",
+        "Dojo.Eq(\"USD: total is set\", 340000000, dojoUsd.Total?.Nanos ?? -1);",
+        "Dojo.Eq(\"USD: an old app sees no euro price\", 0L, Shop.V1.Order.Parser.ParseFrom(dojoUsd.ToByteArray()).TotalCents);"
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "grpc",
+      "title": "Read both: old producers keep sending total_cents",
+      "prompt": [
+        "The other side of the migration: the invoicing consumer receives orders from new producers (with `total`) and from",
+        "old ones (only `total_cents`). Write `(decimal Amount, string Currency) ReadTotal(Order order)`:",
+        "",
+        "- when `total` is set (a message field: check for `null`), use it: `units + nanos / 1e9`, its currency;",
+        "- otherwise fall back to `total_cents / 100` in `EUR`;",
+        "- an order with neither is `(0, \"EUR\")`.",
+        "",
+        "Same schema as the previous step. The tests also feed you real bytes written by a **v1** producer."
+      ],
+      "proto": {
+        "orders_v2.proto": [
+          "syntax = \"proto3\";",
+          "package shop.v2;",
+          "option csharp_namespace = \"Shop.V2\";",
+          "message Money { string currency_code = 1; int64 units = 2; int32 nanos = 3; }",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2 [deprecated = true];",
+          "  string channel = 3;",
+          "  Money total = 8;",
+          "}"
+        ],
+        "orders_v1.proto": [
+          "syntax = \"proto3\";",
+          "package shop.v1;",
+          "option csharp_namespace = \"Shop.V1\";",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2;",
+          "  string source = 3;",
+          "}"
+        ]
+      },
+      "starter": [
+        "using Shop.V2;",
+        "",
+        "(decimal Amount, string Currency) ReadTotal(Order order)",
+        "{",
+        "    return (order.Total.Units, order.Total.CurrencyCode);",
+        "}"
+      ],
+      "solution": [
+        "using Shop.V2;",
+        "",
+        "(decimal Amount, string Currency) ReadTotal(Order order)",
+        "{",
+        "    if (order.Total is { } money)",
+        "        return (money.Units + money.Nanos / 1_000_000_000m, money.CurrencyCode);",
+        "#pragma warning disable CS0612",
+        "    return (order.TotalCents / 100m, \"EUR\");",
+        "#pragma warning restore CS0612",
+        "}"
+      ],
+      "hints": [
+        "`order.Total` is `null` when an old producer sent the message. `if (order.Total is { } money) ...`",
+        "Fallback: `(order.TotalCents / 100m, \"EUR\")`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoNew = new Order { Id = 1, Total = new Money { CurrencyCode = \"USD\", Units = 12, Nanos = 340000000 } };",
+        "Dojo.Eq(\"a new producer's order\", (12.34m, \"USD\"), ReadTotal(dojoNew));",
+        "var dojoV1Bytes = new Shop.V1.Order { Id = 2, TotalCents = 12999, Source = \"app\" }.ToByteArray();",
+        "Dojo.Eq(\"bytes from a v1 producer fall back to total_cents in EUR\", (129.99m, \"EUR\"), ReadTotal(Order.Parser.ParseFrom(dojoV1Bytes)));",
+        "Dojo.Eq(\"an order with neither\", (0m, \"EUR\"), ReadTotal(new Order { Id = 3 }));"
+      ],
+      "explain": "Expand (write both), migrate the readers (read new, fall back to old), contract (stop writing the old field, then `reserved 2; reserved \"total_cents\";` once telemetry shows no old clients). Every step is deployable on its own and none breaks anybody: this is what \"evolve the schema\" means in practice."
+    }
+  ]
+}
