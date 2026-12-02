@@ -1,0 +1,335 @@
+{
+  "title": "SAS tokens, stored access policies and identity",
+  "summary": "Account, service and user delegation SAS; least permission and short expiry; revoking with a stored access policy; and the real Azure SDK uploading with a managed identity.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Three ways in",
+      "body": [
+        "A request to Blob storage proves who it is in one of three ways:",
+        "",
+        "1. **Microsoft Entra ID** (a token for a managed identity or a user) checked against RBAC data roles such as",
+        "   **Storage Blob Data Reader / Contributor**. Nothing to leak. The default for apps.",
+        "2. **Shared key**: the account key (or a connection string holding it). It is a master key: every container,",
+        "   every operation. Turn it off with `allowSharedKeyAccess: false`.",
+        "3. **Shared access signature (SAS)**: a signed query string (`?sv=...&sp=r&se=...&sig=...`) you hand to someone",
+        "   who has no identity in your tenant, such as a customer downloading one invoice.",
+        "",
+        "SAS kinds: an **account SAS** and a **service SAS** are signed with the account key; a **user delegation SAS** is",
+        "signed with a key you get *with your Entra identity* (`az storage blob generate-sas --as-user --auth-mode login`).",
+        "Prefer the user delegation SAS: it works with shared key off, it cannot outlive 7 days, and the permissions of",
+        "the identity that made it cap what it can do."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each SAS field to its meaning.",
+      "pairs": [
+        [
+          "`sp=r`",
+          "permissions: read only"
+        ],
+        [
+          "`se=2026-11-27T11:00Z`",
+          "when it stops working"
+        ],
+        [
+          "`sr=b`",
+          "it is for one blob"
+        ],
+        [
+          "`si=partner-read`",
+          "it is bound to a stored access policy"
+        ],
+        [
+          "`sig=...`",
+          "the HMAC signature over all the other fields"
+        ]
+      ],
+      "explain": "Change any field and the signature no longer matches, so a reader cannot turn `sp=r` into `sp=rw`."
+    },
+    {
+      "type": "learn",
+      "title": "Revoking a SAS",
+      "body": [
+        "A SAS signed with the account key is valid until it expires, and **cannot be revoked one by one**. The only ways",
+        "out are to rotate the key it was signed with (which breaks everything else that uses that key) or to have bound",
+        "it to a **stored access policy** on the container:",
+        "",
+        "```bash",
+        "az storage container policy create -c invoices -n partner-read --permissions r --expiry 2026-12-31T00:00Z",
+        "az storage blob generate-sas -c invoices -n 2026/inv-0042.pdf --policy-name partner-read -o tsv   # si=partner-read",
+        "az storage container policy delete -c invoices -n partner-read      # every SAS bound to it stops working",
+        "```",
+        "",
+        "Rules for any SAS you hand out: **one resource, the fewest permissions, the shortest expiry, HTTPS only**",
+        "(`--https-only`). A SAS in a URL ends up in browser histories, proxy logs and support tickets."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A partner's script was given an account SAS with `sp=racwdl&se=2027-12-31`. It leaks in a public repository. What stops it fastest without breaking the shop's own apps, which use managed identities?",
+      "options": [
+        "Rotate the account key it was signed with (the apps do not use the key)",
+        "Delete the partner's user in Entra ID",
+        "Nothing: a SAS cannot be stopped before it expires",
+        "Remove the Storage Blob Data Reader role from the partner"
+      ],
+      "answer": 0,
+      "explain": "An account SAS has no identity and no stored policy behind it: only rotating its signing key kills it. That is cheap here because the apps authenticate with Entra ID. The longer-term fix: user delegation SAS, short expiries, and `allowSharedKeyAccess: false`."
+    },
+    {
+      "type": "terminal",
+      "title": "Hand out one invoice, safely",
+      "image": "azure",
+      "prompt": [
+        "Azurite is running with a private container `invoices` holding `2026/inv-0042.pdf`. A customer needs a",
+        "download link. (`$AZURITE_CONNECTION_STRING` and `$AZURITE_BLOB` are set; Azurite has no Entra ID, so here the",
+        "SAS is signed with the account key.)",
+        "",
+        "1. Create a SAS for **that blob only**, **read only**, valid for **one hour** at most",
+        "   (`az storage blob generate-sas ... --permissions r --expiry $(date -u -d '+1 hour' +%Y-%m-%dT%H:%MZ) -o tsv`).",
+        "   Save the full URL (`$AZURITE_BLOB/invoices/2026/inv-0042.pdf?<sas>`) to `~/answers/url.txt`, and prove with",
+        "   `curl` that it downloads, and that a `PUT` with it is refused.",
+        "2. The partner portal needs links it can revoke. Create a stored access policy `partner-read` on `invoices`",
+        "   (read, expiring in 7 days), a SAS for the same blob bound to it (`--policy-name partner-read`), and save that",
+        "   URL to `~/answers/policy-url.txt`. Then the partner is offboarded: **revoke** it by deleting the policy, and",
+        "   check that the link now fails."
+      ],
+      "setup": [
+        "sas.sh"
+      ],
+      "checks": [
+        {
+          "name": "the link downloads the invoice",
+          "cmd": "test -s ~/answers/url.txt && curl -s \"$(cat ~/answers/url.txt)\" | grep -q 'Invoice 2026-0042'",
+          "fail": "`curl \"$(cat ~/answers/url.txt)\"` should print the invoice. The URL is `$AZURITE_BLOB/invoices/2026/inv-0042.pdf?` followed by the SAS."
+        },
+        {
+          "name": "the link cannot write",
+          "cmd": "test -s ~/answers/url.txt && [ \"$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'x-ms-blob-type: BlockBlob' -d evil \"$(cat ~/answers/url.txt)\")\" = 403 ]",
+          "fail": "A PUT with the link must be refused with 403: give the SAS `--permissions r` only."
+        },
+        {
+          "name": "read only, one blob",
+          "cmd": "grep -o '[?&]sp=[a-z]*' ~/answers/url.txt | tr -d '?&'; grep -o '[?&]sr=[a-z]*' ~/answers/url.txt | tr -d '?&'",
+          "expectOutput": [
+            "sp=r",
+            "sr=b"
+          ],
+          "fail": "The SAS should say `sp=r` (read) and `sr=b` (one blob): generate it with `az storage blob generate-sas`, not a container or account SAS."
+        },
+        {
+          "name": "it expires within the hour",
+          "cmd": "python3 /opt/dojo/files/sascheck.py expiry ~/answers/url.txt",
+          "expectOutput": "ok",
+          "fail": "Set `--expiry` to one hour from now in UTC."
+        },
+        {
+          "name": "the partner link was bound to the policy and is revoked",
+          "cmd": "grep -q 'si=partner-read' ~/answers/policy-url.txt && [ \"$(curl -s -o /dev/null -w '%{http_code}' \"$(cat ~/answers/policy-url.txt)\")\" = 403 ] && test -z \"$(az storage container policy list -c invoices --connection-string \"$AZURITE_CONNECTION_STRING\" -o tsv)\"",
+          "fail": "`~/answers/policy-url.txt` should hold a SAS with `si=partner-read`, and after `az storage container policy delete -c invoices -n partner-read` it should answer 403."
+        }
+      ],
+      "hints": [
+        "`sas=$(az storage blob generate-sas -c invoices -n 2026/inv-0042.pdf --permissions r --expiry $(date -u -d '+1 hour' +%Y-%m-%dT%H:%MZ) --connection-string \"$AZURITE_CONNECTION_STRING\" -o tsv)` then `echo \"$AZURITE_BLOB/invoices/2026/inv-0042.pdf?$sas\" > ~/answers/url.txt`.",
+        "`curl -s -o /dev/null -w '%{http_code}\\n' -X PUT -H 'x-ms-blob-type: BlockBlob' -d x \"$(cat ~/answers/url.txt)\"` should print 403.",
+        "`az storage container policy create -c invoices -n partner-read --permissions r --expiry $(date -u -d '+7 days' +%Y-%m-%dT%H:%MZ) --connection-string \"$AZURITE_CONNECTION_STRING\"`, then `generate-sas ... --policy-name partner-read`, then `az storage container policy delete -c invoices -n partner-read ...`."
+      ],
+      "solution": [
+        "sas=$(az storage blob generate-sas -c invoices -n 2026/inv-0042.pdf --permissions r --expiry $(date -u -d '+1 hour' +%Y-%m-%dT%H:%MZ) --connection-string \"$AZURITE_CONNECTION_STRING\" -o tsv)",
+        "echo \"$AZURITE_BLOB/invoices/2026/inv-0042.pdf?$sas\" > ~/answers/url.txt",
+        "curl -s \"$(cat ~/answers/url.txt)\"",
+        "curl -s -o /dev/null -w '%{http_code}\\n' -X PUT -H 'x-ms-blob-type: BlockBlob' -d x \"$(cat ~/answers/url.txt)\"",
+        "az storage container policy create -c invoices -n partner-read --permissions r --expiry $(date -u -d '+7 days' +%Y-%m-%dT%H:%MZ) --connection-string \"$AZURITE_CONNECTION_STRING\" -o none",
+        "psas=$(az storage blob generate-sas -c invoices -n 2026/inv-0042.pdf --policy-name partner-read --connection-string \"$AZURITE_CONNECTION_STRING\" -o tsv)",
+        "echo \"$AZURITE_BLOB/invoices/2026/inv-0042.pdf?$psas\" > ~/answers/policy-url.txt",
+        "curl -s -o /dev/null -w '%{http_code}\\n' \"$(cat ~/answers/policy-url.txt)\"",
+        "az storage container policy delete -c invoices -n partner-read --connection-string \"$AZURITE_CONNECTION_STRING\" -o none",
+        "curl -s -o /dev/null -w '%{http_code}\\n' \"$(cat ~/answers/policy-url.txt)\""
+      ],
+      "explain": "Azurite checked the signature, the permission, the expiry and the stored policy exactly as Blob storage does: the read worked, the write got 403, and deleting the policy killed every link bound to it at once (on Azure it can take up to 30 seconds). On a real account with shared key off, use `--as-user --auth-mode login` for a user delegation SAS instead."
+    },
+    {
+      "type": "learn",
+      "title": "Uploading with the SDK and an identity",
+      "body": [
+        "In the app, no key and no SAS: the client gets a token from the managed identity.",
+        "",
+        "```csharp",
+        "var container = new BlobContainerClient(new Uri(\"https://stshopdocs.blob.core.windows.net/invoices\"), new DefaultAzureCredential());",
+        "var blob = container.GetBlobClient($\"{year}/{invoiceNo}.pdf\");",
+        "await blob.UploadAsync(pdf, new BlobUploadOptions",
+        "{",
+        "    HttpHeaders = new BlobHttpHeaders { ContentType = \"application/pdf\" },",
+        "    Metadata = new Dictionary<string, string> { [\"invoice\"] = invoiceNo },",
+        "    Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All },   // never overwrite an existing blob",
+        "}, ct);",
+        "```",
+        "",
+        "`IfNoneMatch = ETag.All` sends `If-None-Match: *`: the service refuses the write with **409 BlobAlreadyExists**",
+        "if the blob is there, instead of silently replacing an invoice that was already sent. The SDK turns it into a",
+        "`RequestFailedException` whose `ErrorCode` is `BlobAlreadyExists` (`BlobErrorCode.BlobAlreadyExists`)."
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "xunit",
+      "title": "Store an invoice exactly once, with the real SDK",
+      "prompt": [
+        "Write `public static class InvoiceStore` with",
+        "`public static async Task<Uri> SaveAsync(BlobContainerClient container, int year, string invoiceNo, Stream pdf, CancellationToken ct)`:",
+        "",
+        "- the blob name is `{year}/{invoiceNo}.pdf`;",
+        "- content type `application/pdf` and metadata `invoice` = the invoice number;",
+        "- it **never overwrites** an existing blob: when the service answers `BlobAlreadyExists`, throw",
+        "  `InvalidOperationException` with the message `Invoice {invoiceNo} is already stored.`;",
+        "- it returns the blob's `Uri`.",
+        "",
+        "The tests use the **real** `Azure.Storage.Blobs` client with a fake token credential and a fake HTTP transport",
+        "that behaves like Blob storage, and look at the exact request your code sends. Add the `using` lines you need",
+        "(`Azure`, `Azure.Storage.Blobs`, `Azure.Storage.Blobs.Models`)."
+      ],
+      "starter": [
+        "using Azure;",
+        "using Azure.Storage.Blobs;",
+        "using Azure.Storage.Blobs.Models;",
+        "",
+        "public static class InvoiceStore",
+        "{",
+        "    public static async Task<Uri> SaveAsync(BlobContainerClient container, int year, string invoiceNo, Stream pdf, CancellationToken ct)",
+        "    {",
+        "        var blob = container.GetBlobClient($\"{year}/{invoiceNo}.pdf\");",
+        "        await blob.UploadAsync(pdf, overwrite: true, ct);",
+        "        return blob.Uri;",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Azure;",
+        "using Azure.Storage.Blobs;",
+        "using Azure.Storage.Blobs.Models;",
+        "",
+        "public static class InvoiceStore",
+        "{",
+        "    public static async Task<Uri> SaveAsync(BlobContainerClient container, int year, string invoiceNo, Stream pdf, CancellationToken ct)",
+        "    {",
+        "        var blob = container.GetBlobClient($\"{year}/{invoiceNo}.pdf\");",
+        "        try",
+        "        {",
+        "            await blob.UploadAsync(pdf, new BlobUploadOptions",
+        "            {",
+        "                HttpHeaders = new BlobHttpHeaders { ContentType = \"application/pdf\" },",
+        "                Metadata = new Dictionary<string, string> { [\"invoice\"] = invoiceNo },",
+        "                Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All },",
+        "            }, ct);",
+        "        }",
+        "        catch (RequestFailedException e) when (e.ErrorCode == BlobErrorCode.BlobAlreadyExists)",
+        "        {",
+        "            throw new InvalidOperationException($\"Invoice {invoiceNo} is already stored.\", e);",
+        "        }",
+        "        return blob.Uri;",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "",
+        "public class InvoiceStoreTests",
+        "{",
+        "    static (Azure.Storage.Blobs.BlobContainerClient, FakeBlobService) Make()",
+        "    {",
+        "        var fake = new FakeBlobService();",
+        "        var options = new Azure.Storage.Blobs.BlobClientOptions { Transport = new Azure.Core.Pipeline.HttpClientTransport(new System.Net.Http.HttpClient(fake)) };",
+        "        options.Retry.MaxRetries = 0;",
+        "        return (new Azure.Storage.Blobs.BlobContainerClient(new System.Uri(\"https://stshopdocs.blob.core.windows.net/invoices\"), new FakeCred(), options), fake);",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public async Task Uploads_one_blob_with_the_right_name_type_and_metadata()",
+        "    {",
+        "        var (c, fake) = Make();",
+        "        var uri = await InvoiceStore.SaveAsync(c, 2026, \"inv-0042\", new System.IO.MemoryStream(new byte[] { 37, 80, 68, 70 }), TestContext.Current.CancellationToken);",
+        "        Assert.Equal(\"https://stshopdocs.blob.core.windows.net/invoices/2026/inv-0042.pdf\", uri.ToString());",
+        "        var put = Assert.Single(fake.Requests);",
+        "        Assert.Equal(\"PUT\", put.Method);",
+        "        Assert.Equal(\"/invoices/2026/inv-0042.pdf\", put.Path);",
+        "        Assert.Equal(\"BlockBlob\", put.Header(\"x-ms-blob-type\"));",
+        "        Assert.Equal(\"application/pdf\", put.Header(\"x-ms-blob-content-type\"));",
+        "        Assert.Equal(\"inv-0042\", put.Header(\"x-ms-meta-invoice\"));",
+        "        Assert.StartsWith(\"Bearer \", put.Header(\"Authorization\"));",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public async Task Asks_the_service_not_to_overwrite()",
+        "    {",
+        "        var (c, fake) = Make();",
+        "        await InvoiceStore.SaveAsync(c, 2026, \"inv-0042\", new System.IO.MemoryStream(new byte[] { 1 }), TestContext.Current.CancellationToken);",
+        "        Assert.Equal(\"*\", fake.Requests[0].Header(\"If-None-Match\"));",
+        "    }",
+        "",
+        "    [Fact]",
+        "    public async Task Refuses_to_store_the_same_invoice_twice()",
+        "    {",
+        "        var (c, fake) = Make();",
+        "        await InvoiceStore.SaveAsync(c, 2026, \"inv-0042\", new System.IO.MemoryStream(new byte[] { 1 }), TestContext.Current.CancellationToken);",
+        "        var e = await Assert.ThrowsAsync<System.InvalidOperationException>(() => InvoiceStore.SaveAsync(c, 2026, \"inv-0042\", new System.IO.MemoryStream(new byte[] { 2 }), TestContext.Current.CancellationToken));",
+        "        Assert.Equal(\"Invoice inv-0042 is already stored.\", e.Message);",
+        "        Assert.Equal(new byte[] { 1 }, fake.Stored[\"/invoices/2026/inv-0042.pdf\"]);",
+        "    }",
+        "}",
+        "",
+        "public sealed class FakeCred : Azure.Core.TokenCredential",
+        "{",
+        "    public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext r, System.Threading.CancellationToken ct) => new(\"fake-token\", System.DateTimeOffset.UtcNow.AddHours(1));",
+        "    public override System.Threading.Tasks.ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext r, System.Threading.CancellationToken ct) => new(GetToken(r, ct));",
+        "}",
+        "",
+        "public sealed record SeenRequest(string Method, string Path, System.Collections.Generic.Dictionary<string, string> Headers)",
+        "{",
+        "    public string? Header(string name) => Headers.TryGetValue(name.ToLowerInvariant(), out var v) ? v : null;",
+        "}",
+        "",
+        "/// <summary>Behaves like Blob storage for Put Blob: stores the body, honours If-None-Match: *.</summary>",
+        "public sealed class FakeBlobService : System.Net.Http.HttpMessageHandler",
+        "{",
+        "    public System.Collections.Generic.List<SeenRequest> Requests { get; } = new();",
+        "    public System.Collections.Generic.Dictionary<string, byte[]> Stored { get; } = new();",
+        "",
+        "    protected override async System.Threading.Tasks.Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage req, System.Threading.CancellationToken ct)",
+        "    {",
+        "        var headers = new System.Collections.Generic.Dictionary<string, string>();",
+        "        foreach (var h in req.Headers) headers[h.Key.ToLowerInvariant()] = string.Join(\",\", h.Value);",
+        "        if (req.Content is not null) foreach (var h in req.Content.Headers) headers[h.Key.ToLowerInvariant()] = string.Join(\",\", h.Value);",
+        "        var path = req.RequestUri!.AbsolutePath;",
+        "        Requests.Add(new SeenRequest(req.Method.Method, path, headers));",
+        "        var body = req.Content is null ? System.Array.Empty<byte>() : await req.Content.ReadAsByteArrayAsync(ct);",
+        "        if (req.Method != System.Net.Http.HttpMethod.Put) return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NotImplemented);",
+        "        if (headers.TryGetValue(\"if-none-match\", out var inm) && inm == \"*\" && Stored.ContainsKey(path))",
+        "        {",
+        "            var r409 = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Conflict)",
+        "            {",
+        "                Content = new System.Net.Http.StringContent(\"<?xml version=\\\"1.0\\\" encoding=\\\"utf-8\\\"?><Error><Code>BlobAlreadyExists</Code><Message>The specified blob already exists.</Message></Error>\", System.Text.Encoding.UTF8, \"application/xml\"),",
+        "            };",
+        "            r409.Headers.TryAddWithoutValidation(\"x-ms-error-code\", \"BlobAlreadyExists\");",
+        "            return r409;",
+        "        }",
+        "        Stored[path] = body;",
+        "        var ok = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Created) { Content = new System.Net.Http.ByteArrayContent(System.Array.Empty<byte>()) };",
+        "        ok.Headers.TryAddWithoutValidation(\"ETag\", \"\\\"0x8DE0A1B2C3D4E5F\\\"\");",
+        "        ok.Content.Headers.TryAddWithoutValidation(\"Last-Modified\", \"Fri, 20 Nov 2026 09:00:00 GMT\");",
+        "        ok.Headers.TryAddWithoutValidation(\"x-ms-request-server-encrypted\", \"true\");",
+        "        return ok;",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "`blob.UploadAsync(pdf, new BlobUploadOptions { HttpHeaders = ..., Metadata = ..., Conditions = ... }, ct)` sends one PUT with all of it.",
+        "`Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }` is what makes the service refuse an overwrite.",
+        "Catch `RequestFailedException e when (e.ErrorCode == BlobErrorCode.BlobAlreadyExists)` and throw `new InvalidOperationException($\"Invoice {invoiceNo} is already stored.\", e)`."
+      ],
+      "explain": "These tests ran the real Azure SDK end to end: its HTTP pipeline, the bearer token policy, the headers it maps your options to. Only the network was replaced. The same fake-transport technique (`ClientOptions.Transport`) lets you test any Azure SDK client without an account or an emulator."
+    }
+  ]
+}

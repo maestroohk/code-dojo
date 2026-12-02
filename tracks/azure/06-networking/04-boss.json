@@ -1,0 +1,133 @@
+{
+  "title": "Boss: \"Key Vault says 403, SQL times out\"",
+  "summary": "Two network incidents from real artefacts: a private endpoint that resolves to a public IP after a hub-and-spoke move, and an NSG change that cut the app off. Then the whole secure baseline on the board.",
+  "kind": "boss",
+  "minutes": 25,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Monday morning",
+      "body": [
+        "Over the weekend the network team moved the shop into the company's hub-and-spoke network: the private DNS zones",
+        "now live once in the hub (`rg-hub-dns`), and a hardening change tightened the app subnet's NSG. Since then the",
+        "API cannot read its secrets and its database calls time out. You get the artefacts in `~/incident`, the Bicep in",
+        "`~/infra`, and no access to the subscription: write the fix, checked by the real `az` and Bicep."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Incident 1: the vault answers 403 ForbiddenByConnection",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/nslookup-from-app.txt`, `error.json`, `zones.json`, `links.json` and `vnet-shop-prod.json`.",
+        "",
+        "1. `~/answers/resolved-ip.txt`: the IP address the app got for the vault.",
+        "2. `~/answers/missing-link.txt`: the name of the **zone** that is not linked to `vnet-shop-prod`.",
+        "3. `~/fix.sh`: the one `az network private-dns link vnet create` command that fixes it: in `rg-hub-dns`, for",
+        "   that zone, named `link-vnet-shop-prod`, to the VNet's full resource id, registration disabled.",
+        "   `dojo-azparse ~/fix.sh` must accept it."
+      ],
+      "setup": [
+        "boss-dns.sh"
+      ],
+      "checks": [
+        {
+          "name": "the address the app got",
+          "cmd": "cat ~/answers/resolved-ip.txt",
+          "expectOutput": "20.61.103.228",
+          "fail": "The last `Address:` line of the nslookup: a public IP, so the call went to the public endpoint."
+        },
+        {
+          "name": "the zone without a link",
+          "cmd": "cat ~/answers/missing-link.txt",
+          "expectOutput": "privatelink.vaultcore.azure.net",
+          "fail": "Which zone in `links.json` has no link whose `virtualNetwork.id` ends in `vnet-shop-prod`? (`jq 'to_entries[] | {zone: .key, vnets: [.value[].virtualNetwork.id | split(\"/\")[-1]]}' ~/incident/links.json`)"
+        },
+        {
+          "name": "az accepts the fix",
+          "cmd": "dojo-azparse ~/fix.sh",
+          "fail": "`dojo-azparse ~/fix.sh` shows which part az rejects."
+        },
+        {
+          "name": "the fix links that zone to that VNet",
+          "cmd": "grep -E 'az network private-dns link vnet create' ~/fix.sh | grep -E '(-g|--resource-group) rg-hub-dns' | grep -E '(-z|--zone-name) privatelink.vaultcore.azure.net' | grep -E '(-n|--name) link-vnet-shop-prod' | grep -E '(-v|--virtual-network) /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod/providers/Microsoft.Network/virtualNetworks/vnet-shop-prod' | grep -qE '(-e|--registration-enabled) (false|False)'",
+          "fail": "One command: `-g rg-hub-dns -z <zone> -n link-vnet-shop-prod -v <the VNet's id from vnet-shop-prod.json> -e false`."
+        }
+      ],
+      "hints": [
+        "The VNet has no custom DNS servers (`dnsServers: []`), so it uses Azure DNS 168.63.129.16 directly, and that only sees zones linked to this VNet.",
+        "`jq -r 'to_entries[] | select([.value[].virtualNetwork.id | endswith(\"/vnet-shop-prod\")] | any | not) | .key' ~/incident/links.json`",
+        "`echo \"az network private-dns link vnet create -g rg-hub-dns -z privatelink.vaultcore.azure.net -n link-vnet-shop-prod -v $(jq -r .id ~/incident/vnet-shop-prod.json) -e false\" > ~/fix.sh`"
+      ],
+      "solution": [
+        "grep Address: ~/incident/nslookup-from-app.txt | tail -1 | awk '{print $2}' > ~/answers/resolved-ip.txt",
+        "jq -r 'to_entries[] | select([.value[].virtualNetwork.id | endswith(\"/vnet-shop-prod\")] | any | not) | .key' ~/incident/links.json > ~/answers/missing-link.txt",
+        "echo \"az network private-dns link vnet create -g rg-hub-dns -z privatelink.vaultcore.azure.net -n link-vnet-shop-prod -v $(jq -r .id ~/incident/vnet-shop-prod.json) -e false\" > ~/fix.sh",
+        "cat ~/fix.sh",
+        "dojo-azparse ~/fix.sh"
+      ],
+      "explain": "The SQL and blob zones were linked to the spoke; the vault zone only to the hub. A spoke that uses Azure DNS directly sees only zones linked to itself. The other standard design points every spoke's DNS at a resolver in the hub (Azure DNS Private Resolver), so only the hub needs the links. Either way: one missing link, and the name silently resolves publicly."
+    },
+    {
+      "type": "terminal",
+      "title": "Incident 2: calls to the private endpoints time out",
+      "image": "azure",
+      "prompt": [
+        "`~/incident/app-log.txt` shows timeouts to `10.20.2.4:443` and to SQL on 1433. `~/incident/effective-rules.json`",
+        "is `az network nic list-effective-nsg` for the app's integration subnet. `~/infra/nsg-app.bicep` is its NSG.",
+        "",
+        "1. `~/answers/blocking-rule.txt`: the name of the rule that drops the traffic (as in the NSG, without",
+        "   `securityRules/`).",
+        "2. Fix `~/infra/nsg-app.bicep` so the app reaches the private endpoint subnet on 443 and 1433, while the",
+        "   hardening intent stays: a deny for all other outbound traffic remains. It must lint clean."
+      ],
+      "setup": [
+        "boss-nsg.sh"
+      ],
+      "checks": [
+        {
+          "name": "the blocking rule",
+          "cmd": "cat ~/answers/blocking-rule.txt",
+          "expectOutput": "DenyOutboundAll",
+          "fail": "Sort the outbound rules by priority: which one matches 10.20.2.4:443 first?"
+        },
+        {
+          "name": "it lints clean",
+          "cmd": "dojo-lint ~/infra/nsg-app.bicep",
+          "fail": "`dojo-lint ~/infra/nsg-app.bicep` shows what to fix."
+        },
+        {
+          "name": "443 and 1433 to snet-pe are allowed before any deny",
+          "cmd": "dojo-arm ~/infra/nsg-app.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/networkSecurityGroups\") | .properties.securityRules[] | select(.properties.direction == \"Outbound\")] as $r | ($r | map(select(.properties.access == \"Deny\")) | map(.properties.priority) | min) as $deny | [\"443\", \"1433\"] | all(. as $p | [$r[] | select(.properties.access == \"Allow\" and .properties.destinationAddressPrefix == \"10.20.2.0/24\" and .properties.destinationPortRange == $p and ($deny == null or .properties.priority < $deny))] | length > 0)'",
+          "fail": "Both allows (443 and 1433 to 10.20.2.0/24) need a lower priority number than the outbound deny."
+        },
+        {
+          "name": "the deny is still there",
+          "cmd": "dojo-arm ~/infra/nsg-app.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/networkSecurityGroups\") | .properties.securityRules[] | select(.properties.direction == \"Outbound\" and .properties.access == \"Deny\" and .properties.destinationAddressPrefix == \"*\")] | length == 1' && dojo-arm ~/infra/nsg-app.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/networkSecurityGroups\") | .properties.securityRules[] | select(.properties.direction == \"Outbound\" and .properties.access == \"Deny\")] | .[0].properties.priority > 310'",
+          "fail": "Keep `DenyOutboundAll` (moved after the allows, for example to priority 4000): the hardening was right, only the order was wrong."
+        }
+      ],
+      "hints": [
+        "`jq -r '.value[0].effectiveSecurityRules | sort_by(.priority)[] | \"\\(.priority) \\(.access) \\(.name) \\(.destinationAddressPrefix):\\(.destinationPortRange)\"' ~/incident/effective-rules.json`",
+        "Move the deny after the allows: change `priority: 200` of `DenyOutboundAll` to `4000`.",
+        "`sed -i '0,/priority: 200/s//priority: 4000/' ~/infra/nsg-app.bicep`"
+      ],
+      "solution": [
+        "jq -r '.value[0].effectiveSecurityRules | sort_by(.priority)[] | \"\\(.priority) \\(.access) \\(.name)\"' ~/incident/effective-rules.json",
+        "echo DenyOutboundAll > ~/answers/blocking-rule.txt",
+        "sed -i '0,/priority: 200/s//priority: 4000/' ~/infra/nsg-app.bicep",
+        "dojo-lint ~/infra/nsg-app.bicep",
+        "dojo-arm ~/infra/nsg-app.bicep | jq -r '.[0].properties.securityRules[] | \"\\(.properties.priority) \\(.properties.access) \\(.name)\"'"
+      ],
+      "explain": "The author wrote the allows *intending* them to be exceptions, but NSGs have no exceptions: only order. A review rule of thumb: allows in the 100s, the catch-all deny near 4000. And note what the deny also blocks now: the app's calls to the internet (payment provider, NuGet in a build). Hardening outbound means listing what the app really needs, usually through a NAT gateway or Azure Firewall."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "baseline",
+      "title": "Boss: a secure baseline for the shop",
+      "prompt": "In the **Azure builder**, solve **Boss: a secure baseline for the shop**: every data service private with the right DNS zones, managed identity with least privilege, Entra-only SQL, no shared keys, and only your Front Door in front with the WAF on.",
+      "explain": "This is the network and identity baseline most production Azure apps are reviewed against, on one board."
+    }
+  ]
+}

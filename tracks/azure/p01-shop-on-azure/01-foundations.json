@@ -1,0 +1,236 @@
+{
+  "title": "Stage 1: the foundations",
+  "summary": "A parameterised main.bicep, a user-assigned identity, Log Analytics with workspace-based Application Insights as a module, tags on everything, and the production values in main.bicepparam.",
+  "minutes": 25,
+  "prereqs": [
+    "azure/02-identity/01-entra-and-identities",
+    "azure/08-bicep-and-iac/02-modules-and-params"
+  ],
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The brief",
+      "body": [
+        "The shop (a .NET 10 web API, its orders database, its secrets) moves from a hand-clicked subscription to",
+        "**one Bicep project** that rebuilds production from nothing. Over five stages you write it in `~/shop/infra`:",
+        "",
+        "```text",
+        "infra/main.bicep              parameters, the identity, and one module call per area",
+        "infra/main.bicepparam         the production values (env, location, tags, ...)",
+        "infra/modules/monitoring.bicep   stage 1",
+        "infra/modules/app.bicep          stage 2",
+        "infra/modules/vault.bicep        stage 3",
+        "infra/modules/sql.bicep          stage 4",
+        "infra/modules/network.bicep      stage 4",
+        "infra/modules/edge.bicep         stage 5",
+        "infra/modules/guardrails.bicep   stage 5",
+        "```",
+        "",
+        "There is no subscription here, so nothing is deployed. What you get is what a pull request gets in CI: the",
+        "real Bicep compiler and linter, and checks on the ARM JSON it produces. Each stage starts from the reference",
+        "result of the stage before, so you can do them in any order.",
+        "",
+        "**Stage 1** lays the ground every later resource stands on: an identity for the app, somewhere for logs and",
+        "traces to go, and the same tags on everything (finance allocates cost by `costCenter`)."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Why create the app's **user-assigned** identity in stage 1, before the app exists?",
+      "options": [
+        "Its role assignments can be granted (and approved) before the app is deployed, and they survive the app being rebuilt",
+        "Apps cannot have system-assigned identities in Bicep",
+        "User-assigned identities are free and system-assigned ones are not",
+        "Application Insights needs it to accept telemetry"
+      ],
+      "answer": 0,
+      "explain": "A system-assigned identity is born and dies with its app: a rebuilt app gets a new principal id, and every role assignment has to be made again."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the workspace-based Application Insights resource.",
+      "code": [
+        "resource appi 'Microsoft.Insights/components@2020-02-02' = {",
+        "  name: 'appi-shop-${env}'",
+        "  location: __1__",
+        "  tags: tags",
+        "  kind: 'web'",
+        "  properties: {",
+        "    Application_Type: 'web'",
+        "    WorkspaceResourceId: __2__",
+        "  }",
+        "}",
+        "",
+        "output appInsightsConnectionString string = appi.properties.__3__"
+      ],
+      "blanks": [
+        "location",
+        "log.id",
+        "ConnectionString"
+      ],
+      "bank": [
+        "'westeurope'",
+        "log.name",
+        "InstrumentationKey"
+      ],
+      "explain": "A hard-coded `'westeurope'` fails the linter (`no-hardcoded-location`) and breaks a second region. Apps send telemetry with the **connection string**; instrumentation-key-only ingestion is no longer supported."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each file to what belongs in it.",
+      "pairs": [
+        [
+          "`main.bicep`",
+          "parameters and module calls, the wiring between areas"
+        ],
+        [
+          "`modules/monitoring.bicep`",
+          "the workspace and Application Insights"
+        ],
+        [
+          "`main.bicepparam`",
+          "the values for one environment"
+        ],
+        [
+          "`bicepconfig.json`",
+          "linter rules for the whole folder"
+        ]
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Write the foundations",
+      "image": "azure",
+      "prompt": [
+        "`~/shop/infra/main.bicep` only has a `location` parameter. Build stage 1:",
+        "",
+        "1. Parameters in `main.bicep`: `env` (only `'dev'` or `'prod'`, with `@allowed`) and `tags` (an object), each with",
+        "   a `@description`.",
+        "2. A user-assigned identity `id-shop-${env}` (`Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31`).",
+        "3. A module `modules/monitoring.bicep`, called with `name: 'monitoring'`, holding a Log Analytics workspace",
+        "   `log-shop-${env}` (`Microsoft.OperationalInsights/workspaces@2023-09-01`, SKU `PerGB2018`) and a",
+        "   **workspace-based** Application Insights `appi-shop-${env}` (`Microsoft.Insights/components@2020-02-02`), with",
+        "   outputs for the workspace id and the connection string.",
+        "4. Every resource takes `location` and `tags` from parameters. Output the identity's client id.",
+        "5. `~/shop/infra/main.bicepparam` with `env = 'prod'`, `location = 'westeurope'` and the tags",
+        "   `app: 'shop'`, `env: 'prod'`, `costCenter: '4410'`, `owner: 'team-shop'`.",
+        "",
+        "`~/shop/README.md` lists the commands to check your work. Edit with `nano FILE` or write files with",
+        "`cat > FILE <<'EOF'`."
+      ],
+      "setup": [
+        "stage1.sh"
+      ],
+      "checks": [
+        {
+          "name": "every file compiles and lints clean",
+          "cmd": "for f in ~/shop/infra/main.bicep ~/shop/infra/modules/*.bicep; do dojo-lint \"$f\" || exit 1; done",
+          "fail": "Run `for f in ~/shop/infra/main.bicep ~/shop/infra/modules/*.bicep; do dojo-lint \"$f\"; done`: it prints each warning and error with its line."
+        },
+        {
+          "name": "main.bicepparam builds against main.bicep",
+          "cmd": "bicep build-params ~/shop/infra/main.bicepparam --stdout > /dev/null",
+          "fail": "`bicep build-params ~/shop/infra/main.bicepparam --stdout` shows the problem: every required parameter needs a value, and every value a parameter."
+        },
+        {
+          "name": "stage 1: identity, monitoring, tags",
+          "cmd": "python3 /opt/dojo/files/check.py s1",
+          "expectOutput": "ok",
+          "fail": "The line above says what is missing. `dojo-arm ~/shop/infra/main.bicep | jq '.[] | {type, name, _module}'` shows what compiles."
+        }
+      ],
+      "hints": [
+        "Start main.bicep with the parameters; `@allowed([ 'dev'` `'prod' ])` takes one value per line.",
+        "In main.bicep: `module monitoring 'modules/monitoring.bicep' = { name: 'monitoring'` `params: { location: location, tags: tags, env: env } }` (split over lines).",
+        "The module declares its own `param location string`, `param tags object`, `param env string`; `WorkspaceResourceId: log.id` makes Application Insights workspace-based."
+      ],
+      "solution": [
+        "mkdir -p ~/shop/infra/modules",
+        "cat > ~/shop/infra/main.bicep <<'EOF'",
+        "// The shop on Azure: everything for one environment, in one resource group.",
+        "// Deploy: az stack group create -g rg-shop-prod -n stack-shop-prod -f main.bicep -p main.bicepparam (see ~/shop/deploy.sh)",
+        "@description('Region for every regional resource')",
+        "param location string = resourceGroup().location",
+        "",
+        "@description('Which environment this is: names and settings follow it')",
+        "@allowed([",
+        "  'dev'",
+        "  'prod'",
+        "])",
+        "param env string",
+        "",
+        "@description('Tags for every resource: finance allocates cost by costCenter')",
+        "param tags object",
+        "",
+        "resource id 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {",
+        "  name: 'id-shop-${env}'",
+        "  location: location",
+        "  tags: tags",
+        "}",
+        "",
+        "module monitoring 'modules/monitoring.bicep' = {",
+        "  name: 'monitoring'",
+        "  params: {",
+        "    location: location",
+        "    tags: tags",
+        "    env: env",
+        "  }",
+        "}",
+        "",
+        "output identityClientId string = id.properties.clientId",
+        "EOF",
+        "cat > ~/shop/infra/main.bicepparam <<'EOF'",
+        "using 'main.bicep'",
+        "",
+        "param env = 'prod'",
+        "param location = 'westeurope'",
+        "param tags = {",
+        "  app: 'shop'",
+        "  env: 'prod'",
+        "  costCenter: '4410'",
+        "  owner: 'team-shop'",
+        "}",
+        "EOF",
+        "cat > ~/shop/infra/modules/monitoring.bicep <<'EOF'",
+        "// Logs and telemetry: one Log Analytics workspace, and a workspace-based Application Insights that stores into it.",
+        "@description('Region for the resources')",
+        "param location string",
+        "",
+        "@description('Tags for every resource')",
+        "param tags object",
+        "",
+        "@description('Environment name, used in resource names')",
+        "param env string",
+        "",
+        "resource log 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {",
+        "  name: 'log-shop-${env}'",
+        "  location: location",
+        "  tags: tags",
+        "  properties: {",
+        "    sku: { name: 'PerGB2018' }",
+        "    retentionInDays: 30",
+        "  }",
+        "}",
+        "",
+        "resource appi 'Microsoft.Insights/components@2020-02-02' = {",
+        "  name: 'appi-shop-${env}'",
+        "  location: location",
+        "  tags: tags",
+        "  kind: 'web'",
+        "  properties: {",
+        "    Application_Type: 'web'",
+        "    WorkspaceResourceId: log.id",
+        "    IngestionMode: 'LogAnalytics'",
+        "  }",
+        "}",
+        "",
+        "output workspaceId string = log.id",
+        "output appInsightsConnectionString string = appi.properties.ConnectionString",
+        "EOF",
+        "for f in ~/shop/infra/main.bicep ~/shop/infra/modules/*.bicep; do dojo-lint \"$f\"; done",
+        "dojo-arm ~/shop/infra/main.bicep | jq -r '.[] | \"\\(.type)  \\(._module)\"'"
+      ],
+      "explain": "Notice what the linter enforced for free: no hard-coded locations, no unused parameters. A real pipeline runs exactly `bicep lint` and `bicep build` on every pull request, then `what-if` against the subscription."
+    }
+  ]
+}

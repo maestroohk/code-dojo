@@ -1,0 +1,198 @@
+{
+  "title": "Deploying safely: what-if, stacks, azd and Terraform",
+  "summary": "Read a what-if before you deploy, manage a set of resources with a deployment stack, ship app and infrastructure together with azd, and see where Terraform fits.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Look before you deploy",
+      "body": [
+        "`az deployment group what-if -g RG --parameters main.prod.bicepparam` asks Azure Resource Manager what the",
+        "deployment *would* change, without changing anything: `+` create, `~` modify (with each property's old and new",
+        "value), `-` delete, `=` no change, `*` ignore. Put it in every pull request that touches production.",
+        "",
+        "- The default **incremental** mode only creates and updates: resources in the group that the template does not",
+        "  mention are left alone.",
+        "- **Complete** mode (`--mode Complete`) deletes everything in the group the template does not mention. That is",
+        "  how a template for two storage accounts deletes the production vault. Teams that want \"the template is the",
+        "  truth\" now use **deployment stacks** instead, which only delete what the stack itself created.",
+        "- what-if can show noise (a property that will not really change). Read every `-` and every `~` on security",
+        "  settings, and ignore nothing you do not understand."
+      ],
+      "azviz": { "kind": "planes" }
+    },
+    {
+      "type": "mcq",
+      "prompt": "A what-if in Complete mode lists `- Microsoft.KeyVault/vaults/kv-shop-prod`, although the change was \"add a storage account\". Why?",
+      "options": [
+        "The vault is in the resource group but not in this template, and Complete mode deletes whatever the template does not declare",
+        "what-if always lists vaults as deleted because of soft delete",
+        "The vault's API version is too old",
+        "The storage module replaces the vault"
+      ],
+      "answer": 0,
+      "explain": "Deploy in incremental mode, or put the vault in the template, or manage this set of resources with a deployment stack that only deletes its own resources. And stop the pull request: someone almost deleted production."
+    },
+    {
+      "type": "learn",
+      "title": "Deployment stacks",
+      "body": [
+        "A **deployment stack** (`Microsoft.Resources/deploymentStacks`, generally available since 2024) is a deployment",
+        "that remembers which resources it manages:",
+        "",
+        "```bash",
+        "az stack group create -n shop-storage -g rg-shop-prod \\",
+        "  --template-file main.bicep --parameters main.prod.bicepparam \\",
+        "  --action-on-unmanage detachAll \\",
+        "  --deny-settings-mode denyDelete",
+        "```",
+        "",
+        "- `--action-on-unmanage`: what happens to a resource you remove from the template: `detachAll` (stop managing,",
+        "  keep it), `deleteResources` (delete resources, keep resource groups), `deleteAll` (delete resources and groups).",
+        "- `--deny-settings-mode`: `denyDelete` or `denyWriteAndDelete` puts a deny assignment on the managed resources, so",
+        "  nobody (not even an Owner) changes or deletes them outside the stack; `none` turns it off.",
+        "  `--deny-settings-excluded-principals` lets the pipeline's identity through.",
+        "",
+        "Start with `detachAll` and `denyDelete`: nothing is ever deleted by surprise, and the portal cannot delete",
+        "production by accident."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each setting to its effect.",
+      "pairs": [
+        [
+          "`--action-on-unmanage detachAll`",
+          "removed from the template, the resource is kept and no longer managed"
+        ],
+        [
+          "`--action-on-unmanage deleteResources`",
+          "removed from the template, the resource is deleted"
+        ],
+        [
+          "`--deny-settings-mode denyDelete`",
+          "nobody can delete managed resources outside the stack"
+        ],
+        [
+          "`--mode Complete` (plain deployment)",
+          "deletes everything in the group the template does not mention"
+        ]
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "azd, and where Terraform fits",
+      "body": [
+        "The **Azure Developer CLI** (`azd`) wraps infrastructure *and* app deployment for one project. `azure.yaml` lists",
+        "the services and where their code is; `infra/` holds the Bicep (or Terraform):",
+        "",
+        "```yaml",
+        "name: shop",
+        "services:",
+        "  api:",
+        "    project: ./src/Shop.Api",
+        "    language: dotnet",
+        "    host: appservice",
+        "```",
+        "",
+        "`azd up` = `azd provision` (deploy `infra/`) + `azd deploy` (build and push the code). `azd env new prod` keeps",
+        "a separate set of values per environment. It is great for getting a service to Azure quickly and for samples",
+        "(`azd init --template ...`); larger platforms usually split infrastructure and app pipelines.",
+        "",
+        "**Terraform** with the `azurerm` provider is the other common way to write Azure infrastructure, and the",
+        "**Terraform** topic teaches it. The differences that matter: Terraform keeps a **state file** you must store and",
+        "lock, and works across clouds and SaaS (DNS, GitHub, Datadog); Bicep has no state (Azure is the state), supports",
+        "every Azure resource type on day one, and needs no backend. Both have a plan step (`terraform plan`, what-if)."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Bicep or Terraform: where is it true?",
+      "buckets": [
+        "Bicep",
+        "Terraform",
+        "Both"
+      ],
+      "items": [
+        [
+          "Keeps a state file that must be stored and locked",
+          1
+        ],
+        [
+          "Shows planned changes before applying them",
+          2
+        ],
+        [
+          "Manages GitHub repositories and DNS at another provider in the same code",
+          1
+        ],
+        [
+          "Compiles to an ARM template",
+          0
+        ],
+        [
+          "Can be driven by azd",
+          2
+        ]
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Review the what-if, then write the safe deployment",
+      "image": "azure",
+      "prompt": [
+        "A teammate wants to deploy `~/infra` to production and pasted the what-if into the pull request:",
+        "`~/infra/whatif.txt`.",
+        "",
+        "1. `~/answers/deleted.txt`: the **names** of the resources this deployment would delete, sorted, one per line.",
+        "2. `~/answers/risky.txt`: the one **property** of the modified account whose change can break existing clients",
+        "   that use account keys (as written in the what-if, for example `properties.something`).",
+        "3. `~/deploy.sh`: two commands. First the **what-if** in the default (incremental) mode for `rg-shop-prod` with",
+        "   `--parameters main.prod.bicepparam`. Then an **`az stack group create`** named `shop-storage` for the same",
+        "   template and parameters, that keeps resources removed from the template (`detachAll`) and denies deletes",
+        "   (`denyDelete`). `dojo-azparse ~/deploy.sh` must accept both."
+      ],
+      "setup": [
+        "deploy.sh"
+      ],
+      "checks": [
+        {
+          "name": "what would be deleted",
+          "cmd": "diff <(printf '%s\\n' app-shop-api kv-shop-prod) ~/answers/deleted.txt",
+          "fail": "The `-` lines are deletes: the resource name is the last part of the type/name path."
+        },
+        {
+          "name": "the risky property",
+          "cmd": "cat ~/answers/risky.txt",
+          "expectOutput": "properties.allowSharedKeyAccess",
+          "fail": "Which `~` property turns off something clients may be using? (Account keys and SAS tokens signed with them.)"
+        },
+        {
+          "name": "az accepts both commands",
+          "cmd": "cd ~/infra && dojo-azparse ~/deploy.sh",
+          "fail": "`dojo-azparse ~/deploy.sh` shows which line az rejects."
+        },
+        {
+          "name": "an incremental what-if, then a stack that never deletes",
+          "cmd": "grep -E '^az deployment group what-if ' ~/deploy.sh | grep -E '(-g|--resource-group) rg-shop-prod' | grep -- 'main.prod.bicepparam' | grep -qv -i 'complete' && grep -E '^az stack group create ' ~/deploy.sh | grep -E '(-n|--name) shop-storage' | grep -E -- '--action-on-unmanage detachAll' | grep -qE -- '--deny-settings-mode denyDelete'",
+          "fail": "Line 1: `az deployment group what-if -g rg-shop-prod --parameters main.prod.bicepparam` (no Complete mode). Line 2: `az stack group create -n shop-storage -g rg-shop-prod --template-file main.bicep --parameters main.prod.bicepparam --action-on-unmanage detachAll --deny-settings-mode denyDelete`."
+        }
+      ],
+      "hints": [
+        "`grep '^  - Microsoft' ~/infra/whatif.txt` lists the deletes; `awk -F/ '{print $NF}'` keeps the names.",
+        "The modified account's lines start with `    ~`.",
+        "Put the two commands in `~/deploy.sh` with `cat > ~/deploy.sh <<'EOF'`, one per line."
+      ],
+      "solution": [
+        "grep '^  - Microsoft' ~/infra/whatif.txt | awk -F/ '{print $NF}' | sort > ~/answers/deleted.txt",
+        "echo properties.allowSharedKeyAccess > ~/answers/risky.txt",
+        "cat > ~/deploy.sh <<'EOF'",
+        "az deployment group what-if -g rg-shop-prod --parameters main.prod.bicepparam",
+        "az stack group create -n shop-storage -g rg-shop-prod --template-file main.bicep --parameters main.prod.bicepparam --action-on-unmanage detachAll --deny-settings-mode denyDelete",
+        "EOF",
+        "cd ~/infra && dojo-azparse ~/deploy.sh"
+      ],
+      "explain": "The review found both kinds of danger a what-if exists for: a mode that deletes things outside the change, and a security setting that is right but breaks clients until they move to managed identity. The stack makes the safe behaviour the default: nothing deleted by surprise, nothing deleted by hand."
+    }
+  ]
+}

@@ -119,6 +119,27 @@ const ART = {
   dbreplica: `<path d="M54 8 V44 C54 52 98 52 98 44 V8" ${B}/><ellipse cx="76" cy="8" rx="22" ry="5.5" ${F}/><path d="M54 20 C54 26 98 26 98 20 M54 32 C54 38 98 38 98 32" ${L}/>
     <path d="M18 26 V62 C18 70 62 70 62 62 V26" ${B}/><ellipse cx="40" cy="26" rx="22" ry="5.5" ${F}/><path d="M18 38 C18 44 62 44 62 38 M18 50 C18 56 62 56 62 50" ${L}/><circle cx="54" cy="60" r="2.2" ${A}/>
     <path d="M102 22 C114 34 112 56 70 68" ${L} fill="none" stroke-width="2" stroke-dasharray="3 2.5"/><path d="M76 63.5 L69.5 68.3 L76.8 71.5" ${L} fill="none" stroke-width="2"/>`,
+  // Azure builder (lab-azurebuild.js): an App Service plan instance (a 1U web host with a site window and a globe
+  // badge), a function host (the same chassis with an event bolt), a managed identity (a lanyard ID badge with a
+  // photo and a chip), a private endpoint (a network card whose plug sits in a subnet rail), and a blob storage
+  // account (three stacked containers of tiered blobs: hot, cool, archive)
+  appservice: `<rect x="10" y="14" width="100" height="50" rx="4" ${B}/><rect x="15" y="19" width="62" height="40" rx="2" ${S}/>
+    <rect x="15" y="19" width="62" height="7" rx="2" ${F}/><circle cx="19.5" cy="22.5" r="1.4" ${D}/><circle cx="24" cy="22.5" r="1.4" ${D}/>
+    <path d="M21 33 H50 M21 39 H44 M21 45 H54 M21 51 H40" ${L}/><circle cx="94" cy="32" r="10" ${F}/>
+    <path d="M84 32 H104 M94 22 C89 27 89 37 94 42 C99 37 99 27 94 22" ${L}/><circle cx="88" cy="54" r="2.2" ${A}/><circle cx="96" cy="54" r="2.2" ${D}/>`,
+  funcapp: `<rect x="10" y="14" width="100" height="50" rx="4" ${B}/><rect x="15" y="19" width="62" height="40" rx="2" ${S}/>
+    <path d="M21 27 L29 33 L21 39 M33 45 H50" ${L} stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 51 H44" ${L}/>
+    <path d="M97 18 L84 38 H93 L88 58 L104 34 H95 Z" ${A}/>`,
+  badge: `<path d="M48 4 L60 16 L72 4" ${L} fill="none" stroke-width="2.2"/><rect x="34" y="14" width="52" height="58" rx="6" ${B}/>
+    <rect x="52" y="10" width="16" height="8" rx="2" ${F}/><circle cx="60" cy="34" r="9" ${F}/><path d="M46 56 C46 46 74 46 74 56" ${F}/>
+    <path d="M42 62 H78 M42 67 H66" ${L}/><rect x="70" y="20" width="10" height="8" rx="1.5" ${A}/>`,
+  privatelink: `<rect x="6" y="56" width="108" height="8" rx="3" ${A}/><path d="M24 64 V70 M60 64 V70 M96 64 V70" ${L}/>
+    <rect x="28" y="10" width="64" height="34" rx="3" ${B}/><rect x="34" y="16" width="30" height="22" rx="1.5" ${F}/>
+    <path d="M38 22 H58 M38 27 H52 M38 32 H56" ${L}/><circle cx="78" cy="22" r="2.4" ${A}/><circle cx="78" cy="32" r="2.4" ${D}/>
+    <rect x="52" y="44" width="16" height="7" rx="1" ${F}/><path d="M56 51 V56 M64 51 V56" ${L} stroke-width="2.2"/>`,
+  blobstore: `${[0, 1, 2].map(i => `<rect x="${14 + i * 4}" y="${50 - i * 19}" width="${92 - i * 8}" height="16" rx="3" ${B}/>
+    ${Array.from({ length: 5 - i }, (_, j) => `<rect x="${20 + i * 4 + j * 15}" y="${54 - i * 19}" width="11" height="8" rx="1.5" ${i === 0 ? A : i === 1 ? F : D}/>`).join('')}`).join('')}
+    <circle cx="${100}" cy="58" r="2" ${A}/>`,
 };
 
 export const ARTS = Object.keys(ART);

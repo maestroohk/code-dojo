@@ -1,0 +1,232 @@
+{
+  "title": "Private endpoints and private DNS",
+  "summary": "Take a PaaS service off the internet with a private endpoint, make its name resolve to the private IP with the right private DNS zone, and tell inbound private endpoints from outbound VNet integration.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A private endpoint is a network card for a service",
+      "body": [
+        "Key Vault, Azure SQL, storage and most PaaS services have a **public endpoint** (`kv-shop-prod.vault.azure.net`",
+        "resolves to a public IP). A **private endpoint** puts a network interface for one resource into your subnet",
+        "(`snet-pe`, say `10.20.2.4`). Traffic from the VNet to that IP goes over the Microsoft backbone to the service.",
+        "Then you set the service's **public network access** to `Disabled`, and the internet cannot reach it at all.",
+        "",
+        "The catch is **DNS**. Your code (and the TLS certificate) still use the normal name. For that name to resolve to",
+        "`10.20.2.4` inside the VNet you need three things:",
+        "",
+        "1. a **private DNS zone** with the service's exact `privatelink` name (for Key Vault",
+        "   `privatelink.vaultcore.azure.net`);",
+        "2. a **virtual network link** from that zone to the VNet (or to the hub VNet whose DNS the spokes use);",
+        "3. a **DNS zone group** on the private endpoint, so it writes and maintains its A record in the zone.",
+        "",
+        "Step through the lookup below: it is the whole mechanism."
+      ],
+      "azviz": { "kind": "dns" }
+    },
+    {
+      "type": "mcq",
+      "prompt": "A developer runs `nslookup kv-shop-prod.vault.azure.net` on their laptop at home and gets a public IP, although the vault has a private endpoint. Is something broken?",
+      "options": [
+        "No: outside the VNet, public DNS answers; only resolvers that see the linked private zone return 10.20.2.4",
+        "Yes: the private endpoint failed to deploy",
+        "Yes: the zone must be linked to the internet too",
+        "Yes: private endpoints replace the public DNS record"
+      ],
+      "answer": 0,
+      "explain": "That split view is by design. Public DNS gets a CNAME to `kv-shop-prod.privatelink.vaultcore.azure.net`, which resolves publicly to the public IP. With public access disabled, the laptop then gets 403: the expected result. To reach it from a laptop, use a VPN (or Bastion) into the network and its DNS."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the private DNS zone names.",
+      "code": [
+        "Key Vault        __1__",
+        "Azure SQL        __2__",
+        "Blob storage     __3__",
+        "App Service      __4__"
+      ],
+      "blanks": [
+        "privatelink.vaultcore.azure.net",
+        "privatelink.database.windows.net",
+        "privatelink.blob.core.windows.net",
+        "privatelink.azurewebsites.net"
+      ],
+      "bank": [
+        "privatelink.vault.azure.net",
+        "privatelink.sql.azure.com",
+        "privatelink.storage.azure.net"
+      ],
+      "explain": "The zone name is not always the service's public suffix with `privatelink.` in front: Key Vault's public names end in `vault.azure.net`, its zone is `privatelink.vaultcore.azure.net`. Each storage sub-service (blob, file, queue, table, dfs) has its own zone. Copy names from Microsoft's \"Azure Private Endpoint private DNS zone values\" page, never from memory."
+    },
+    {
+      "type": "learn",
+      "title": "Inbound or outbound: two different features",
+      "body": [
+        "App Service has two network features that people mix up:",
+        "",
+        "| | VNet integration | Private endpoint for the app |",
+        "|---|---|---|",
+        "| Direction | **outbound**: the app's calls leave through your VNet | **inbound**: clients reach the app on a private IP |",
+        "| Lives in | a delegated subnet (`snet-app`) | any non-delegated subnet (`snet-pe`) |",
+        "| Needed to | reach private endpoints, peered VNets, on-premises | hide the app from the internet |",
+        "| DNS zone | uses the VNet's DNS for its lookups | `privatelink.azurewebsites.net` |",
+        "",
+        "An app that calls a private Key Vault needs **VNet integration** (outbound) and the vault's private endpoint. It",
+        "does not need its own private endpoint unless the *app* must also be private. With route-all on",
+        "(`vnetRouteAllEnabled: true`) all outbound traffic, not only private ranges, goes through the VNet, so its NSGs",
+        "and a NAT gateway or firewall apply to it."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Inbound or outbound?",
+      "buckets": [
+        "VNet integration (outbound)",
+        "Private endpoint (inbound)"
+      ],
+      "items": [
+        [
+          "The API must call SQL over its private endpoint",
+          0
+        ],
+        [
+          "Only the office network may open the admin app",
+          1
+        ],
+        [
+          "Calls to a partner over a site-to-site VPN",
+          0
+        ],
+        [
+          "Key Vault must not be reachable from the internet",
+          1
+        ],
+        [
+          "A fixed outbound IP through a NAT gateway",
+          0
+        ]
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each symptom to its cause.",
+      "pairs": [
+        [
+          "Inside the VNet the name resolves to a public IP",
+          "The private zone is missing, misnamed or not linked"
+        ],
+        [
+          "`403 ForbiddenByConnection` from the vault",
+          "The call arrived over the public endpoint while public access is disabled"
+        ],
+        [
+          "The zone exists and is linked, but has no A record",
+          "The private endpoint has no DNS zone group"
+        ],
+        [
+          "It works from a VM but not from the web app",
+          "The web app is not VNet-integrated"
+        ]
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Make the vault private, for real",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/vault-pe.bicep` puts `kv-shop-prod` behind a private endpoint, but the app still gets",
+        "`403 ForbiddenByConnection`. Fix the template:",
+        "",
+        "1. the private DNS zone must have the right name for Key Vault;",
+        "2. link the zone to `vnet-shop-prod` (`Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01`, child of",
+        "   the zone, `location: 'global'`, `registrationEnabled: false`, `virtualNetwork: { id: vnet.id }`);",
+        "3. give the private endpoint a DNS zone group (`Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01`,",
+        "   child of `pe`, named `default`) that points at the zone (`privateDnsZoneId: zone.id`);",
+        "4. disable public network access on the vault.",
+        "",
+        "It must lint clean: `dojo-lint ~/infra/vault-pe.bicep`. Inspect with `dojo-arm ~/infra/vault-pe.bicep | jq '.[] | .type'`."
+      ],
+      "setup": [
+        "pe.sh"
+      ],
+      "checks": [
+        {
+          "name": "it lints clean",
+          "cmd": "dojo-lint ~/infra/vault-pe.bicep",
+          "fail": "`dojo-lint ~/infra/vault-pe.bicep` shows what to fix."
+        },
+        {
+          "name": "the zone has Key Vault's name",
+          "cmd": "dojo-arm ~/infra/vault-pe.bicep | jq -r '.[] | select(.type == \"Microsoft.Network/privateDnsZones\") | .name'",
+          "expectOutput": "privatelink.vaultcore.azure.net",
+          "fail": "Key Vault private endpoints register in `privatelink.vaultcore.azure.net` (not `privatelink.vault.azure.net`)."
+        },
+        {
+          "name": "the zone is linked to the VNet",
+          "cmd": "dojo-arm ~/infra/vault-pe.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/privateDnsZones/virtualNetworkLinks\" and .properties.registrationEnabled == false and (.properties.virtualNetwork.id | test(\"vnet-shop-prod\")))] | length == 1'",
+          "fail": "Add one `virtualNetworkLinks` child of the zone with `virtualNetwork: { id: vnet.id }` and `registrationEnabled: false`."
+        },
+        {
+          "name": "the endpoint registers in the zone",
+          "cmd": "dojo-arm ~/infra/vault-pe.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/privateEndpoints/privateDnsZoneGroups\") | .properties.privateDnsZoneConfigs[].properties.privateDnsZoneId | test(\"privatelink.vaultcore.azure.net\")] | any'",
+          "fail": "Add a `privateDnsZoneGroups` child of `pe` with `privateDnsZoneConfigs: [ { name: 'vault', properties: { privateDnsZoneId: zone.id } } ]`."
+        },
+        {
+          "name": "public access is off",
+          "cmd": "dojo-arm ~/infra/vault-pe.bicep | jq -r '.[] | select(.type == \"Microsoft.KeyVault/vaults\") | .properties.publicNetworkAccess'",
+          "expectOutput": "Disabled",
+          "fail": "Set `publicNetworkAccess: 'Disabled'` on the vault."
+        }
+      ],
+      "hints": [
+        "`sed -i \"s/privatelink.vault.azure.net/privatelink.vaultcore.azure.net/; s/publicNetworkAccess: 'Enabled'/publicNetworkAccess: 'Disabled'/\" ~/infra/vault-pe.bicep`",
+        "Child resources: `resource link 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = { parent: zone, name: 'vnet-shop-prod', location: 'global', properties: { ... } }`.",
+        "`resource zoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = { parent: pe, name: 'default', properties: { privateDnsZoneConfigs: [ { name: 'vault', properties: { privateDnsZoneId: zone.id } } ] } }`"
+      ],
+      "solution": [
+        "sed -i \"s/privatelink.vault.azure.net/privatelink.vaultcore.azure.net/; s/publicNetworkAccess: 'Enabled'/publicNetworkAccess: 'Disabled'/\" ~/infra/vault-pe.bicep",
+        "cat >> ~/infra/vault-pe.bicep <<'EOF'",
+        "",
+        "resource link 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {",
+        "  parent: zone",
+        "  name: 'vnet-shop-prod'",
+        "  location: 'global'",
+        "  properties: {",
+        "    registrationEnabled: false",
+        "    virtualNetwork: { id: vnet.id }",
+        "  }",
+        "}",
+        "",
+        "resource zoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {",
+        "  parent: pe",
+        "  name: 'default'",
+        "  properties: {",
+        "    privateDnsZoneConfigs: [",
+        "      { name: 'vault', properties: { privateDnsZoneId: zone.id } }",
+        "    ]",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/vault-pe.bicep",
+        "dojo-arm ~/infra/vault-pe.bicep | jq -r '.[] | .type'"
+      ],
+      "explain": "All three DNS parts are needed: the right zone name, a link so the VNet's resolver looks in it, and a zone group so the endpoint's A record appears (and is updated or removed with it). In a hub-and-spoke network the zones usually live once in a central subscription, linked to the hub, and an Azure Policy (`DeployIfNotExists`) adds the zone group to every new private endpoint."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "dns-trap",
+      "title": "Build it: the private endpoint that resolves to a public IP",
+      "prompt": "In the **Azure builder**, solve **The private endpoint that resolves to a public IP**: read the DNS lines of the failing request, then fix the zone.",
+      "explain": "The builder shows the same three parts you just wrote in Bicep, and the exact DNS answer for each mistake."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "sql-private",
+      "title": "Build it: put SQL behind a private endpoint",
+      "prompt": "In the **Azure builder**, solve **Put SQL behind a private endpoint**: VNet integration for the app, a private endpoint and the SQL zone, then public access off.",
+      "explain": "Notice the order that keeps the app up: build the private path first, check it resolves privately, and only then disable public access."
+    }
+  ]
+}

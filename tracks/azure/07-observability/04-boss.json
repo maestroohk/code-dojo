@@ -1,0 +1,195 @@
+{
+  "title": "Boss: the Friday morning incident",
+  "summary": "Orders fail and the order worker is stuck. From the workspace alone: the window, the early warning, the denied identity and its fix, and an alert so it pages someone next time.",
+  "kind": "boss",
+  "minutes": 25,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "10:00, Friday",
+      "body": [
+        "Support says customers could not order for a while, and the order worker has not sent a message to Service Bus",
+        "for two hours. You have the workspace (`kql`, with `now()` at 10:00), the exports a teammate pasted into the",
+        "ticket in `~/incident`, and the alert Bicep in `~/infra`. Write each answer so it can go into the incident",
+        "report: a query anyone can rerun."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "When did orders fail, and was there a warning?",
+      "image": "azure",
+      "prompt": [
+        "1. `~/answers/window.kql`: for failed `POST /orders` requests: `First` (earliest `TimeGenerated`), `Last` (latest)",
+        "   and `Failed` (how many), in one row.",
+        "2. `~/answers/warning.kql`: the trace lines (`AppTraces`) whose message has the term `pool`: `FirstWarning`",
+        "   (earliest time) and `Warnings` (how many), in one row.",
+        "",
+        "How many minutes of warning did the team have before the first failure?"
+      ],
+      "setup": [
+        "boss-incident.sh"
+      ],
+      "checks": [
+        {
+          "name": "the failure window",
+          "cmd": "diff <(kql -f ~/answers/window.kql --csv) /opt/dojo/state/window.csv",
+          "fail": "`AppRequests | where Name == \"POST /orders\" and Success == false | summarize First = min(TimeGenerated), Last = max(TimeGenerated), Failed = count()`"
+        },
+        {
+          "name": "the early warning",
+          "cmd": "diff <(kql -f ~/answers/warning.kql --csv) /opt/dojo/state/warning.csv",
+          "fail": "`AppTraces | where Message has \"pool\" | summarize FirstWarning = min(TimeGenerated), Warnings = count()`"
+        }
+      ],
+      "hints": [
+        "Look first: `kql 'AppRequests | where Name == \"POST /orders\" and Success == false | take 3'`.",
+        "One `summarize` can hold several aggregates: `summarize First = min(TimeGenerated), Last = max(TimeGenerated), Failed = count()`.",
+        "`has \"pool\"` matches the whole word; then `summarize FirstWarning = min(TimeGenerated), Warnings = count()`."
+      ],
+      "solution": [
+        "cat > ~/answers/window.kql <<'EOF'",
+        "AppRequests",
+        "| where Name == \"POST /orders\" and Success == false",
+        "| summarize First = min(TimeGenerated), Last = max(TimeGenerated), Failed = count()",
+        "EOF",
+        "cat > ~/answers/warning.kql <<'EOF'",
+        "AppTraces",
+        "| where Message has \"pool\"",
+        "| summarize FirstWarning = min(TimeGenerated), Warnings = count()",
+        "EOF",
+        "kql -f ~/answers/window.kql; kql -f ~/answers/warning.kql"
+      ],
+      "explain": "The pool warnings started about five minutes before the first failure: a log line at Warning level nobody alerted on. That is the incident report's \"what could have caught it earlier\"."
+    },
+    {
+      "type": "terminal",
+      "title": "Who is Key Vault refusing?",
+      "image": "azure",
+      "prompt": [
+        "The vault's audit log is in `AzureDiagnostics` (`ResourceProvider == \"MICROSOFT.KEYVAULT\"`).",
+        "",
+        "1. `~/answers/denied.kql`: the requests Key Vault refused (`ResultSignature == \"Forbidden\"`), counted by the",
+        "   identity's **name** and the **secret** it asked for. Columns: `Identity` (the last part of",
+        "   `identity_claim_xms_mirid_s`, after `userAssignedIdentities/`), `Secret` (from `requestUri_s`, between",
+        "   `secrets/` and `?`), `Denied` (the count) and `FirstSeen` (earliest time). Use `extract()`.",
+        "2. `~/fix.sh`: the `az role assignment create` command that gives that identity the least role it needs, on the",
+        "   vault only. Use the principal id from `~/incident/identity.json` (`--assignee-object-id` with",
+        "   `--assignee-principal-type ServicePrincipal`) and the vault id from `~/incident/vault.json` as `--scope`.",
+        "   `dojo-azparse ~/fix.sh` must accept it."
+      ],
+      "setup": [
+        "boss-denied.sh"
+      ],
+      "checks": [
+        {
+          "name": "the denied identity and secret",
+          "cmd": "diff <(kql -f ~/answers/denied.kql --csv | sort) <(sort /opt/dojo/state/denied.csv)",
+          "fail": "`extend Identity = extract(\"userAssignedIdentities/([^/]+)\", 1, identity_claim_xms_mirid_s), Secret = extract(\"secrets/([^?]+)\", 1, requestUri_s)` then `summarize Denied = count(), FirstSeen = min(TimeGenerated) by Identity, Secret`."
+        },
+        {
+          "name": "az accepts the fix",
+          "cmd": "dojo-azparse ~/fix.sh",
+          "fail": "`dojo-azparse ~/fix.sh` shows which part az rejects."
+        },
+        {
+          "name": "least role, on the vault, for that identity",
+          "cmd": "grep 'az role assignment create' ~/fix.sh | grep -F -- \"$(jq -r .principalId ~/incident/identity.json)\" | grep -F -- '--scope /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod/providers/Microsoft.KeyVault/vaults/kv-shop-prod' | grep -q -- '--role \"Key Vault Secrets User\"'",
+          "fail": "One command: `--role \"Key Vault Secrets User\"`, the identity's `principalId` as `--assignee-object-id`, `--assignee-principal-type ServicePrincipal`, and the vault's id as `--scope`."
+        }
+      ],
+      "hints": [
+        "`kql 'AzureDiagnostics | where ResultSignature == \"Forbidden\" | take 2'` shows the columns.",
+        "`extract(\"userAssignedIdentities/([^/]+)\", 1, identity_claim_xms_mirid_s)` returns capture group 1.",
+        "`echo \"az role assignment create --role \\\"Key Vault Secrets User\\\" --assignee-object-id $(jq -r .principalId ~/incident/identity.json) --assignee-principal-type ServicePrincipal --scope $(jq -r .id ~/incident/vault.json)\" > ~/fix.sh`"
+      ],
+      "solution": [
+        "cat > ~/answers/denied.kql <<'EOF'",
+        "AzureDiagnostics",
+        "| where ResourceProvider == \"MICROSOFT.KEYVAULT\" and ResultSignature == \"Forbidden\"",
+        "| extend Identity = extract(\"userAssignedIdentities/([^/]+)\", 1, identity_claim_xms_mirid_s), Secret = extract(\"secrets/([^?]+)\", 1, requestUri_s)",
+        "| summarize Denied = count(), FirstSeen = min(TimeGenerated) by Identity, Secret",
+        "EOF",
+        "kql -f ~/answers/denied.kql",
+        "echo \"az role assignment create --role \\\"Key Vault Secrets User\\\" --assignee-object-id $(jq -r .principalId ~/incident/identity.json) --assignee-principal-type ServicePrincipal --scope $(jq -r .id ~/incident/vault.json)\" > ~/fix.sh",
+        "cat ~/fix.sh",
+        "dojo-azparse ~/fix.sh"
+      ],
+      "explain": "The worker moved to a new user-assigned identity at 08:00 and nobody granted it the role. The audit log names the caller and the secret precisely, so the fix is one least-privilege assignment, not \"give it Contributor\". `--assignee-object-id` with the principal type skips a Graph lookup, which also avoids replication delays right after an identity is created."
+    },
+    {
+      "type": "terminal",
+      "title": "Page someone next time",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/alerts.bicep` has the workspace and the action group `oncall`. Add a log search alert",
+        "(`Microsoft.Insights/scheduledQueryRules@2023-12-01`, named `alert-kv-denied`, `location: location`) that:",
+        "",
+        "- runs on the workspace (`scopes: [ law.id ]`), every 5 minutes over 15 minutes (`PT5M`, `PT15M`);",
+        "- counts Key Vault requests refused with `Forbidden` in `AzureDiagnostics`, and fires when the count is",
+        "  **greater than 0** (`timeAggregation: 'Count'`, one failing period of one);",
+        "- is severity 2 and notifies `oncall`.",
+        "",
+        "It must lint clean."
+      ],
+      "setup": [
+        "boss-alert.sh"
+      ],
+      "checks": [
+        {
+          "name": "it lints clean",
+          "cmd": "dojo-lint ~/infra/alerts.bicep",
+          "fail": "`dojo-lint ~/infra/alerts.bicep` shows what to fix."
+        },
+        {
+          "name": "the rule watches refused vault requests",
+          "cmd": "dojo-arm ~/infra/alerts.bicep | jq -r '.[] | select(.type == \"Microsoft.Insights/scheduledQueryRules\" and .name == \"alert-kv-denied\") | .properties.criteria.allOf[0] | \"\\(.query)|\\(.timeAggregation)|\\(.operator)|\\(.threshold)\"'",
+          "expectMatch": "AzureDiagnostics.*Forbidden.*\\|Count\\|GreaterThan\\|0$",
+          "fail": "The query should select `AzureDiagnostics` rows with `ResultSignature == \"Forbidden\"`, with `timeAggregation: 'Count'`, `operator: 'GreaterThan'`, `threshold: 0`."
+        },
+        {
+          "name": "schedule, severity, scope and action",
+          "cmd": "dojo-arm ~/infra/alerts.bicep | jq -r '.[] | select(.type == \"Microsoft.Insights/scheduledQueryRules\" and .name == \"alert-kv-denied\") | .properties | \"\\(.evaluationFrequency) \\(.windowSize) \\(.severity) \\(.scopes[0] | test(\"workspaces\")) \\(.actions.actionGroups[0] | test(\"ag-shop-oncall\"))\"'",
+          "expectOutput": "PT5M PT15M 2 true true",
+          "fail": "`evaluationFrequency: 'PT5M'`, `windowSize: 'PT15M'`, `severity: 2`, `scopes: [ law.id ]`, `actions: { actionGroups: [ oncall.id ] }`."
+        }
+      ],
+      "hints": [
+        "Lesson 3's alert has the full shape: copy its structure.",
+        "The query: `'AzureDiagnostics | where ResourceProvider == \"MICROSOFT.KEYVAULT\" and ResultSignature == \"Forbidden\"'` (Bicep strings use single quotes outside, so double quotes inside are fine).",
+        "`failingPeriods: { numberOfEvaluationPeriods: 1, minFailingPeriodsToAlert: 1 }` inside the criterion."
+      ],
+      "solution": [
+        "cat >> ~/infra/alerts.bicep <<'EOF'",
+        "",
+        "resource kvDenied 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = {",
+        "  name: 'alert-kv-denied'",
+        "  location: location",
+        "  properties: {",
+        "    displayName: 'Key Vault is refusing an identity'",
+        "    severity: 2",
+        "    enabled: true",
+        "    scopes: [ law.id ]",
+        "    evaluationFrequency: 'PT5M'",
+        "    windowSize: 'PT15M'",
+        "    criteria: {",
+        "      allOf: [",
+        "        {",
+        "          query: 'AzureDiagnostics | where ResourceProvider == \"MICROSOFT.KEYVAULT\" and ResultSignature == \"Forbidden\"'",
+        "          timeAggregation: 'Count'",
+        "          operator: 'GreaterThan'",
+        "          threshold: 0",
+        "          failingPeriods: { numberOfEvaluationPeriods: 1, minFailingPeriodsToAlert: 1 }",
+        "        }",
+        "      ]",
+        "    }",
+        "    actions: { actionGroups: [ oncall.id ] }",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/alerts.bicep",
+        "dojo-arm ~/infra/alerts.bicep | jq '.[] | select(.name == \"alert-kv-denied\") | .properties.criteria'"
+      ],
+      "explain": "A denied secret read is almost always a deployment mistake (a new identity, a missing role, a network change) and it silently breaks a feature. Alerting on it turns a two-hour outage into a page at 08:05. In the incident report: the fix (the role), the detection (this alert, plus one on the pool warnings), and the prevention (the role assignment in the same Bicep as the identity)."
+    }
+  ]
+}

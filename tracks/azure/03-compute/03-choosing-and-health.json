@@ -1,0 +1,237 @@
+{
+  "title": "Choosing compute, and health that tells the truth",
+  "summary": "App Service, Container Apps, Functions or AKS for a given workload, and liveness against readiness health endpoints in ASP.NET Core, graded over HTTP.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Which one?",
+      "body": [
+        "| Need | Usually |",
+        "|---|---|",
+        "| A web app or API, one or a few services, the team wants the least to run | **App Service** |",
+        "| Several containerised services, scale to zero, queue-driven workers, Dapr, revisions | **Container Apps** |",
+        "| Code that runs on events (queues, timers, blobs, webhooks), bursts, short runs | **Functions** (Flex Consumption) |",
+        "| Many teams on one platform, custom operators, service mesh, GPUs scheduling, full Kubernetes API | **AKS** |",
+        "",
+        "**AKS** gives you the whole Kubernetes API (see the **Kubernetes** topic), and with it the work: node pool",
+        "upgrades, cluster add-ons, ingress controllers, network policy, capacity planning. AKS Automatic removes some of",
+        "that, not all. Choose it when you need what only Kubernetes gives, and you have people to run it. A team of",
+        "five with three APIs is almost always better served by App Service or Container Apps.",
+        "",
+        "Questions for the design review: *How does it scale, and on what signal? What does it cost at zero traffic? How",
+        "do we deploy without downtime? Where do logs go? What breaks if one instance dies?*"
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Where would you run each one?",
+      "buckets": [
+        "App Service",
+        "Container Apps",
+        "Functions"
+      ],
+      "items": [
+        [
+          "An ASP.NET Core API for the shop's admin site",
+          0
+        ],
+        [
+          "Six microservices in containers that call each other by name",
+          1
+        ],
+        [
+          "Resize every image uploaded to a container",
+          2
+        ],
+        [
+          "A nightly report job, 4 minutes long",
+          2
+        ],
+        [
+          "A worker draining a queue, idle most of the day, needs a custom native library in its image",
+          1
+        ],
+        [
+          "A Blazor Server app with deployment slots for staged releases",
+          0
+        ]
+      ],
+      "explain": "Event-driven and short: Functions. Containers, several services, a custom image, scale to zero: Container Apps. A classic web app that wants slots and the simplest operations: App Service. Several answers can work; the point is to give the reason."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A team of six asks for AKS \"so we can scale\" for two ASP.NET Core APIs. Which review comment is best?",
+      "options": [
+        "Container Apps or App Service scale these on HTTP load without a cluster to upgrade; what do you need that only the Kubernetes API gives?",
+        "Approved: Kubernetes is always the most scalable choice",
+        "Use VMs with a load balancer instead; managed services are slower",
+        "Functions, because everything should be serverless"
+      ],
+      "answer": 0,
+      "explain": "Both alternatives scale out automatically. AKS is right when you need its API (operators, custom scheduling, a platform for many teams) and can staff its operations."
+    },
+    {
+      "type": "learn",
+      "title": "Liveness and readiness",
+      "body": [
+        "A health endpoint answers one question, so have one per question:",
+        "",
+        "- **Liveness** (`/healthz/live`): *is this process working?* Checks only the instance itself. If it fails, restart",
+        "  or replace the instance.",
+        "- **Readiness** (`/healthz/ready`): *can this instance serve traffic right now?* May include dependencies such as",
+        "  the database. If it fails, stop sending requests, but do not restart.",
+        "",
+        "Container Apps (and AKS) have both probe kinds. App Service has one **health check path** that replaces failing",
+        "instances, and never more than half of them: point it at the **liveness** endpoint. If it pointed at a check of",
+        "the shared database, a database blip would mark every instance unhealthy at once, and replacing them would not",
+        "help.",
+        "",
+        "ASP.NET Core has this built in (no extra package): `AddHealthChecks()`, checks with **tags**, and",
+        "`MapHealthChecks(path, new HealthCheckOptions { Predicate = c => c.Tags.Contains(\"ready\") })`. Healthy and",
+        "Degraded answer **200**; Unhealthy answers **503** with the text `Unhealthy`."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each failure to the endpoint that should report it.",
+      "pairs": [
+        [
+          "The process is deadlocked and answers nothing",
+          "Liveness: restart the instance"
+        ],
+        [
+          "The database is unreachable for a minute",
+          "Readiness: take it out of rotation, do not restart"
+        ],
+        [
+          "The app is still loading its cache at start-up",
+          "Readiness (or a startup probe)"
+        ],
+        [
+          "The instance's disk is full",
+          "Liveness: replace the instance"
+        ]
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "Put a zero-downtime App Service release in order.",
+      "lines": [
+        "Deploy the new build to the staging slot",
+        "Smoke-test the staging host name against the staging database",
+        "Swap staging into production (instances warm up first)",
+        "Watch errors and latency for the next minutes",
+        "If something is wrong, swap again to roll back"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A readiness check calls the payment provider's API on every probe, every 10 seconds, from 12 replicas. What is wrong with it?",
+      "options": [
+        "It turns a third party's hiccup into all replicas leaving rotation, and sends them constant traffic; check what this instance needs to serve, cheaply",
+        "Nothing: more checks are always safer",
+        "Readiness probes cannot make HTTP calls",
+        "It should be a liveness check instead"
+      ],
+      "answer": 0,
+      "explain": "Health checks should be fast, local and about this instance. An external dependency that every replica shares is better watched by an alert and handled by timeouts and circuit breakers in the code."
+    },
+    {
+      "type": "code",
+      "framework": "web",
+      "title": "Liveness and readiness endpoints",
+      "prompt": [
+        "The shop's API keeps the state of its database connection in a `DbState` singleton (in this exercise an",
+        "endpoint flips it, so the tests can break the database). Add ASP.NET Core health checks:",
+        "",
+        "- `GET /healthz/live` answers **200** `Healthy` whenever the process runs, **even when the database is down**",
+        "  (it checks the instance only);",
+        "- `GET /healthz/ready` answers **200** `Healthy` when `DbState.Up` is true and **503** `Unhealthy` when it is",
+        "  false;",
+        "- keep `POST /admin/db?up=false` (it sets `DbState.Up`) and `GET /` as they are.",
+        "",
+        "Use `AddHealthChecks()` with a tag on each check, a class `DatabaseCheck : IHealthCheck` that reads `DbState`,",
+        "and `MapHealthChecks` with a `Predicate` per path. You need `using Microsoft.Extensions.Diagnostics.HealthChecks;`",
+        "and `using Microsoft.AspNetCore.Diagnostics.HealthChecks;`. **Run checks** starts the app and calls it."
+      ],
+      "starter": [
+        "using Microsoft.Extensions.Diagnostics.HealthChecks;",
+        "using Microsoft.AspNetCore.Diagnostics.HealthChecks;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddSingleton<DbState>();",
+        "",
+        "var app = builder.Build();",
+        "app.MapGet(\"/\", () => \"shop-api\");",
+        "app.MapPost(\"/admin/db\", (bool up, DbState db) => { db.Up = up; return Results.NoContent(); });",
+        "app.Run();",
+        "",
+        "class DbState { public bool Up { get; set; } = true; }"
+      ],
+      "solution": [
+        "using Microsoft.Extensions.Diagnostics.HealthChecks;",
+        "using Microsoft.AspNetCore.Diagnostics.HealthChecks;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddSingleton<DbState>();",
+        "builder.Services.AddHealthChecks()",
+        "    .AddCheck(\"self\", () => HealthCheckResult.Healthy(), tags: [\"live\"])",
+        "    .AddCheck<DatabaseCheck>(\"database\", tags: [\"ready\"]);",
+        "",
+        "var app = builder.Build();",
+        "app.MapGet(\"/\", () => \"shop-api\");",
+        "app.MapPost(\"/admin/db\", (bool up, DbState db) => { db.Up = up; return Results.NoContent(); });",
+        "app.MapHealthChecks(\"/healthz/live\", new HealthCheckOptions { Predicate = c => c.Tags.Contains(\"live\") });",
+        "app.MapHealthChecks(\"/healthz/ready\", new HealthCheckOptions { Predicate = c => c.Tags.Contains(\"ready\") });",
+        "app.Run();",
+        "",
+        "class DbState { public bool Up { get; set; } = true; }",
+        "",
+        "class DatabaseCheck(DbState db) : IHealthCheck",
+        "{",
+        "    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default) =>",
+        "        Task.FromResult(db.Up ? HealthCheckResult.Healthy(\"database reachable\") : HealthCheckResult.Unhealthy(\"database unreachable\"));",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        var live = await http.GetAsync(\"/healthz/live\");",
+        "        DojoWeb.Status(\"GET /healthz/live answers 200\", 200, live);",
+        "        Dojo.Eq(\"GET /healthz/live says Healthy\", \"Healthy\", await DojoWeb.Text(live));",
+        "        var ready = await http.GetAsync(\"/healthz/ready\");",
+        "        DojoWeb.Status(\"GET /healthz/ready answers 200 while the database is up\", 200, ready);",
+        "        var down = await http.PostAsync(\"/admin/db?up=false\", null);",
+        "        DojoWeb.Status(\"POST /admin/db?up=false still works\", 204, down);",
+        "        var ready2 = await http.GetAsync(\"/healthz/ready\");",
+        "        DojoWeb.Status(\"GET /healthz/ready answers 503 when the database is down\", 503, ready2);",
+        "        Dojo.Eq(\"GET /healthz/ready says Unhealthy\", \"Unhealthy\", await DojoWeb.Text(ready2));",
+        "        var live2 = await http.GetAsync(\"/healthz/live\");",
+        "        DojoWeb.Status(\"GET /healthz/live still answers 200 when the database is down\", 200, live2);",
+        "        Dojo.Eq(\"GET / still works\", \"shop-api\", await DojoWeb.Text(await http.GetAsync(\"/\")));",
+        "    }",
+        "}"
+      ],
+      "require": [
+        {
+          "pattern": "AddHealthChecks\\(",
+          "message": "Uses the built-in health checks (AddHealthChecks)"
+        },
+        {
+          "pattern": "IHealthCheck",
+          "message": "The database check is an IHealthCheck"
+        }
+      ],
+      "hints": [
+        "Register checks with tags: `builder.Services.AddHealthChecks().AddCheck(\"self\", () => HealthCheckResult.Healthy(), tags: [\"live\"])`.",
+        "`class DatabaseCheck(DbState db) : IHealthCheck` returns `HealthCheckResult.Unhealthy(...)` when `db.Up` is false; add it with `.AddCheck<DatabaseCheck>(\"database\", tags: [\"ready\"])`.",
+        "`app.MapHealthChecks(\"/healthz/ready\", new HealthCheckOptions { Predicate = c => c.Tags.Contains(\"ready\") });` and the same for live."
+      ],
+      "explain": "Now the platform can act on the right signal: App Service's health check (or a liveness probe) on `/healthz/live` replaces broken instances, and a readiness probe on `/healthz/ready` stops traffic to an instance that cannot reach its database without restarting it."
+    }
+  ]
+}

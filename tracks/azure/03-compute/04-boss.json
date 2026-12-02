@@ -1,0 +1,188 @@
+{
+  "title": "Boss: the release that wrote to the wrong database",
+  "summary": "A slot swap that broke configuration, a health check that took the site down during a database failover, and a canary release on Container Apps: three tickets from real artefacts.",
+  "kind": "boss",
+  "minutes": 28,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A bad Tuesday",
+      "body": [
+        "Three tickets from one week of releases. Each comes with what the team pasted: CLI output, an activity log, a",
+        "timeline. There is no subscription here: you fix the **Bicep** (checked on what it compiles to) and write the",
+        "**commands** for the live fix (checked by the real `az`, which parses them and stops at `Please run 'az login'`;",
+        "`dojo-azparse FILE` shows you the same)."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Ticket 1: orders went to shopdb-staging",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/timeline.txt` and the settings both slots printed after the swap",
+        "(`~/incident/appsettings-production.json`, `~/incident/appsettings-staging.json`: `slotSetting: true` means",
+        "sticky).",
+        "",
+        "1. Write the name of the setting that should have been sticky and was not to `~/answers/setting.txt`.",
+        "2. Fix `~/infra/main.bicep` so the setting stays with its slot from now on (keep what is already sticky). It",
+        "   must lint clean.",
+        "3. Write `~/fix.sh` with the two commands that repair the live app now: production's `Shop__Database` back to",
+        "   database `shopdb` and the staging slot's to `shopdb-staging`, each **as a slot setting**",
+        "   (`az webapp config appsettings set -g rg-shop-prod -n app-shop-api [--slot staging] --slot-settings",
+        "   \"Shop__Database=...\"`; the full value is in the JSON). `dojo-azparse ~/fix.sh` must accept both."
+      ],
+      "setup": [
+        "boss-swap.sh"
+      ],
+      "checks": [
+        {
+          "name": "the setting that should be sticky",
+          "cmd": "cat ~/answers/setting.txt",
+          "expectOutput": "Shop__Database",
+          "fail": "Compare the two slots: which setting has `slotSetting: false` but describes the environment, not the version?"
+        },
+        {
+          "name": "the Bicep makes it sticky",
+          "cmd": "dojo-lint ~/infra/main.bicep && dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Web/sites/config\") | .properties.appSettingNames | sort | join(\",\")'",
+          "expectOutput": "APPLICATIONINSIGHTS_CONNECTION_STRING,ASPNETCORE_ENVIRONMENT,Shop__Database",
+          "fail": "Add `'Shop__Database'` to `appSettingNames` in the `slotConfigNames` resource, keeping the two names already there, and keep it lint clean."
+        },
+        {
+          "name": "az accepts the live fix",
+          "cmd": "dojo-azparse ~/fix.sh",
+          "fail": "`dojo-azparse ~/fix.sh` shows which line az rejects."
+        },
+        {
+          "name": "each slot gets its own database, sticky",
+          "cmd": "python3 /opt/dojo/files/check.py fix",
+          "expectOutput": "ok",
+          "fail": "One command for production (`Database=shopdb`) and one with `--slot staging` (`Database=shopdb-staging`), both with `--slot-settings`."
+        }
+      ],
+      "hints": [
+        "`jq -r '.[] | \"\\(.name) sticky=\\(.slotSetting)\"' ~/incident/appsettings-production.json`",
+        "In the Bicep: `appSettingNames: [ 'ASPNETCORE_ENVIRONMENT', 'APPLICATIONINSIGHTS_CONNECTION_STRING', 'Shop__Database' ]` (edit with `nano` or `sed -i`).",
+        "`az webapp config appsettings set -g rg-shop-prod -n app-shop-api --slot-settings \"Shop__Database=Server=tcp:sql-shop-prod.database.windows.net;Database=shopdb;Authentication=Active Directory Default\"`, then the same with `--slot staging` and `shopdb-staging`."
+      ],
+      "solution": [
+        "jq -r '.[] | \"\\(.name) sticky=\\(.slotSetting)\"' ~/incident/appsettings-production.json",
+        "echo Shop__Database > ~/answers/setting.txt",
+        "sed -i \"s/appSettingNames: \\[ 'ASPNETCORE_ENVIRONMENT', 'APPLICATIONINSIGHTS_CONNECTION_STRING' \\]/appSettingNames: [ 'ASPNETCORE_ENVIRONMENT', 'APPLICATIONINSIGHTS_CONNECTION_STRING', 'Shop__Database' ]/\" ~/infra/main.bicep",
+        "dojo-lint ~/infra/main.bicep",
+        "cat > ~/fix.sh <<'EOF'",
+        "az webapp config appsettings set -g rg-shop-prod -n app-shop-api --slot-settings \"Shop__Database=Server=tcp:sql-shop-prod.database.windows.net;Database=shopdb;Authentication=Active Directory Default\"",
+        "az webapp config appsettings set -g rg-shop-prod -n app-shop-api --slot staging --slot-settings \"Shop__Database=Server=tcp:sql-shop-prod.database.windows.net;Database=shopdb-staging;Authentication=Active Directory Default\"",
+        "EOF",
+        "dojo-azparse ~/fix.sh"
+      ],
+      "explain": "A non-sticky connection string travels with the code on a swap, so production got staging's database. The real fix is in the Bicep (`slotConfigNames`), so the next deployment cannot undo it; the commands only repair today. Then the data clean-up: the orders written to `shopdb-staging` since 10:00 must be copied back, which is why the postmortem should also ask why staging could write production-shaped orders at all."
+    },
+    {
+      "type": "terminal",
+      "title": "Ticket 2: a 3-minute database failover took the site down for 10",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/activity-log.txt` and `~/incident/notes.md`. During a planned SQL failover, App Service's health",
+        "check took the only instance of `app-shop-web` out of rotation, and later replaced it with a cold one.",
+        "",
+        "Fix `~/infra/main.bicep` so this cannot happen again:",
+        "",
+        "1. the health check uses the endpoint that checks **only the instance**;",
+        "2. the plan runs **at least two** instances (the health check can only remove a bad instance when another one",
+        "   is left; it never removes more than half);",
+        "3. do not take an instance out after just **2** failed pings: remove `WEBSITE_HEALTHCHECK_MAXPINGFAILURES` (the",
+        "   default is 10) or set it to 5 or more.",
+        "",
+        "It must lint clean."
+      ],
+      "setup": [
+        "boss-health.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "the health check looks at the instance only",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Web/sites\") | .properties.siteConfig.healthCheckPath'",
+          "expectOutput": "/healthz/live",
+          "fail": "`/healthz/ready` includes the shared database, so every instance fails together. Point `healthCheckPath` at `/healthz/live`."
+        },
+        {
+          "name": "at least two instances",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -e '.[] | select(.type == \"Microsoft.Web/serverfarms\") | .sku.capacity >= 2'",
+          "fail": "Set the plan's `sku: { name: 'P0v3', capacity: 2 }` (or more)."
+        },
+        {
+          "name": "not after two failed pings",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -e '[.[] | select(.type == \"Microsoft.Web/sites\") | .properties.siteConfig.appSettings[]? | select(.name == \"WEBSITE_HEALTHCHECK_MAXPINGFAILURES\") | .value | tonumber] | all(. >= 5)'",
+          "fail": "Remove the `WEBSITE_HEALTHCHECK_MAXPINGFAILURES` setting or set it to `'5'` or more."
+        }
+      ],
+      "hints": [
+        "`sed -i \"s#/healthz/ready#/healthz/live#\" ~/infra/main.bicep`",
+        "`sed -i 's/capacity: 1/capacity: 2/' ~/infra/main.bicep`",
+        "Change `value: '2'` to `value: '10'` on the max ping failures line, or delete the setting (and an empty `appSettings: []` is fine)."
+      ],
+      "solution": [
+        "sed -i \"s#/healthz/ready#/healthz/live#\" ~/infra/main.bicep",
+        "sed -i 's/capacity: 1/capacity: 2/' ~/infra/main.bicep",
+        "sed -i \"s/{ name: 'WEBSITE_HEALTHCHECK_MAXPINGFAILURES', value: '2' }/{ name: 'WEBSITE_HEALTHCHECK_MAXPINGFAILURES', value: '10' }/\" ~/infra/main.bicep",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | {type, sku, health: .properties.siteConfig.healthCheckPath}'"
+      ],
+      "explain": "A health check should answer \"replace this instance?\", and a database outage is not that question: new instances cannot reach the database either. With one instance there is nothing to fail over to; with two, a single broken instance is replaced while the other serves. The database failover itself should be absorbed by retries in the app (the data module)."
+    },
+    {
+      "type": "terminal",
+      "title": "Ticket 3: ship 1.5.0 to 10% of the traffic",
+      "image": "azure",
+      "prompt": [
+        "`~/incident/revisions.json` is `az containerapp revision list` for `ca-shop-api`: revision `ca-shop-api--v142`",
+        "(image 1.4.2) serves all traffic. `~/infra/main.bicep` deploys image 1.5.0 with `revisionSuffix: 'v150'`, but",
+        "in `Single` mode that would replace 1.4.2 for everyone at once.",
+        "",
+        "Change it to a canary: `activeRevisionsMode: 'Multiple'`, and `ingress.traffic` sending **90** to the current",
+        "revision (take its exact name from the JSON) and **10** to `ca-shop-api--v150`. Weights must add up to 100. It",
+        "must lint clean."
+      ],
+      "setup": [
+        "boss-canary.sh"
+      ],
+      "checks": [
+        {
+          "name": "it compiles and lints clean",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` shows what to fix."
+        },
+        {
+          "name": "several revisions can be active",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.App/containerApps\") | .properties.configuration.activeRevisionsMode'",
+          "expectOutput": "Multiple",
+          "fail": "Set `activeRevisionsMode: 'Multiple'`."
+        },
+        {
+          "name": "90 / 10 between the right revisions",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.App/containerApps\") | .properties.configuration.ingress.traffic | sort_by(.revisionName) | map(\"\\(.revisionName)=\\(.weight)\") | join(\" \")'",
+          "expectOutput": "ca-shop-api--v142=90 ca-shop-api--v150=10",
+          "fail": "`ingress: { external: true, targetPort: 8080, traffic: [ { revisionName: 'ca-shop-api--v142', weight: 90 }, { revisionName: 'ca-shop-api--v150', weight: 10 } ] }`."
+        }
+      ],
+      "hints": [
+        "`jq -r '.[] | select(.properties.active) | .name' ~/incident/revisions.json` gives the revision serving today.",
+        "A revision's name is `<app>--<revisionSuffix>`, so the new one is `ca-shop-api--v150`.",
+        "Replace the `ingress` line with `ingress: { external: true, targetPort: 8080, traffic: [ { revisionName: 'ca-shop-api--v142', weight: 90 }, { revisionName: 'ca-shop-api--v150', weight: 10 } ] }`."
+      ],
+      "solution": [
+        "jq -r '.[] | select(.properties.active) | .name' ~/incident/revisions.json",
+        "sed -i \"s/activeRevisionsMode: 'Single'/activeRevisionsMode: 'Multiple'/\" ~/infra/main.bicep",
+        "sed -i \"s/ingress: { external: true, targetPort: 8080 }/ingress: { external: true, targetPort: 8080, traffic: [ { revisionName: 'ca-shop-api--v142', weight: 90 }, { revisionName: 'ca-shop-api--v150', weight: 10 } ] }/\" ~/infra/main.bicep",
+        "dojo-lint ~/infra/main.bicep",
+        "dojo-arm ~/infra/main.bicep | jq '.[] | .properties.configuration'"
+      ],
+      "explain": "Now 1.5.0 takes a tenth of the requests while you compare its error rate and latency with 1.4.2's (by revision, in Application Insights). Promote with `az containerapp ingress traffic set -n ca-shop-api -g rg-shop-prod --revision-weight ca-shop-api--v150=100`, or roll back by giving v142 all the traffic again; then deactivate the old revision."
+    }
+  ]
+}

@@ -1,0 +1,165 @@
+{
+  "title": "Boss: fix the order service's IaC",
+  "summary": "A repository whose pipeline fails: lint errors, a module called with the wrong parameter, a secret in an output, a loop that makes one account too many, and the stack command for production.",
+  "kind": "boss",
+  "minutes": 25,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The red pipeline",
+      "body": [
+        "The order service's infrastructure has not deployed for a week. The pipeline lints with warnings treated as",
+        "errors, then builds, then deploys with a deployment stack. You have the repository in `~/infra` and the failed",
+        "run in `~/incident/ci.log`. Fix it so that every gate passes on this machine with the real Bicep CLI."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "Make main.bicep pass the gates",
+      "image": "azure",
+      "prompt": [
+        "Read `~/incident/ci.log`, then fix `~/infra/main.bicep`:",
+        "",
+        "1. the module call must use the parameter the module really has (`grep param ~/infra/modules/storage.bicep`);",
+        "2. no hard-coded location; `owner` must be used (pass `tags: { owner: owner }` to the storage module) or removed;",
+        "3. no secret may leave the deployment in an output. `sqlAdminPassword` is not used by anything here: remove it",
+        "   from `main.bicep` **and** from `~/infra/main.prod.bicepparam`.",
+        "",
+        "Gates: `dojo-lint ~/infra/main.bicep` prints nothing, and `bicep build-params ~/infra/main.prod.bicepparam --stdout`",
+        "succeeds."
+      ],
+      "setup": [
+        "boss-repo.sh"
+      ],
+      "checks": [
+        {
+          "name": "lint gate",
+          "cmd": "dojo-lint ~/infra/main.bicep",
+          "fail": "`dojo-lint ~/infra/main.bicep` lists what is left."
+        },
+        {
+          "name": "the storage module gets sku and the location parameter",
+          "cmd": "dojo-arm ~/infra/main.bicep | jq -r '.[] | select(.type == \"Microsoft.Resources/deployments\" and .name == \"storage-invoices\") | .properties.parameters | tostring'",
+          "expectContains": [
+            "Standard_ZRS",
+            "\"location\":{\"value\":\"[parameters('location')]\"}"
+          ],
+          "fail": "Pass `sku: env == 'prod' ? 'Standard_ZRS' : 'Standard_LRS'` and `location: location` to the storage module."
+        },
+        {
+          "name": "no secret in the outputs",
+          "cmd": "dojo-arm ~/infra/main.bicep --template | jq -e '([.outputs[]? | .value | tostring | test(\"sqlAdminPassword\")] | any | not) and (.parameters.sqlAdminPassword == null)'",
+          "fail": "Remove `output adminPassword` and the unused `sqlAdminPassword` parameter."
+        },
+        {
+          "name": "the prod parameter file still builds",
+          "cmd": "bicep build-params ~/infra/main.prod.bicepparam --stdout >/dev/null",
+          "fail": "`bicep build-params ~/infra/main.prod.bicepparam --stdout` shows the error: a .bicepparam file may not set a parameter the template no longer declares."
+        }
+      ],
+      "hints": [
+        "`sed -i 's/skuName:/sku:/; s/location: .westeurope./location: location/' ~/infra/main.bicep`",
+        "`sed -i '/sqlAdminPassword/d; /@secure()/d' ~/infra/main.bicep` and `sed -i '/sqlAdminPassword/d' ~/infra/main.prod.bicepparam`.",
+        "For `owner`, add a line `tags: { owner: owner }` after the `sku:` line of the storage module call."
+      ],
+      "solution": [
+        "cat ~/incident/ci.log",
+        "grep param ~/infra/modules/storage.bicep",
+        "sed -i \"s/skuName:/sku:/; s/location: 'westeurope'/location: location/\" ~/infra/main.bicep",
+        "sed -i '/sqlAdminPassword/d; /@secure()/d' ~/infra/main.bicep",
+        "sed -i '/sqlAdminPassword/d' ~/infra/main.prod.bicepparam",
+        "sed -i \"s/    sku: env == 'prod' ? 'Standard_ZRS' : 'Standard_LRS'/&\\n    tags: { owner: owner }/\" ~/infra/main.bicep",
+        "dojo-lint ~/infra/main.bicep",
+        "bicep build-params ~/infra/main.prod.bicepparam --stdout | jq -r .parametersJson"
+      ],
+      "explain": "Each gate caught a real defect: a parameter name the module never had (the build would not even produce a template), a hard-coded region, and a password copied into the deployment's outputs, where anyone with Reader on the resource group can read it in the deployment history."
+    },
+    {
+      "type": "terminal",
+      "title": "One storage account too many",
+      "image": "azure",
+      "prompt": [
+        "After the fix, what-if shows **four** shard accounts, `stshopeu1prod`, `stshopeu2prod`, `stshopeu3prod` and one",
+        "whose name fails (the deployment stops with an index out of range). Fix the loop in",
+        "`~/infra/modules/shards.bicep` so it creates exactly one account per entry of `shards`, and simplify the output",
+        "loop the same way (`[for (s, i) in shards: ...]` or a loop over the resource). It must lint clean."
+      ],
+      "setup": [
+        "boss-repo.sh"
+      ],
+      "checks": [
+        {
+          "name": "it lints clean",
+          "cmd": "dojo-lint ~/infra/modules/shards.bicep",
+          "fail": "`dojo-lint ~/infra/modules/shards.bicep` shows what to fix."
+        },
+        {
+          "name": "one account per shard",
+          "cmd": "dojo-arm ~/infra/modules/shards.bicep | jq -r '.[] | select(.type == \"Microsoft.Storage/storageAccounts\") | .copy.count'",
+          "expectMatch": "^\\[length\\((variables\\('shards'\\)|range\\(0, length\\(variables\\('shards'\\)\\)\\))\\)\\]$",
+          "fail": "The loop should run `length(shards)` times: `[for s in shards: ...]` (with `name: 'stshop${s}${env}'`), not `range(0, length(shards) + 1)`."
+        },
+        {
+          "name": "the names output is kept",
+          "cmd": "dojo-arm ~/infra/modules/shards.bicep --template | jq -e '.outputs.names.type == \"array\"'",
+          "fail": "Keep `output names array = ...` (one name per shard)."
+        }
+      ],
+      "hints": [
+        "`range(0, length(shards) + 1)` gives `[0, 1, 2, 3]`: four items for three shards.",
+        "Loop over the array itself: `[for s in shards: {` and use `s` in the name.",
+        "`output names array = [for (s, i) in shards: shard[i].name]`"
+      ],
+      "solution": [
+        "sed -i \"s/\\[for i in range(0, length(shards) + 1): {/[for s in shards: {/; s/name: 'stshop\\${shards\\[i\\]}\\${env}'/name: 'stshop\\${s}\\${env}'/\" ~/infra/modules/shards.bicep",
+        "sed -i 's/output names array = \\[for i in range(0, length(shards)): shard\\[i\\].name\\]/output names array = [for (s, i) in shards: shard[i].name]/' ~/infra/modules/shards.bicep",
+        "cat ~/infra/modules/shards.bicep",
+        "dojo-lint ~/infra/modules/shards.bicep",
+        "dojo-arm ~/infra/modules/shards.bicep | jq '.[] | .copy'"
+      ],
+      "explain": "Off-by-one loops compile fine and fail (or worse, succeed) at deployment. Loop over the collection, not over a hand-built range, and the count can never disagree with the data."
+    },
+    {
+      "type": "terminal",
+      "title": "Deploy it as a stack, safely",
+      "image": "azure",
+      "prompt": [
+        "Production deploys through a deployment stack named `order-infra` in `rg-shop-prod`. Write `~/stack.sh` with",
+        "the one `az stack group create` command for `~/infra/main.bicep` with `main.prod.bicepparam`, so that:",
+        "",
+        "- resources removed from the template are **deleted** (but not resource groups): `deleteResources`;",
+        "- nobody can **change or delete** the stack's resources outside it: `denyWriteAndDelete`;",
+        "- the pipeline identity in `~/incident/pipeline-identity.json` is excluded from that deny (by its **principal",
+        "  id**, `--deny-settings-excluded-principals`).",
+        "",
+        "Then check it from `~/infra`: `cd ~/infra && dojo-azparse ~/stack.sh`."
+      ],
+      "setup": [
+        "boss-stack.sh"
+      ],
+      "checks": [
+        {
+          "name": "az accepts it",
+          "cmd": "cd ~/infra && dojo-azparse ~/stack.sh",
+          "fail": "`cd ~/infra && dojo-azparse ~/stack.sh` shows what az rejects."
+        },
+        {
+          "name": "the safe settings",
+          "cmd": "grep -E '^az stack group create ' ~/stack.sh | grep -E '(-n|--name) order-infra' | grep -E '(-g|--resource-group) rg-shop-prod' | grep -E -- '--parameters main.prod.bicepparam' | grep -E -- '--action-on-unmanage deleteResources' | grep -E -- '--deny-settings-mode denyWriteAndDelete' | grep -qF -- \"$(jq -r .principalId ~/incident/pipeline-identity.json)\"",
+          "fail": "One command with `-n order-infra -g rg-shop-prod --template-file main.bicep --parameters main.prod.bicepparam --action-on-unmanage deleteResources --deny-settings-mode denyWriteAndDelete --deny-settings-excluded-principals <principalId>`."
+        }
+      ],
+      "hints": [
+        "`az stack group create --help` lists every option (it works offline).",
+        "The principal id, not the client id: `jq -r .principalId ~/incident/pipeline-identity.json`.",
+        "`echo \"az stack group create -n order-infra -g rg-shop-prod --template-file main.bicep --parameters main.prod.bicepparam --action-on-unmanage deleteResources --deny-settings-mode denyWriteAndDelete --deny-settings-excluded-principals $(jq -r .principalId ~/incident/pipeline-identity.json)\" > ~/stack.sh`"
+      ],
+      "solution": [
+        "echo \"az stack group create -n order-infra -g rg-shop-prod --template-file main.bicep --parameters main.prod.bicepparam --action-on-unmanage deleteResources --deny-settings-mode denyWriteAndDelete --deny-settings-excluded-principals $(jq -r .principalId ~/incident/pipeline-identity.json)\" > ~/stack.sh",
+        "cat ~/stack.sh",
+        "cd ~/infra && dojo-azparse ~/stack.sh"
+      ],
+      "explain": "With `denyWriteAndDelete`, the portal and colleagues with Owner cannot drift the resources: changes go through the template and the pipeline. `deleteResources` makes removing a resource from the template actually remove it, which is what \"the template is the truth\" means, scoped to the stack's own resources instead of Complete mode's whole resource group."
+    }
+  ]
+}

@@ -22,6 +22,7 @@ import { regexCard } from './regex-ui.js';
 import { pipeViz } from './pspipe.js';
 import { tfPlan } from './tfplan.js';
 import { archVisuals } from './archviz.js';
+import { azViz } from './azviz.js';
 import { sqlVisuals, withSqlVisuals, sqlPlanButton } from './sqlviz.js';
 
 export const DRAG_TYPES = new Set(['order', 'blanks', 'match', 'sort']);
@@ -227,6 +228,7 @@ function learn(step, ctx) {
       step.otelviz && otelViz(step.otelviz),
       step.tfplan && tfPlan(step.tfplan),
       archVisuals(step),
+      step.azviz && azViz(step.azviz),
       sqlVisuals(step)),
     ready: () => true, check: async () => ({ correct: true }), reveal() {}, lock() {},
   };

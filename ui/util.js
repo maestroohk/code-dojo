@@ -117,6 +117,10 @@ const LANGS = {
   tsx: [JS_TOKEN, JS_KEYWORDS], jsx: [JS_TOKEN, JS_KEYWORDS], html: [JS_TOKEN, JS_KEYWORDS], java: [CS_TOKEN, CS_KEYWORDS],
   hcl: [HCL_TOKEN, HCL_KEYWORDS], terraform: [HCL_TOKEN, HCL_KEYWORDS], tf: [HCL_TOKEN, HCL_KEYWORDS],
   json: [JS_TOKEN, new Set(['true', 'false', 'null'])], css: [JS_TOKEN, new Set(['important', 'inherit', 'initial', 'none', 'auto'])],
+  // Azure topic (tracks/azure): Bicep files and KQL queries.
+  bicep: [JS_TOKEN, new Set('param var resource module output existing targetScope import export type func metadata extension using if for in true false null'.split(' '))],
+  kql: [JS_TOKEN, new Set(('let where project project-away project-rename extend summarize by count take limit top order sort asc desc distinct join kind on union ' +
+    'render and or not in has contains startswith endswith between ago now bin true false').split(' '))],
 };
 
 const MARKUP_LANGS = new Set(['html', 'htm', 'xml', 'svg', 'cshtml', 'razor']);

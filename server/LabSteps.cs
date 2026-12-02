@@ -24,6 +24,7 @@ public static partial class LabSteps
         ["pki"] = "lab-pki.js",
         ["vim"] = "vim-levels.js",
         ["sysdesign"] = "sdsim.js",
+        ["azurebuild"] = "azuresim.js",
     };
 
     // The Vim & nano trainer's levels: { id: 'quit', group: ..., par: 3, ... } in VIM_LEVELS and NANO_LEVELS.

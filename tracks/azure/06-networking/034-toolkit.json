@@ -1,0 +1,183 @@
+{
+  "title": "Senior's toolkit: network debugging",
+  "summary": "The commands for \"it cannot connect\": effective NSG rules, IP flow checks, private endpoint DNS records and access restrictions.",
+  "minutes": 9,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: why can it not connect?",
+      "body": "Work from the bottom up: does the name resolve to the address you expect, is there a route, does an NSG allow it, does the service accept the caller? These commands answer each question without guessing.",
+      "toolkit": [
+        {
+          "cmd": "az network nic list-effective-nsg -g RG -n NIC -o json",
+          "what": "Every NSG rule that applies to one network interface, subnet and NIC rules merged, defaults included, in evaluation order.",
+          "flags": [
+            [
+              "-n",
+              "the NIC (a VM's, or a private endpoint's)"
+            ],
+            [
+              "--query \"value[].effectiveSecurityRules[?access=='Deny']\"",
+              "only the denies"
+            ]
+          ],
+          "example": "az network nic list-effective-nsg -g rg-shop-prod -n vm-jobs-nic --query \"value[].effectiveSecurityRules[].{n:name,p:priority,d:direction,a:access}\" -o table",
+          "when": "a connection times out inside the VNet",
+          "lang": "bash"
+        },
+        {
+          "cmd": "az network watcher test-ip-flow --vm VM -g RG --direction Outbound --protocol TCP --local 10.20.1.4:50000 --remote 10.20.2.4:443",
+          "what": "Asks Network Watcher whether this exact packet is allowed, and which rule decides.",
+          "flags": [
+            [
+              "--direction",
+              "Inbound or Outbound, seen from the VM"
+            ],
+            [
+              "--local / --remote",
+              "IP:port on each side"
+            ]
+          ],
+          "example": "az network watcher test-ip-flow --vm vm-jobs -g rg-shop-prod --direction Inbound --protocol TCP --local 10.20.3.4:5432 --remote 10.20.1.10:50000",
+          "when": "proving which NSG rule blocks a flow",
+          "lang": "bash"
+        },
+        {
+          "cmd": "az network private-dns record-set a list -g RG -z privatelink.vaultcore.azure.net -o table",
+          "what": "The A records private endpoints registered in a zone: is your resource there, with the right IP?",
+          "flags": [
+            [
+              "-z",
+              "the zone name"
+            ],
+            [
+              "az network private-dns link vnet list -g RG -z ZONE",
+              "which VNets the zone is linked to"
+            ]
+          ],
+          "example": "az network private-dns link vnet list -g rg-hub-dns -z privatelink.vaultcore.azure.net --query \"[].virtualNetwork.id\" -o tsv",
+          "when": "a private endpoint resolves to a public IP",
+          "lang": "bash"
+        },
+        {
+          "cmd": "nslookup kv-shop-prod.vault.azure.net",
+          "what": "Run it from where the app runs (the App Service console or SSH, a VM in the VNet), not from your laptop: it shows the CNAME chain and the address the app really gets.",
+          "flags": [
+            [
+              "dig +short NAME",
+              "the same, terse, on Linux"
+            ],
+            [
+              "nameserver 168.63.129.16",
+              "Azure DNS: what a VNet with default DNS uses"
+            ]
+          ],
+          "example": "az webapp ssh -g rg-shop-prod -n app-shop-api   # then: nslookup kv-shop-prod.vault.azure.net",
+          "when": "every private endpoint problem starts here",
+          "lang": "bash"
+        },
+        {
+          "cmd": "az webapp config access-restriction show -g RG -n APP",
+          "what": "The app's inbound rules (main site and SCM site) and their default action.",
+          "flags": [
+            [
+              "add --service-tag AzureFrontDoor.Backend --http-header x-azure-fdid=ID",
+              "allow only your Front Door profile"
+            ],
+            [
+              "set --use-same-restrictions-for-scm-site true",
+              "apply the same rules to the deployment site"
+            ]
+          ],
+          "example": "az webapp config access-restriction show -g rg-shop-prod -n app-shop-api --query ipSecurityRestrictions -o table",
+          "when": "a 403 Ip Forbidden, or checking an app is not open",
+          "lang": "bash"
+        },
+        {
+          "cmd": "az network private-endpoint list -g RG --query \"[].{name:name, target:privateLinkServiceConnections[0].privateLinkServiceId, state:privateLinkServiceConnections[0].privateLinkServiceConnectionState.status}\" -o table",
+          "what": "Every private endpoint, what it points at, and whether the connection was approved.",
+          "flags": [
+            [
+              "state Pending",
+              "the resource owner has not approved it yet (cross-subscription endpoints)"
+            ]
+          ],
+          "example": "az network private-endpoint show -g rg-shop-prod -n pe-kv-shop-prod --query customDnsConfigs",
+          "when": "a new private endpoint does not work",
+          "lang": "bash"
+        }
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each question to the command that answers it.",
+      "pairs": [
+        [
+          "Which rule blocks this packet?",
+          "`az network watcher test-ip-flow`"
+        ],
+        [
+          "What address does the app get for the vault?",
+          "`nslookup` from the app's console"
+        ],
+        [
+          "Is the zone linked to my VNet?",
+          "`az network private-dns link vnet list`"
+        ],
+        [
+          "Is the app open to the internet?",
+          "`az webapp config access-restriction show`"
+        ]
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "From the app's console in the VNet, with everything set up right, what IP does the last line show?",
+      "code": [
+        "$ nslookup kv-shop-prod.vault.azure.net",
+        "Server:  168.63.129.16",
+        "Non-authoritative answer:",
+        "kv-shop-prod.vault.azure.net  canonical name = kv-shop-prod.privatelink.vaultcore.azure.net.",
+        "# the private endpoint pe-kv-shop-prod has the address 10.20.2.4",
+        "Address: ?"
+      ],
+      "lang": "text",
+      "answer": "10.20.2.4",
+      "verify": false,
+      "explain": "The CNAME is the same everywhere; what changes is who answers for the privatelink name. Inside a VNet linked to the zone, it is the private endpoint's address."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Rule `DenyOutboundAll` has priority 200 and `AllowPeHttps` (to 10.20.2.0/24:443) has priority 300 on the app subnet's NSG. What happens to the app's call to the vault's private endpoint?",
+      "options": [
+        "It is dropped by DenyOutboundAll: the lower number wins, so the allow is never reached",
+        "It is allowed: allow rules always win over deny rules",
+        "It is allowed because private endpoints ignore NSGs",
+        "Azure rejects the NSG because two rules overlap"
+      ],
+      "answer": 0,
+      "explain": "Order by priority, first match wins, no matter whether it is an allow or a deny."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Link the hub's Key Vault zone to the shop's VNet.",
+      "code": [
+        "az network private-dns link vnet create -g rg-hub-dns \\",
+        "  __1__ privatelink.vaultcore.azure.net -n link-vnet-shop-prod \\",
+        "  __2__ /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod/providers/Microsoft.Network/virtualNetworks/vnet-shop-prod \\",
+        "  __3__ false"
+      ],
+      "blanks": [
+        "-z",
+        "-v",
+        "-e"
+      ],
+      "bank": [
+        "--zone",
+        "--vnet-id",
+        "--auto-register"
+      ],
+      "explain": "`-z` is `--zone-name`, `-v` is `--virtual-network`, `-e` is `--registration-enabled`. Registration is for VM auto-registration in your own zones; for privatelink zones keep it off."
+    }
+  ]
+}

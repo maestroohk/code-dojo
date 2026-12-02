@@ -1,0 +1,227 @@
+{
+  "title": "VNets, subnets and NSGs",
+  "summary": "Plan address space, know what Azure reserves in every subnet, delegate subnets, and write network security group rules that are evaluated the way you think.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A VNet is your private network in a region",
+      "body": [
+        "A **virtual network** (VNet) is a private address space in one region, for example `vnet-shop-prod`",
+        "`10.20.0.0/16`. You cut it into **subnets**, and every resource with a network interface (a VM, a private",
+        "endpoint, an App Service integration, a database) sits in one subnet.",
+        "",
+        "```text",
+        "vnet-shop-prod  10.20.0.0/16",
+        "  snet-app      10.20.1.0/24   App Service VNet integration (delegated to Microsoft.Web/serverFarms)",
+        "  snet-pe       10.20.2.0/24   private endpoints",
+        "  snet-db       10.20.3.0/28   PostgreSQL Flexible Server (delegated to Microsoft.DBforPostgreSQL/flexibleServers)",
+        "```",
+        "",
+        "Plan before you build:",
+        "",
+        "- **Do not overlap** with on-premises networks or other VNets you may peer with later. Peering and VPNs need",
+        "  distinct ranges, and changing a VNet's range with resources in it is painful.",
+        "- **Azure reserves 5 addresses in every subnet**: the network address, `.1` (default gateway), `.2` and `.3`",
+        "  (Azure DNS), and the broadcast address. A `/28` has 16 addresses but only **11** usable.",
+        "- **Delegation** hands a subnet to one service, which then manages it: App Service VNet integration and",
+        "  PostgreSQL Flexible Server each need their own delegated subnet. Nothing else can go in it."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "How many addresses can resources use in a `/27` subnet on Azure?",
+      "code": [
+        "10.20.4.0/27  ->  2^(32-27) = 32 addresses",
+        "minus what Azure reserves = ?"
+      ],
+      "lang": "text",
+      "answer": "27",
+      "verify": false,
+      "explain": "32 minus the 5 Azure reserves. The smallest subnet Azure allows is a `/29` (8 addresses, 3 usable). Size integration subnets generously: App Service needs one address per instance, and more during scale-out and platform upgrades (Microsoft recommends a /26 for VNet integration)."
+    },
+    {
+      "type": "mcq",
+      "prompt": "You try to put a private endpoint in `snet-app`, the subnet delegated to `Microsoft.Web/serverFarms` for VNet integration. What happens?",
+      "options": [
+        "The deployment fails: a delegated subnet belongs to that service and cannot hold other resources",
+        "It works, and the endpoint shares the app's outbound addresses",
+        "It works only on the Premium App Service tier",
+        "The private endpoint is silently moved to another subnet"
+      ],
+      "answer": 0,
+      "explain": "Give private endpoints their own subnet (`snet-pe`). It also keeps their NSG and route rules separate from the app's."
+    },
+    {
+      "type": "learn",
+      "title": "Network security groups",
+      "body": [
+        "A **network security group** (NSG) is a list of allow and deny rules attached to a subnet (or a NIC). Each rule",
+        "matches direction, protocol, source, destination and port, and has a **priority** from 100 to 4096.",
+        "",
+        "- Rules are checked **lowest number first**, and the **first match wins**. A `Deny *` at 100 makes every allow",
+        "  after it dead code.",
+        "- Every NSG ends with default rules you cannot delete: inbound `AllowVnetInBound` (65000),",
+        "  `AllowAzureLoadBalancerInBound` (65001), `DenyAllInBound` (65500). So **by default, everything inside the VNet",
+        "  can reach everything else**. To keep other subnets out, write your own deny below 65000.",
+        "- **Service tags** name Azure's address ranges for you: `Internet`, `VirtualNetwork`, `AzureLoadBalancer`,",
+        "  `AzureFrontDoor.Backend`, `Storage.WestEurope`. Microsoft keeps them up to date.",
+        "- **Application security groups** (ASGs) let a rule say \"from the web VMs\" instead of listing IPs.",
+        "",
+        "NSGs are stateful: allow a request in, and its reply goes out without a rule."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "An NSG on `snet-db` has these inbound rules. Put them in the order Azure evaluates them.",
+      "lines": [
+        "100  AllowPostgresFromApp   10.20.1.0/24 -> 5432  Allow",
+        "4000 DenyVnetInbound        VirtualNetwork -> *   Deny",
+        "65000 AllowVnetInBound      VirtualNetwork -> *   Allow (default)",
+        "65001 AllowAzureLoadBalancerInBound               Allow (default)",
+        "65500 DenyAllInBound        * -> *                Deny (default)"
+      ],
+      "explain": "Lowest number first. A packet from the app subnet to 5432 matches rule 100 and is allowed. A packet from any other subnet matches 4000 and is denied before the default AllowVnetInBound can let it in."
+    },
+    {
+      "type": "sort",
+      "prompt": "With only the default rules, is the traffic allowed into a subnet?",
+      "buckets": [
+        "Allowed",
+        "Denied"
+      ],
+      "items": [
+        [
+          "A VM in another subnet of the same VNet, any port",
+          0
+        ],
+        [
+          "A health probe from the Azure load balancer",
+          0
+        ],
+        [
+          "A laptop on the internet, port 22",
+          1
+        ],
+        [
+          "A peered VNet's VM (peering puts it in VirtualNetwork)",
+          0
+        ],
+        [
+          "A laptop on the internet, port 443",
+          1
+        ]
+      ],
+      "explain": "`VirtualNetwork` covers the VNet, peered VNets and connected on-premises ranges. That is why a flat VNet with default rules gives an attacker who lands on one VM a path to every other subnet."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Two teams each create a VNet with `10.0.0.0/16`. A year later they need to peer them. What happens?",
+      "options": [
+        "Peering is refused: the address spaces overlap, so one VNet must be renumbered",
+        "It works: peering translates the addresses",
+        "It works for IPv6 only",
+        "Azure merges the two VNets into one"
+      ],
+      "answer": 0,
+      "explain": "Peering, VPN and ExpressRoute all need distinct ranges. Hand out ranges centrally (an IP address plan, or Azure Virtual Network Manager's IP address management) before anyone builds."
+    },
+    {
+      "type": "terminal",
+      "title": "Fix the database subnet's NSG",
+      "image": "azure",
+      "prompt": [
+        "`~/infra/nsg.bicep` is the NSG for `snet-db`. The app cannot reach PostgreSQL, and a security scan flagged SSH",
+        "open to the internet. Fix the rules so that:",
+        "",
+        "1. `AllowPostgresFromApp` (5432 from `10.20.1.0/24` only) is evaluated **before** any deny;",
+        "2. there is still an explicit deny for everything else inbound, below 65000 (so other subnets stay out);",
+        "3. no rule allows port 22.",
+        "",
+        "It must lint clean (`dojo-lint ~/infra/nsg.bicep`). Then work out, by hand or with Python's `ipaddress`",
+        "module, how many addresses resources can use in `snet-db` (`10.20.3.0/28`) and write the number to",
+        "`~/answers/usable.txt`."
+      ],
+      "setup": [
+        "nsg.sh"
+      ],
+      "checks": [
+        {
+          "name": "it lints clean",
+          "cmd": "dojo-lint ~/infra/nsg.bicep",
+          "fail": "`dojo-lint ~/infra/nsg.bicep` shows what to fix."
+        },
+        {
+          "name": "Postgres from the app subnet is allowed first",
+          "cmd": "dojo-arm ~/infra/nsg.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/networkSecurityGroups\") | .properties.securityRules[] | select(.properties.direction == \"Inbound\")] | (map(select(.properties.access == \"Allow\" and .properties.destinationPortRange == \"5432\" and .properties.sourceAddressPrefix == \"10.20.1.0/24\")) | map(.properties.priority) | min) as $allow | (map(select(.properties.access == \"Deny\")) | map(.properties.priority) | min) as $deny | $allow != null and $deny != null and $allow < $deny'",
+          "fail": "The 5432 allow from `10.20.1.0/24` needs a lower priority number than every deny rule (lowest number wins)."
+        },
+        {
+          "name": "an explicit deny below the defaults",
+          "cmd": "dojo-arm ~/infra/nsg.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/networkSecurityGroups\") | .properties.securityRules[] | select(.properties.direction == \"Inbound\" and .properties.access == \"Deny\" and .properties.sourceAddressPrefix == \"*\" and .properties.priority < 65000)] | length > 0'",
+          "fail": "Keep a `Deny` rule for source `*` (priority under 65000), or the default AllowVnetInBound lets every subnet in."
+        },
+        {
+          "name": "SSH is not open",
+          "cmd": "dojo-arm ~/infra/nsg.bicep | jq -e '[.[] | select(.type == \"Microsoft.Network/networkSecurityGroups\") | .properties.securityRules[] | select(.properties.access == \"Allow\" and (.properties.destinationPortRange == \"22\" or .properties.destinationPortRange == \"*\"))] | length == 0'",
+          "fail": "Remove the rule that allows port 22 (use Azure Bastion or Run Command for admin access, not an open port)."
+        },
+        {
+          "name": "usable addresses in a /28",
+          "cmd": "cat ~/answers/usable.txt",
+          "expectOutput": "11",
+          "fail": "A /28 has 16 addresses; Azure reserves 5 in every subnet."
+        }
+      ],
+      "hints": [
+        "Swap the priorities: give `AllowPostgresFromApp` 100 and `DenyAllInbound` something like 4000. Priorities must be unique within a direction.",
+        "Delete the whole `AllowSshFromAnywhere` object from the `securityRules` array.",
+        "`python3 -c 'import ipaddress; print(ipaddress.ip_network(\"10.20.3.0/28\").num_addresses - 5)' > ~/answers/usable.txt`"
+      ],
+      "solution": [
+        "cat > ~/infra/nsg.bicep <<'EOF'",
+        "param location string = resourceGroup().location",
+        "",
+        "resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {",
+        "  name: 'nsg-snet-db'",
+        "  location: location",
+        "  properties: {",
+        "    securityRules: [",
+        "      {",
+        "        name: 'AllowPostgresFromApp'",
+        "        properties: {",
+        "          priority: 100",
+        "          direction: 'Inbound'",
+        "          access: 'Allow'",
+        "          protocol: 'Tcp'",
+        "          sourceAddressPrefix: '10.20.1.0/24'",
+        "          sourcePortRange: '*'",
+        "          destinationAddressPrefix: '*'",
+        "          destinationPortRange: '5432'",
+        "        }",
+        "      }",
+        "      {",
+        "        name: 'DenyAllInbound'",
+        "        properties: {",
+        "          priority: 4000",
+        "          direction: 'Inbound'",
+        "          access: 'Deny'",
+        "          protocol: '*'",
+        "          sourceAddressPrefix: '*'",
+        "          sourcePortRange: '*'",
+        "          destinationAddressPrefix: '*'",
+        "          destinationPortRange: '*'",
+        "        }",
+        "      }",
+        "    ]",
+        "  }",
+        "}",
+        "EOF",
+        "dojo-lint ~/infra/nsg.bicep",
+        "python3 -c 'import ipaddress; print(ipaddress.ip_network(\"10.20.3.0/28\").num_addresses - 5)' > ~/answers/usable.txt",
+        "dojo-arm ~/infra/nsg.bicep | jq '.[0].properties.securityRules[] | {name, p: .properties.priority, a: .properties.access}'"
+      ],
+      "explain": "Two classic NSG bugs in one file: a deny ordered before the allow it was meant to protect (first match wins, lowest number first), and a convenience SSH rule that never got removed. In production the effective rules for a NIC are one command away: `az network nic list-effective-nsg -g RG -n NIC`."
+    }
+  ]
+}

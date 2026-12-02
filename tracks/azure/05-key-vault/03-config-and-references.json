@@ -1,0 +1,302 @@
+{
+  "title": "Configuration from Key Vault: the provider and references",
+  "summary": "The Key Vault configuration provider and its -- naming, a secret manager that loads only your app's secrets, and App Service Key Vault references with the statuses they fail with.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Two ways to get secrets into IConfiguration",
+      "body": [
+        "**1. The configuration provider** (`Azure.Extensions.AspNetCore.Configuration.Secrets`): the app reads the vault",
+        "itself at start-up and puts every secret into `IConfiguration`:",
+        "",
+        "```csharp",
+        "builder.Configuration.AddAzureKeyVault(new Uri(\"https://kv-shop-prod.vault.azure.net/\"), new DefaultAzureCredential(),",
+        "    new AzureKeyVaultConfigurationOptions { ReloadInterval = TimeSpan.FromMinutes(10) });",
+        "```",
+        "",
+        "Secret names cannot contain `:`, so **`--` stands for `:`**: the secret `Payments--ApiKey` becomes the key",
+        "`Payments:ApiKey`, and binds to `PaymentsOptions.ApiKey` like any other setting. A `KeyVaultSecretManager` decides",
+        "**which** secrets to load (`Load`) and **what key** each becomes (`GetKey`).",
+        "",
+        "**2. Key Vault references** (App Service, Functions, Container Apps secrets): the **platform** resolves an app",
+        "setting whose value is `@Microsoft.KeyVault(SecretUri=https://kv-shop-prod.vault.azure.net/secrets/PaymentsApiKey/)`",
+        "and the app sees a normal environment variable. No SDK in the code; the platform uses the app's identity (the",
+        "system-assigned one, unless `keyVaultReferenceIdentity` names a user-assigned identity) and re-reads the secret",
+        "about once a day, or when you restart, if the URI has no version."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each secret name to the configuration key the provider gives it.",
+      "pairs": [
+        [
+          "`Payments--ApiKey`",
+          "`Payments:ApiKey`"
+        ],
+        [
+          "`ConnectionStrings--Orders`",
+          "`ConnectionStrings:Orders`"
+        ],
+        [
+          "`Shop--Payments--Webhook--Secret`",
+          "`Shop:Payments:Webhook:Secret`"
+        ],
+        [
+          "`FeatureFlags--NewCheckout`",
+          "`FeatureFlags:NewCheckout`"
+        ]
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The app setting `PaymentsApiKey` is a Key Vault reference, and the app sends the literal text `@Microsoft.KeyVault(SecretUri=...)` to the payment provider. What does that tell you?",
+      "options": [
+        "The reference did not resolve: App Service passes the raw value through; check its status in Environment variables (or the configreferences API)",
+        "The secret's value really is that text",
+        "References only work in Functions",
+        "The app must call SecretClient to decode it"
+      ],
+      "answer": 0,
+      "explain": "An unresolved reference is not an error at start-up: the setting keeps its literal value. That is why the next steps validate settings at start-up and teach the statuses."
+    },
+    {
+      "type": "learn",
+      "title": "Reference statuses",
+      "body": [
+        "App Service reports each reference's status (portal: *Environment variables*, the red or green icon; API:",
+        "`GET .../sites/app-shop-api/config/configreferences/appsettings`):",
+        "",
+        "| Status | Means | Usual fix |",
+        "|---|---|---|",
+        "| `Resolved` | it worked | |",
+        "| `MSINotEnabled` | no identity the platform can use | enable system-assigned, or set `keyVaultReferenceIdentity` to the user-assigned identity |",
+        "| `AccessToKeyVaultDenied` | the identity has no access, or the network blocks it | Key Vault Secrets User at the vault; a private vault needs VNet integration and the private DNS zone |",
+        "| `SecretNotFound` / `SecretVersionNotFound` | wrong name or version in the URI | fix the URI (names are case-insensitive, but must match) |",
+        "| `VaultNotFound` | wrong vault name | fix the URI |",
+        "",
+        "```bash",
+        "az resource update --ids $(az webapp show -g rg-shop-prod -n app-shop-api --query id -o tsv) \\",
+        "  --set properties.keyVaultReferenceIdentity=<user-assigned identity resource id>",
+        "```"
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which status would each mistake produce?",
+      "buckets": [
+        "MSINotEnabled",
+        "AccessToKeyVaultDenied",
+        "SecretNotFound"
+      ],
+      "items": [
+        [
+          "Only a user-assigned identity, keyVaultReferenceIdentity not set",
+          0
+        ],
+        [
+          "The identity has Key Vault Reader, not Secrets User",
+          1
+        ],
+        [
+          "The URI says secrets/PaymentApiKey; the secret is PaymentsApiKey",
+          2
+        ],
+        [
+          "The vault's public access is off and the app is not VNet-integrated",
+          1
+        ],
+        [
+          "The system-assigned identity was turned off",
+          0
+        ]
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Make a reference resolve with the app's user-assigned identity, in Bicep.",
+      "code": [
+        "resource api 'Microsoft.Web/sites@2024-04-01' = {",
+        "  name: 'app-shop-api'",
+        "  identity: { type: 'UserAssigned', userAssignedIdentities: { '${apiId.id}': {} } }",
+        "  properties: {",
+        "    __1__: apiId.__2__",
+        "    siteConfig: {",
+        "      appSettings: [",
+        "        { name: 'Payments__ApiKey', value: '@Microsoft.KeyVault(SecretUri=${kv.properties.__3__}secrets/PaymentsApiKey/)' }",
+        "      ]",
+        "    }",
+        "  }",
+        "}"
+      ],
+      "blanks": [
+        "keyVaultReferenceIdentity",
+        "id",
+        "vaultUri"
+      ],
+      "bank": [
+        "managedIdentityId",
+        "properties.clientId",
+        "endpoint"
+      ],
+      "explain": "`keyVaultReferenceIdentity` takes the identity's **resource id**. The URI without a version always resolves to the current version (re-read about daily, or on restart)."
+    },
+    {
+      "type": "code",
+      "framework": "xunit+web",
+      "title": "Load only this app's secrets from a shared vault",
+      "prompt": [
+        "The platform team keeps one vault per environment for several apps, with prefixes: `Shop--...` for the shop,",
+        "`Billing--...` for billing. Write:",
+        "",
+        "1. `public sealed class ShopSecretManager : KeyVaultSecretManager` that",
+        "   - **loads** only secrets whose name starts with `Shop--` **and** that are enabled (`Load(SecretProperties secret)`);",
+        "   - maps the name to a key **without the prefix**, with `--` as `:` (`GetKey(KeyVaultSecret secret)`):",
+        "     `Shop--Payments--ApiKey` becomes `Payments:ApiKey`;",
+        "2. `public static class ShopConfig` with `public static IConfigurationRoot Build(SecretClient client)` that",
+        "   returns a configuration built with `AddAzureKeyVault(client, new AzureKeyVaultConfigurationOptions { Manager =",
+        "   new ShopSecretManager() })`.",
+        "",
+        "The tests give `Build` a **real** `SecretClient` wired to a fake vault that lists",
+        "`Shop--Payments--ApiKey`, `Shop--ConnectionStrings--Orders`, `Billing--StripeKey` and a disabled `Shop--OldKey`.",
+        "You need `using Azure.Extensions.AspNetCore.Configuration.Secrets;`, `using Azure.Security.KeyVault.Secrets;` and",
+        "`using Microsoft.Extensions.Configuration;`."
+      ],
+      "starter": [
+        "using Azure.Extensions.AspNetCore.Configuration.Secrets;",
+        "using Azure.Security.KeyVault.Secrets;",
+        "using Microsoft.Extensions.Configuration;",
+        "",
+        "public sealed class ShopSecretManager : KeyVaultSecretManager",
+        "{",
+        "}",
+        "",
+        "public static class ShopConfig",
+        "{",
+        "    public static IConfigurationRoot Build(SecretClient client) =>",
+        "        new ConfigurationBuilder().AddAzureKeyVault(client, new AzureKeyVaultConfigurationOptions()).Build();",
+        "}"
+      ],
+      "solution": [
+        "using Azure.Extensions.AspNetCore.Configuration.Secrets;",
+        "using Azure.Security.KeyVault.Secrets;",
+        "using Microsoft.Extensions.Configuration;",
+        "",
+        "public sealed class ShopSecretManager : KeyVaultSecretManager",
+        "{",
+        "    const string Prefix = \"Shop--\";",
+        "",
+        "    public override bool Load(SecretProperties secret) =>",
+        "        secret.Enabled == true && secret.Name.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase);",
+        "",
+        "    public override string GetKey(KeyVaultSecret secret) =>",
+        "        secret.Name[Prefix.Length..].Replace(\"--\", ConfigurationPath.KeyDelimiter);",
+        "}",
+        "",
+        "public static class ShopConfig",
+        "{",
+        "    public static IConfigurationRoot Build(SecretClient client) =>",
+        "        new ConfigurationBuilder()",
+        "            .AddAzureKeyVault(client, new AzureKeyVaultConfigurationOptions { Manager = new ShopSecretManager() })",
+        "            .Build();",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "",
+        "public class ShopConfigTests",
+        "{",
+        "    static (Microsoft.Extensions.Configuration.IConfigurationRoot, FakeVault) Make()",
+        "    {",
+        "        var vault = new FakeVault();",
+        "        var options = new Azure.Security.KeyVault.Secrets.SecretClientOptions { Transport = new Azure.Core.Pipeline.HttpClientTransport(new System.Net.Http.HttpClient(vault)) };",
+        "        options.Retry.MaxRetries = 0;",
+        "        var client = new Azure.Security.KeyVault.Secrets.SecretClient(new System.Uri(\"https://kv-shop-prod.vault.azure.net/\"), new FakeCred(), options);",
+        "        return (ShopConfig.Build(client), vault);",
+        "    }",
+        "",
+        "    [Fact] public void Maps_the_shop_secrets_without_the_prefix() => Assert.Equal(\"pk_live_example\", Make().Item1[\"Payments:ApiKey\"]);",
+        "    [Fact] public void Maps_nested_names() => Assert.Equal(\"Server=tcp:sql-shop-prod;Database=orders\", Make().Item1[\"ConnectionStrings:Orders\"]);",
+        "    [Fact] public void Skips_other_apps_secrets()",
+        "    {",
+        "        var (c, vault) = Make();",
+        "        Assert.Null(c[\"Billing:StripeKey\"]);",
+        "        Assert.Null(c[\"StripeKey\"]);",
+        "        Assert.DoesNotContain(\"Billing--StripeKey\", vault.ValuesRead);",
+        "    }",
+        "    [Fact] public void Skips_disabled_secrets()",
+        "    {",
+        "        var (c, vault) = Make();",
+        "        Assert.Null(c[\"OldKey\"]);",
+        "        Assert.DoesNotContain(\"Shop--OldKey\", vault.ValuesRead);",
+        "    }",
+        "}",
+        "",
+        "public sealed class FakeCred : Azure.Core.TokenCredential",
+        "{",
+        "    public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext r, System.Threading.CancellationToken ct) => new(\"fake-token\", System.DateTimeOffset.UtcNow.AddHours(1));",
+        "    public override System.Threading.Tasks.ValueTask<Azure.Core.AccessToken> GetTokenAsync(Azure.Core.TokenRequestContext r, System.Threading.CancellationToken ct) => new(GetToken(r, ct));",
+        "}",
+        "",
+        "/// <summary>Behaves like Key Vault for listing secrets (GET /secrets) and reading one (GET /secrets/{name}/), after the 401 challenge.</summary>",
+        "public sealed class FakeVault : System.Net.Http.HttpMessageHandler",
+        "{",
+        "    static readonly (string Name, string Value, bool Enabled)[] Secrets =",
+        "    [",
+        "        (\"Shop--Payments--ApiKey\", \"pk_live_example\", true),",
+        "        (\"Shop--ConnectionStrings--Orders\", \"Server=tcp:sql-shop-prod;Database=orders\", true),",
+        "        (\"Billing--StripeKey\", \"billing-only\", true),",
+        "        (\"Shop--OldKey\", \"retired\", false),",
+        "    ];",
+        "    public System.Collections.Generic.List<string> ValuesRead { get; } = new();",
+        "    const string Vault = \"https://kv-shop-prod.vault.azure.net\";",
+        "",
+        "    static System.Net.Http.HttpResponseMessage Json(string json) => new(System.Net.HttpStatusCode.OK) { Content = new System.Net.Http.StringContent(json, System.Text.Encoding.UTF8, \"application/json\") };",
+        "",
+        "    // The configuration provider loads synchronously, so the handler answers both Send and SendAsync.",
+        "    protected override System.Net.Http.HttpResponseMessage Send(System.Net.Http.HttpRequestMessage req, System.Threading.CancellationToken ct) => Handle(req);",
+        "    protected override System.Threading.Tasks.Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage req, System.Threading.CancellationToken ct) => System.Threading.Tasks.Task.FromResult(Handle(req));",
+        "",
+        "    System.Net.Http.HttpResponseMessage Handle(System.Net.Http.HttpRequestMessage req)",
+        "    {",
+        "        if (req.Headers.Authorization is null)",
+        "        {",
+        "            var r401 = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized);",
+        "            r401.Headers.TryAddWithoutValidation(\"WWW-Authenticate\", \"Bearer authorization=\\\"https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000\\\", resource=\\\"https://vault.azure.net\\\"\");",
+        "            return r401;",
+        "        }",
+        "        var path = req.RequestUri!.AbsolutePath.TrimEnd('/');",
+        "        if (path == \"/secrets\")",
+        "        {",
+        "            var items = string.Join(\",\", System.Linq.Enumerable.Select(Secrets, s => \"{\\\"id\\\":\\\"\" + Vault + \"/secrets/\" + s.Name + \"\\\",\\\"attributes\\\":{\\\"enabled\\\":\" + (s.Enabled ? \"true\" : \"false\") + \"}}\"));",
+        "            return Json(\"{\\\"value\\\":[\" + items + \"],\\\"nextLink\\\":null}\");",
+        "        }",
+        "        var name = path.Split('/')[2];",
+        "        foreach (var s in Secrets)",
+        "            if (string.Equals(s.Name, name, System.StringComparison.OrdinalIgnoreCase))",
+        "            {",
+        "                ValuesRead.Add(s.Name);",
+        "                return Json(\"{\\\"value\\\":\\\"\" + s.Value + \"\\\",\\\"id\\\":\\\"\" + Vault + \"/secrets/\" + s.Name + \"/0001\\\",\\\"attributes\\\":{\\\"enabled\\\":\" + (s.Enabled ? \"true\" : \"false\") + \"}}\");",
+        "            }",
+        "        var nf = new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.NotFound) { Content = new System.Net.Http.StringContent(\"{\\\"error\\\":{\\\"code\\\":\\\"SecretNotFound\\\",\\\"message\\\":\\\"A secret with (name/id) \" + name + \" was not found in this key vault.\\\"}}\", System.Text.Encoding.UTF8, \"application/json\") };",
+        "        return nf;",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "Override `public override bool Load(SecretProperties secret)`: `secret.Enabled == true && secret.Name.StartsWith(\"Shop--\", ...)`.",
+        "Override `public override string GetKey(KeyVaultSecret secret)`: cut the first 6 characters, then `.Replace(\"--\", ConfigurationPath.KeyDelimiter)`.",
+        "`Build` passes `new AzureKeyVaultConfigurationOptions { Manager = new ShopSecretManager() }`."
+      ],
+      "explain": "The provider listed the secrets, called your `Load` for each, fetched only the ones you accepted and named them with `GetKey`. Billing's secret was never even read. Still: a shared vault means the shop's identity *could* read billing's secrets if it had a vault-wide role, so prefer one vault per app, or roles scoped to individual secrets."
+    },
+    {
+      "type": "lab",
+      "lab": "azurebuild",
+      "challenge": "kv-reference",
+      "title": "Build it: a Key Vault reference with a user-assigned identity",
+      "prompt": "In the **Azure builder**, make the app's Key Vault reference resolve when the app has only a user-assigned identity.",
+      "explain": "References use the system-assigned identity unless `keyVaultReferenceIdentity` names another one. The role was right; the platform was asking with an identity the app does not have (MSINotEnabled)."
+    }
+  ]
+}
