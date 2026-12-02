@@ -1,0 +1,233 @@
+{
+  "title": "Value objects that cannot lie",
+  "summary": "Records give value equality for free, with three traps: collections inside, `with` skipping validation, and default values. Build value objects that are always valid.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Always valid, equal by value",
+      "body": [
+        "A value object is **immutable**, **equal by value** and **always valid**: if you hold an `EmailAddress`, it *is* an email address. Validation happens once, when it is made, so no code that receives one checks it again.",
+        "",
+        "```csharp",
+        "public sealed record EmailAddress",
+        "{",
+        "    public string Value { get; }",
+        "    private EmailAddress(string value) => Value = value;",
+        "",
+        "    public static EmailAddress Parse(string raw)",
+        "    {",
+        "        var v = raw?.Trim().ToLowerInvariant() ?? \"\";",
+        "        var at = v.IndexOf('@');",
+        "        if (at < 1 || at != v.LastIndexOf('@') || at == v.Length - 1)",
+        "            throw new FormatException($\"'{raw}' is not an email address\");",
+        "        return new EmailAddress(v);",
+        "    }",
+        "    public override string ToString() => Value;",
+        "}",
+        "",
+        "var a = EmailAddress.Parse(\" Ana@Example.com \");",
+        "Console.WriteLine(a == EmailAddress.Parse(\"ana@example.com\"));   // True",
+        "```",
+        "",
+        "A **private constructor plus a factory** is the safe shape: there is no way to make one without going through `Parse`. Normalising (trim, lower case) in the factory makes equality meaningful."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "Trap 1: a record holding a list. What does this print?",
+      "code": [
+        "var a = new Address([\"1 High St\", \"Flat 2\"], \"Leeds\");",
+        "var b = new Address([\"1 High St\", \"Flat 2\"], \"Leeds\");",
+        "Console.WriteLine(a == b);",
+        "",
+        "record Address(List<string> Lines, string City);"
+      ],
+      "answer": "False",
+      "explain": "Generated record equality compares each property with `EqualityComparer<T>.Default`. For a `List<string>` that is **reference** equality: two lists with the same items are different objects. Arrays, `List<T>` and `ImmutableArray<T>` all behave this way."
+    },
+    {
+      "type": "learn",
+      "title": "Fixing collection equality",
+      "body": [
+        "When a value object holds a collection, write the equality yourself. In a record you override the generated `Equals(T?)` and `GetHashCode()`:",
+        "",
+        "```csharp",
+        "public sealed record Address(IReadOnlyList<string> Lines, string City)",
+        "{",
+        "    public bool Equals(Address? other) =>",
+        "        other is not null && City == other.City && Lines.SequenceEqual(other.Lines);",
+        "",
+        "    public override int GetHashCode()",
+        "    {",
+        "        var h = new HashCode();",
+        "        h.Add(City);",
+        "        foreach (var line in Lines) h.Add(line);",
+        "        return h.ToHashCode();",
+        "    }",
+        "}",
+        "",
+        "var a = new Address([\"1 High St\", \"Flat 2\"], \"Leeds\");",
+        "Console.WriteLine(a == new Address([\"1 High St\", \"Flat 2\"], \"Leeds\"));   // True",
+        "```",
+        "",
+        "Also copy the list in the constructor (`Lines = [.. lines]`) or the caller can still change it after you validated it. Prefer several plain properties (`Line1`, `Line2`) when the number is small and fixed."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "Trap 2: `with` and validation. The constructor refuses negative quantities. What does this print?",
+      "code": [
+        "var q = new Quantity(5);",
+        "var broken = q with { Value = -3 };",
+        "Console.WriteLine(broken.Value);",
+        "",
+        "record Quantity(int Value)",
+        "{",
+        "    public int Value { get; init; } = Value >= 0 ? Value : throw new ArgumentOutOfRangeException(nameof(Value));",
+        "}"
+      ],
+      "answer": "-3",
+      "explain": "`with` copies the record and then runs the `init` accessors you set: it never calls your constructor, so the check in the initializer is skipped. Validate inside the `init` accessor (a property with a backing field), or keep properties get-only so `with` cannot set them."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Trap 3: `default`. What is the danger of `public readonly record struct Percentage(decimal Value)` that validates 0 to 100 in its constructor?",
+      "options": [
+        "`default(Percentage)` (or an uninitialised field or array element) skips the constructor; here it gives 0, which happens to be valid, but a struct whose valid range excludes the default is silently invalid",
+        "Structs cannot have constructors",
+        "Record structs compare by reference",
+        "`decimal` cannot be stored in a struct"
+      ],
+      "answer": 0,
+      "explain": "Every struct has a default value no constructor runs for. Choose structs for values whose default is meaningful (zero, an empty id you check for), and classes or records when no valid default exists."
+    },
+    {
+      "type": "sort",
+      "prompt": "Where does this check belong?",
+      "buckets": ["In the value object's factory", "Elsewhere"],
+      "items": [
+        ["an email has exactly one `@`", 0],
+        ["a date range's end is not before its start", 0],
+        ["a percentage is between 0 and 100", 0],
+        ["the email is not already used by another customer", 1],
+        ["the customer is allowed to change their email today", 1]
+      ],
+      "explain": "A value object checks what it can know by itself. Uniqueness needs the database (an application service or a unique index); permissions are a use-case concern."
+    },
+    {
+      "type": "blanks",
+      "prompt": "A value object whose `with` cannot break the rule: the check lives in the `init` accessor.",
+      "code": [
+        "public sealed record Quantity",
+        "{",
+        "    readonly int _value;",
+        "    public Quantity(int value) => Value = value;",
+        "    public int Value",
+        "    {",
+        "        get => _value;",
+        "        __1__ => _value = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));",
+        "    }",
+        "}"
+      ],
+      "blanks": ["init"],
+      "bank": ["set", "get", "required"]
+    },
+    {
+      "type": "code",
+      "title": "DateRange and EmailAddress",
+      "prompt": [
+        "Write two value objects:",
+        "",
+        "**`public sealed record EmailAddress`**",
+        "",
+        "- `static EmailAddress Parse(string raw)`: trims and lower-cases; refuses (with `FormatException`) anything without exactly one `@`, with nothing before it, or with no `.` in the part after it",
+        "- `string Value`, and `ToString()` returns `Value`",
+        "- no public constructor",
+        "",
+        "**`public sealed record DateRange`**",
+        "",
+        "- constructor `DateRange(DateOnly start, DateOnly end)`: `ArgumentException` when `end < start` (a one-day range has `start == end`)",
+        "- `Start`, `End` that **cannot be broken with `with`** (validate in `init`, or make them get-only)",
+        "- `int Days` (inclusive: 1 March to 1 March is 1 day), `bool Contains(DateOnly day)`, `bool Overlaps(DateRange other)`"
+      ],
+      "starter": [
+        "public sealed record EmailAddress",
+        "{",
+        "}",
+        "",
+        "public sealed record DateRange",
+        "{",
+        "}"
+      ],
+      "solution": [
+        "public sealed record EmailAddress",
+        "{",
+        "    public string Value { get; }",
+        "    private EmailAddress(string value) => Value = value;",
+        "",
+        "    public static EmailAddress Parse(string raw)",
+        "    {",
+        "        var v = raw?.Trim().ToLowerInvariant() ?? \"\";",
+        "        var at = v.IndexOf('@');",
+        "        if (at < 1 || at != v.LastIndexOf('@') || !v[(at + 1)..].Contains('.'))",
+        "            throw new FormatException($\"'{raw}' is not an email address\");",
+        "        return new EmailAddress(v);",
+        "    }",
+        "",
+        "    public override string ToString() => Value;",
+        "}",
+        "",
+        "public sealed record DateRange",
+        "{",
+        "    public DateRange(DateOnly start, DateOnly end)",
+        "    {",
+        "        if (end < start) throw new ArgumentException(\"the end is before the start\", nameof(end));",
+        "        Start = start;",
+        "        End = end;",
+        "    }",
+        "",
+        "    public DateOnly Start { get; }",
+        "    public DateOnly End { get; }",
+        "    public int Days => End.DayNumber - Start.DayNumber + 1;",
+        "    public bool Contains(DateOnly day) => day >= Start && day <= End;",
+        "    public bool Overlaps(DateRange other) => Start <= other.End && other.Start <= End;",
+        "}"
+      ],
+      "template": [
+        "var dojoMail = EmailAddress.Parse(\"  Ana.Silva@Example.COM \");",
+        "Dojo.Eq(\"Parse trims and lower-cases\", \"ana.silva@example.com\", dojoMail.Value);",
+        "Dojo.Eq(\"ToString is the address\", \"ana.silva@example.com\", dojoMail.ToString());",
+        "Dojo.Eq(\"equal by value\", true, dojoMail == EmailAddress.Parse(\"ana.silva@example.com\"));",
+        "foreach (var dojoBad in new[] { \"\", \"ana\", \"@example.com\", \"ana@@example.com\", \"ana@example\", \"a@b@c.com\" })",
+        "    Dojo.Throws<FormatException>($\"refuses '{dojoBad}'\", () => EmailAddress.Parse(dojoBad));",
+        "Dojo.Check(\"EmailAddress has no public constructor\", typeof(EmailAddress).GetConstructors().All(c => c.GetParameters().Length == 1 && c.GetParameters()[0].ParameterType == typeof(EmailAddress)), \"make the constructor private and use Parse\");",
+        "var dojoMarch = new DateRange(new DateOnly(2026, 3, 1), new DateOnly(2026, 3, 31));",
+        "Dojo.Eq(\"March has 31 days\", 31, dojoMarch.Days);",
+        "Dojo.Eq(\"a one-day range\", 1, new DateRange(new DateOnly(2026, 3, 1), new DateOnly(2026, 3, 1)).Days);",
+        "Dojo.Throws<ArgumentException>(\"end before start\", () => new DateRange(new DateOnly(2026, 3, 2), new DateOnly(2026, 3, 1)));",
+        "Dojo.Eq(\"Contains the last day\", true, dojoMarch.Contains(new DateOnly(2026, 3, 31)));",
+        "Dojo.Eq(\"not the next day\", false, dojoMarch.Contains(new DateOnly(2026, 4, 1)));",
+        "Dojo.Eq(\"touching ranges overlap\", true, dojoMarch.Overlaps(new DateRange(new DateOnly(2026, 3, 31), new DateOnly(2026, 4, 5))));",
+        "Dojo.Eq(\"separate ranges do not\", false, dojoMarch.Overlaps(new DateRange(new DateOnly(2026, 4, 1), new DateOnly(2026, 4, 5))));",
+        "Dojo.Eq(\"equal by value\", true, dojoMarch == new DateRange(new DateOnly(2026, 3, 1), new DateOnly(2026, 3, 31)));",
+        "Dojo.Check(\"with cannot break DateRange\", typeof(DateRange).GetProperties().All(p => p.SetMethod is null) || DojoWithIsGuarded(), \"`with { End = earlier }` must not produce an invalid range\");",
+        "static bool DojoWithIsGuarded()",
+        "{",
+        "    var p = typeof(DateRange).GetProperty(\"End\")!;",
+        "    if (p.SetMethod is null) return true;",
+        "    var copy = (DateRange)typeof(DateRange).GetMethod(\"<Clone>$\")!.Invoke(new DateRange(new DateOnly(2026, 3, 5), new DateOnly(2026, 3, 6)), null)!;",
+        "    try { p.SetValue(copy, new DateOnly(2026, 1, 1)); return false; }",
+        "    catch (System.Reflection.TargetInvocationException e) when (e.InnerException is ArgumentException) { return true; }",
+        "}",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "EmailAddress: a private constructor and a static `Parse` that trims, lower-cases, then checks `IndexOf('@')`, `LastIndexOf('@')` and the part after it.",
+        "DateRange: make `Start` and `End` get-only properties set in the constructor; then `with` cannot set them at all.",
+        "`Days` is `End.DayNumber - Start.DayNumber + 1`; two ranges overlap when each starts before the other ends."
+      ],
+      "explain": "Both types can now be passed anywhere without a second check. `Overlaps` with `<=` on both sides is the classic interval test; writing it once, in the value object, removes a whole family of off-by-one bugs from booking code."
+    }
+  ]
+}

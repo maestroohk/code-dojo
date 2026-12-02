@@ -679,6 +679,31 @@ call), never one no test can see (an equivalent mutant), and not ones that only 
 `dojo validate` checks each one (`server/TestViz.cs`): mutant lines exist and their `from` text is on that line, phases
 are known, every flaky row has the same number of runs.
 
+### Architecture visuals (`"archgraph"` and `"dddviz"` on a learn card)
+
+`"archgraph"` draws the dependency graph of real C# code (`server/ArchViz.cs` compiles it with Roslyn, nothing runs;
+`ui/archviz.js` draws it): one box per top-level type in a band per layer, one arrow per type it uses (base types,
+attributes, fields, parameters, `new`, calls, extension methods), framework boxes (EF Core, ASP.NET Core,
+DataAnnotations, ...), and rule violations in red with the line that caused them. The learner can edit the code and redraw.
+
+```json
+"archgraph": { "files": [{ "path": "Shop.Domain/Order.cs", "code": ["..."] }],      // or "code": [...] with "// File: X.cs" lines
+               "layers": ["Web", "Infrastructure", "Application", "Domain"],        // default; a type's layer is the namespace segment
+               "map": { "Shop.Sales": "Sales" },                                    // optional: namespace prefix -> layer (bounded contexts)
+               "rules": { "Domain": [], "Application": ["Domain"] },                // allowed targets; "frameworks", "*" or a framework name
+               "title": "...", "note": "Markdown", "focus": "Order", "expect": 3 }  // expect: number of violations, checked by validate
+```
+Without `rules` and `map` the Clean Architecture rule applies. `dojo validate` fails a card whose code does not compile
+(`"allowErrors": true` allows it), whose types fall in no layer (`"allowOther": true`), or whose violation count differs from `expect`.
+
+`"dddviz"` (`ui/dddviz.js`, checked by `DddViz` in `server/ArchViz.cs`) has four kinds: `contextmap` (`contexts` with `id`, `name`,
+`type` core/supporting/generic/legacy/external, `items`, `note`, optional `at: [col, row]`; `relations` with `up`, `down`,
+`upstream`/`downstream` patterns from OHS, PL, ACL, CF, a `kind` such as `customer-supplier`, and `flag` to mark a problem),
+`eventstorm` (`columns` of stickies: actor, readmodel, command, aggregate, system, event, policy, hotspot; `"arrange": "events"`
+lets the learner place the events in order and check), `aggregate` (`root`, `entities`, `values`, `refs` by id, `invariants`
+with the fields they `touches`, `commands`, `events`) and `styles` (layered, hexagonal, onion, clean and vertical slices side by
+side; `show`, `focus`). `tracks/architecture` uses them all.
+
 ### A module in another language
 
 A `module.json` may set `"language"` (for example `"python"` in the C# topic `tracks/testing`): its code and predict

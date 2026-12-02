@@ -1,0 +1,215 @@
+{
+  "title": "Small aggregates, referenced by id",
+  "summary": "Keep aggregates small, change one per transaction, and point at others by id. Rules across aggregates become events and policies.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why big aggregates hurt",
+      "body": [
+        "The tempting model puts everything a customer owns inside `Customer`: orders, addresses, payment methods, reviews. It feels \"complete\", and it fails in production:",
+        "",
+        "- **Loading:** to add one review you load hundreds of orders.",
+        "- **Contention:** two people change the same customer at once (one places an order, support edits an address). With optimistic concurrency one of them gets a conflict and must retry, though they touched different things.",
+        "- **Hidden rules:** a giant root has dozens of methods and no clear invariant.",
+        "",
+        "Vaughn Vernon's rules of thumb, still the standard advice:",
+        "",
+        "1. Design **small aggregates**: the root plus what must be consistent with it *immediately*.",
+        "2. **Reference other aggregates by identity** (`CustomerId`), not by object.",
+        "3. **Change one aggregate per transaction.**",
+        "4. Use **eventual consistency** (events and policies) for rules that span aggregates."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Support edits a customer's phone number while the same customer places an order. Both fail now and then with a concurrency conflict. `Order` lives inside the `Customer` aggregate. What is the fix?",
+      "options": [
+        "Make `Order` its own aggregate that holds a `CustomerId`, so the two changes touch different rows and versions",
+        "Turn off optimistic concurrency",
+        "Retry both operations up to ten times",
+        "Lock the customer row for the whole order checkout"
+      ],
+      "answer": 0,
+      "explain": "The conflict is a modelling signal: two unrelated changes share one consistency boundary. Splitting the aggregate removes the contention; turning off the check just loses writes silently."
+    },
+    {
+      "type": "learn",
+      "title": "References by id",
+      "body": [
+        "```csharp",
+        "public readonly record struct CustomerId(Guid Value);",
+        "",
+        "public sealed class Order",
+        "{",
+        "    public CustomerId CustomerId { get; }   // not: public Customer Customer { get; }",
+        "}",
+        "```",
+        "",
+        "With an id the order **cannot** reach into the customer and change it: the type system enforces \"one aggregate per transaction\". It also keeps the aggregate small to load, and lets `Customer` live in another bounded context or even another service later.",
+        "",
+        "When the order needs a fact about the customer at the moment of the command (\"is this customer blocked?\"), the **application service** loads both and passes the fact in: `order.Place(customerIsBlocked: customer.IsBlocked)`. The order decides; the customer is not changed."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Inside the `Order` aggregate, or a separate aggregate referenced by id?",
+      "buckets": ["Inside Order", "Separate aggregate, by id"],
+      "items": [
+        ["`OrderLine`", 0],
+        ["The shipping address chosen for this order", 0],
+        ["`Customer`", 1],
+        ["`Product` (name, catalogue price, description)", 1],
+        ["`Shipment` with its tracking events", 1],
+        ["The discount applied to this order", 0]
+      ],
+      "explain": "Lines, the address *as chosen for this order* and the applied discount must be consistent with the order right away. The customer, the product catalogue and the shipment change on their own, at their own pace: separate aggregates. Note the order copies the price into its line: the order must not change when the catalogue does."
+    },
+    {
+      "type": "order",
+      "prompt": "Placing an order must also award loyalty points to the customer. Put the steps of the eventually consistent design in order.",
+      "lines": [
+        "The handler loads the `Order` and calls `order.Place()`",
+        "The order records an `OrderPlaced` event with the customer id and total",
+        "The handler commits the order: one aggregate, one transaction",
+        "A loyalty policy receives `OrderPlaced`",
+        "The policy loads the `Customer` and calls `customer.Award(points)`",
+        "The policy commits the customer in its own transaction"
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the situation to the senior's answer.",
+      "pairs": [
+        ["\"The policy failed after the order was saved.\"", "retry the policy; it must be idempotent"],
+        ["\"Both must be true at once or the business loses money.\"", "maybe they are one aggregate after all"],
+        ["\"The order needs the customer's credit limit.\"", "the handler loads it and passes the fact in"],
+        ["\"Order has a `Customer` navigation for the UI.\"", "use a read model for the screen, not the aggregate"]
+      ],
+      "explain": "Eventual consistency needs retries and idempotent policies (module 5). If the business truly cannot accept a delay, that is an argument for one aggregate, which is a business question to ask, not a technical one."
+    },
+    {
+      "type": "predict",
+      "prompt": "Strongly typed ids are records, so they compare by value. What does this print?",
+      "code": [
+        "var g = Guid.Parse(\"7d1f6c1e-3a4b-4c2d-9e8f-0a1b2c3d4e5f\");",
+        "var a = new CustomerId(g);",
+        "var b = new CustomerId(g);",
+        "var o = new OrderId(g);",
+        "Console.WriteLine($\"{a == b} {a.Equals(o)}\");",
+        "",
+        "readonly record struct CustomerId(Guid Value);",
+        "readonly record struct OrderId(Guid Value);"
+      ],
+      "answer": "True False",
+      "explain": "Same value, same type: equal. A `CustomerId` and an `OrderId` holding the same `Guid` are not equal, and `a == o` would not even compile. That is the point: you can no longer pass an order id where a customer id is expected."
+    },
+    {
+      "type": "code",
+      "mode": "fix",
+      "title": "Split the transaction",
+      "prompt": [
+        "`Order.Place()` changes the customer too, so one transaction touches two aggregates. Split it:",
+        "",
+        "- `Order` holds a `CustomerId` (no `Customer` property, no reference to the `Customer` type at all).",
+        "- `Order.Place()` sets the status to `Placed` and **returns** `new OrderPlaced(Id, CustomerId, Total)`. Placing twice throws `InvalidOperationException`.",
+        "- `LoyaltyPolicy.Handle(OrderPlaced e, Customer customer)` awards one point per whole 10 of the total (`Total` 125.90 gives 12 points). If `customer.Id` is not `e.CustomerId` it throws `InvalidOperationException`.",
+        "",
+        "`Customer` and the ids are given and stay as they are."
+      ],
+      "starter": [
+        "public readonly record struct CustomerId(Guid Value);",
+        "public readonly record struct OrderId(Guid Value);",
+        "public sealed record OrderPlaced(OrderId OrderId, CustomerId CustomerId, decimal Total);",
+        "",
+        "public sealed class Customer(CustomerId id)",
+        "{",
+        "    public CustomerId Id { get; } = id;",
+        "    public int LoyaltyPoints { get; private set; }",
+        "    public void Award(int points) => LoyaltyPoints += points;",
+        "}",
+        "",
+        "public sealed class Order(OrderId id, Customer customer, decimal total)",
+        "{",
+        "    public OrderId Id { get; } = id;",
+        "    public Customer Customer { get; } = customer;",
+        "    public decimal Total { get; } = total;",
+        "    public bool Placed { get; private set; }",
+        "",
+        "    public void Place()",
+        "    {",
+        "        Placed = true;",
+        "        Customer.Award((int)(Total / 10));",
+        "    }",
+        "}",
+        "",
+        "public static class LoyaltyPolicy",
+        "{",
+        "}"
+      ],
+      "solution": [
+        "public readonly record struct CustomerId(Guid Value);",
+        "public readonly record struct OrderId(Guid Value);",
+        "public sealed record OrderPlaced(OrderId OrderId, CustomerId CustomerId, decimal Total);",
+        "",
+        "public sealed class Customer(CustomerId id)",
+        "{",
+        "    public CustomerId Id { get; } = id;",
+        "    public int LoyaltyPoints { get; private set; }",
+        "    public void Award(int points) => LoyaltyPoints += points;",
+        "}",
+        "",
+        "public sealed class Order(OrderId id, CustomerId customerId, decimal total)",
+        "{",
+        "    public OrderId Id { get; } = id;",
+        "    public CustomerId CustomerId { get; } = customerId;",
+        "    public decimal Total { get; } = total;",
+        "    public bool Placed { get; private set; }",
+        "",
+        "    public OrderPlaced Place()",
+        "    {",
+        "        if (Placed) throw new InvalidOperationException(\"The order is already placed.\");",
+        "        Placed = true;",
+        "        return new OrderPlaced(Id, CustomerId, Total);",
+        "    }",
+        "}",
+        "",
+        "public static class LoyaltyPolicy",
+        "{",
+        "    public static void Handle(OrderPlaced e, Customer customer)",
+        "    {",
+        "        if (customer.Id != e.CustomerId) throw new InvalidOperationException(\"Wrong customer for this order.\");",
+        "        customer.Award((int)Math.Floor(e.Total / 10));",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var dojoCid = new CustomerId(Guid.NewGuid());",
+        "var dojoCustomer = new Customer(dojoCid);",
+        "var dojoOrder = new Order(new OrderId(Guid.NewGuid()), dojoCid, 125.90m);",
+        "var dojoEvent = dojoOrder.Place();",
+        "Dojo.Check(\"the order is placed\", dojoOrder.Placed, \"Place() should set Placed\");",
+        "Dojo.Eq(\"placing does not touch the customer\", 0, dojoCustomer.LoyaltyPoints);",
+        "Dojo.Eq(\"OrderPlaced carries the order id\", dojoOrder.Id, dojoEvent.OrderId);",
+        "Dojo.Eq(\"OrderPlaced carries the customer id\", dojoCid, dojoEvent.CustomerId);",
+        "Dojo.Eq(\"OrderPlaced carries the total\", 125.90m, dojoEvent.Total);",
+        "Dojo.Throws<InvalidOperationException>(\"placing twice is refused\", () => dojoOrder.Place());",
+        "LoyaltyPolicy.Handle(dojoEvent, dojoCustomer);",
+        "Dojo.Eq(\"the policy awards 12 points for 125.90\", 12, dojoCustomer.LoyaltyPoints);",
+        "Dojo.Throws<InvalidOperationException>(\"the policy refuses the wrong customer\", () => LoyaltyPolicy.Handle(dojoEvent, new Customer(new CustomerId(Guid.NewGuid()))));",
+        "var dojoFlags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;",
+        "var dojoUsesCustomer = typeof(Order).GetProperties(dojoFlags).Any(p => p.PropertyType == typeof(Customer))",
+        "    || typeof(Order).GetFields(dojoFlags).Any(f => f.FieldType == typeof(Customer))",
+        "    || typeof(Order).GetConstructors().Any(c => c.GetParameters().Any(p => p.ParameterType == typeof(Customer)));",
+        "Dojo.Check(\"Order refers to the customer by id only\", !dojoUsesCustomer, \"Order still has a Customer property, field or constructor parameter\");",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "Change the constructor parameter and the property from `Customer` to `CustomerId`.",
+        "`Place()` returns `new OrderPlaced(Id, CustomerId, Total)` after the guard and the status change.",
+        "In the policy: compare ids, then `customer.Award((int)Math.Floor(e.Total / 10))`."
+      ],
+      "explain": "Now each transaction changes one aggregate. Returning the event is the simplest form; module 5 collects events on the aggregate and dispatches them after the save, so a policy only runs for an order that really committed."
+    }
+  ]
+}

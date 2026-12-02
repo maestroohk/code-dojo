@@ -1,0 +1,495 @@
+{
+  "title": "Aggregates and invariants",
+  "summary": "An aggregate is a cluster of objects that must stay consistent together. Its root is the only way in, so its rules can never be skipped.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Rules that must always be true",
+      "body": [
+        "An **invariant** is a business rule that must be true every time anyone looks: \"an order has at most 20 lines\", \"a line's quantity is between 1 and 99\", \"a placed order's lines never change\". If code anywhere can break it, someday some code will.",
+        "",
+        "An **aggregate** is a group of objects that are changed together to keep their invariants: an `Order` with its `OrderLine`s. One of them is the **aggregate root** (`Order`). The rules:",
+        "",
+        "- outside code holds a reference to the **root only**, and changes things **only through its methods**;",
+        "- the root checks every invariant inside the boundary before it accepts a change;",
+        "- the whole aggregate is loaded and saved **as one unit**, in one transaction.",
+        "",
+        "That makes the boundary a **consistency boundary**: inside it, rules are true immediately. Across boundaries (an order and the stock of a product), they are made true a moment later, by events."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A controller loads an order, keeps a reference to one of its `OrderLine` entities, and later sets `line.Quantity = 0` directly. Which aggregate rule does that break?",
+      "options": [
+        "Outside code may only hold and change the root; changes go through the root's methods so it can check the invariants",
+        "Entities inside an aggregate must be value objects",
+        "An aggregate may only have one entity",
+        "Controllers may not read orders"
+      ],
+      "answer": 0,
+      "explain": "Only the root can see all the rules at once (\"quantity 1 to 99\", \"lines change only in Draft\"). A line changed behind the root's back skips every check. Reading inner parts is fine; changing them from outside is not."
+    },
+    {
+      "type": "learn",
+      "title": "The Order aggregate",
+      "body": "Here is the boundary drawn out. Click an invariant to see which parts it guards. Note what sits **outside**: the customer and the products are other aggregates, so the order holds only their ids.",
+      "dddviz": {
+        "kind": "aggregate",
+        "root": {
+          "name": "Order",
+          "fields": [
+            "Id: OrderId",
+            "CustomerId: CustomerId",
+            "Status: OrderStatus",
+            "Lines: IReadOnlyList<OrderLine>"
+          ]
+        },
+        "entities": [
+          {
+            "name": "OrderLine",
+            "fields": [
+              "Sku: Sku",
+              "Quantity: int",
+              "UnitPrice: Money"
+            ]
+          }
+        ],
+        "values": [
+          {
+            "name": "Money",
+            "fields": [
+              "Amount: decimal",
+              "Currency: string"
+            ]
+          },
+          {
+            "name": "ShippingAddress",
+            "fields": [
+              "Street: string",
+              "City: string",
+              "Postcode: string"
+            ]
+          }
+        ],
+        "refs": [
+          {
+            "field": "CustomerId",
+            "to": "Customer",
+            "note": "loaded on its own, never through the order"
+          },
+          {
+            "field": "Sku",
+            "to": "Product"
+          }
+        ],
+        "invariants": [
+          {
+            "text": "At most 20 lines, and one line per SKU",
+            "touches": [
+              "Lines",
+              "Sku"
+            ]
+          },
+          {
+            "text": "Quantity is 1 to 99 per line",
+            "touches": [
+              "Quantity"
+            ]
+          },
+          {
+            "text": "Lines change only while the order is a draft",
+            "touches": [
+              "Status",
+              "Lines"
+            ]
+          },
+          {
+            "text": "All lines use the order's currency",
+            "touches": [
+              "UnitPrice",
+              "Currency"
+            ]
+          }
+        ],
+        "commands": [
+          "AddLine(sku, quantity, unitPrice)",
+          "RemoveLine(sku)",
+          "Place()",
+          "Cancel()"
+        ],
+        "events": [
+          "OrderPlaced",
+          "OrderCancelled"
+        ]
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "Can the `Order` aggregate guarantee this rule immediately, or does it span other aggregates (so it is made true eventually)?",
+      "buckets": [
+        "Inside the Order: immediate",
+        "Across aggregates: eventual"
+      ],
+      "items": [
+        [
+          "A placed order cannot get new lines",
+          0
+        ],
+        [
+          "A line's quantity is 1 to 99",
+          0
+        ],
+        [
+          "The order total equals the sum of its lines",
+          0
+        ],
+        [
+          "Stock never goes below zero across all orders",
+          1
+        ],
+        [
+          "A customer's open orders stay under their credit limit",
+          1
+        ],
+        [
+          "A shipped order's customer gets a loyalty point",
+          1
+        ]
+      ],
+      "explain": "The order can only guarantee what it holds. Rules that read or change other aggregates (stock, the customer) are handled by a domain service at the moment of the command, or by events and policies a moment later. Pretending otherwise usually means a huge aggregate."
+    },
+    {
+      "type": "learn",
+      "title": "Guard the door",
+      "body": [
+        "An aggregate keeps its rules only if nothing can reach around it. In C# that means:",
+        "",
+        "```csharp",
+        "public sealed class Order",
+        "{",
+        "    readonly List<OrderLine> _lines = [];",
+        "    public OrderStatus Status { get; private set; }               // no public setter",
+        "    public IReadOnlyList<OrderLine> Lines => _lines.AsReadOnly();  // a read-only view",
+        "",
+        "    public void AddLine(string sku, int quantity, decimal unitPrice)",
+        "    {",
+        "        if (Status != OrderStatus.Draft) throw new InvalidOperationException(\"Only a draft order can change.\");",
+        "        ArgumentOutOfRangeException.ThrowIfLessThan(quantity, 1);",
+        "        ArgumentOutOfRangeException.ThrowIfGreaterThan(quantity, 99);",
+        "        _lines.Add(new OrderLine(sku, quantity, unitPrice));",
+        "    }",
+        "}",
+        "```",
+        "",
+        "Two traps: exposing `List<OrderLine>` (anyone can `Add`), and exposing the private list typed as `IReadOnlyList<OrderLine>` (a cast gets the list back). Return `_lines.AsReadOnly()`, which throws on `Add`."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "The property is typed `IReadOnlyList`. What does this print?",
+      "code": [
+        "var order = new Order();",
+        "order.Add(\"A\", 2);",
+        "((List<Line>)order.Lines).Add(new Line(\"B\", 500));",
+        "Console.WriteLine($\"{order.Lines.Count} {order.Lines.Sum(l => l.Qty)}\");",
+        "",
+        "record Line(string Sku, int Qty);",
+        "class Order",
+        "{",
+        "    readonly List<Line> _lines = [];",
+        "    public IReadOnlyList<Line> Lines => _lines;",
+        "    public void Add(string sku, int qty)",
+        "    {",
+        "        if (qty is < 1 or > 99) throw new ArgumentOutOfRangeException(nameof(qty));",
+        "        _lines.Add(new Line(sku, qty));",
+        "    }",
+        "}"
+      ],
+      "answer": "2 502",
+      "explain": "The interface type is only a promise. The object is still the private `List<Line>`, so the cast works and a quantity of 500 slipped past the rule. `_lines.AsReadOnly()` returns a `ReadOnlyCollection<Line>`: the cast fails and `ICollection<Line>.Add` throws `NotSupportedException`."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Close every way around the rules.",
+      "code": [
+        "public sealed class Booking",
+        "{",
+        "    readonly List<Seat> _seats = [];",
+        "    public BookingStatus Status { get; __1__ set; }",
+        "    public IReadOnlyList<Seat> Seats => _seats.__2__();",
+        "",
+        "    public void Reserve(Seat seat)",
+        "    {",
+        "        if (Status != BookingStatus.Open) throw new __3__(\"booking is closed\");",
+        "        _seats.Add(seat);",
+        "    }",
+        "}"
+      ],
+      "blanks": [
+        "private",
+        "AsReadOnly",
+        "InvalidOperationException"
+      ],
+      "bank": [
+        "public",
+        "init",
+        "ToList",
+        "ArgumentException",
+        "NotImplementedException"
+      ],
+      "explain": "`InvalidOperationException` means \"not allowed in the object's current state\"; `ArgumentException` (and `ArgumentOutOfRangeException`) means \"this input is wrong\". Callers and logs read the difference."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A teammate proposes `public OrderStatus Status { get; set; }` \"so the admin screen can fix stuck orders\". What is the better design?",
+      "options": [
+        "Keep the setter private and add a named method for the real business action (`MarkAsLost(reason)`), with its own rule and event",
+        "Allow the setter but add a comment",
+        "Make the setter `internal` so only the same project can use it",
+        "Use `init` so it can only be set once"
+      ],
+      "answer": 0,
+      "explain": "Every legitimate change of state is a business action with a name, a rule and usually an event. A public setter lets any code skip all three. `internal` still lets the whole project skip them; `init` breaks real transitions."
+    },
+    {
+      "type": "match",
+      "prompt": "Match the leak to the bug it lets in.",
+      "pairs": [
+        [
+          "`public List<OrderLine> Lines`",
+          "lines added after the order was placed"
+        ],
+        [
+          "`public OrderStatus Status { get; set; }`",
+          "an order shipped without ever being paid"
+        ],
+        [
+          "`public decimal Total { get; set; }`",
+          "a total that no longer matches its lines"
+        ],
+        [
+          "`public OrderLine` with a public `Quantity` setter",
+          "a quantity of 0 on an existing line"
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "xunit",
+      "title": "An order that cannot be broken",
+      "prompt": [
+        "Write the `Sales.Domain` order aggregate. Hidden xUnit tests will use it the right way, and then **try to break it**: casting `Lines`, adding to a placed order, going past the limits.",
+        "",
+        "```csharp",
+        "namespace Sales.Domain",
+        "{",
+        "    public enum OrderStatus { Draft, Placed, Cancelled }",
+        "    public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice) { public decimal Total => Quantity * UnitPrice; }",
+        "    public sealed class Order",
+        "    {",
+        "        public const int MaxLines = 20;",
+        "        public Order(Guid customerId);",
+        "        public Guid CustomerId { get; }",
+        "        public OrderStatus Status { get; }        // starts Draft; no public setter",
+        "        public IReadOnlyList<OrderLine> Lines { get; }",
+        "        public decimal Total { get; }             // sum of line totals",
+        "        public void AddLine(string sku, int quantity, decimal unitPrice);",
+        "        public void RemoveLine(string sku);",
+        "        public void Place();",
+        "        public void Cancel();",
+        "    }",
+        "}",
+        "```",
+        "",
+        "Rules:",
+        "",
+        "- `AddLine`: only in `Draft` (else `InvalidOperationException`); blank `sku` is an `ArgumentException`; `quantity` below 1 or `unitPrice` below 0 is an `ArgumentOutOfRangeException`. Adding a SKU that is already there **merges** into one line with the summed quantity. A line's quantity may never pass 99 (`ArgumentOutOfRangeException`, and nothing changes). A 21st distinct SKU is an `InvalidOperationException`.",
+        "- `RemoveLine`: only in `Draft`; removing a SKU that is not there does nothing.",
+        "- `Place`: only from `Draft`, and only with at least one line (`InvalidOperationException` otherwise).",
+        "- `Cancel`: from `Draft` or `Placed` goes to `Cancelled`; cancelling a cancelled order does nothing.",
+        "- `Lines` must not let anyone change the order from outside."
+      ],
+      "starter": [
+        "namespace Sales.Domain",
+        "{",
+        "    public enum OrderStatus { Draft, Placed, Cancelled }",
+        "",
+        "    public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)",
+        "    {",
+        "        public decimal Total => Quantity * UnitPrice;",
+        "    }",
+        "",
+        "    public sealed class Order(Guid customerId)",
+        "    {",
+        "        public const int MaxLines = 20;",
+        "        public Guid CustomerId { get; } = customerId;",
+        "        public OrderStatus Status { get; set; }",
+        "        public List<OrderLine> Lines { get; } = [];",
+        "        public decimal Total => Lines.Sum(l => l.Total);",
+        "",
+        "        public void AddLine(string sku, int quantity, decimal unitPrice) => Lines.Add(new OrderLine(sku, quantity, unitPrice));",
+        "        public void RemoveLine(string sku) => Lines.RemoveAll(l => l.Sku == sku);",
+        "        public void Place() => Status = OrderStatus.Placed;",
+        "        public void Cancel() => Status = OrderStatus.Cancelled;",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "namespace Sales.Domain",
+        "{",
+        "    public enum OrderStatus { Draft, Placed, Cancelled }",
+        "",
+        "    public sealed record OrderLine(string Sku, int Quantity, decimal UnitPrice)",
+        "    {",
+        "        public decimal Total => Quantity * UnitPrice;",
+        "    }",
+        "",
+        "    public sealed class Order(Guid customerId)",
+        "    {",
+        "        public const int MaxLines = 20;",
+        "        const int MaxQuantity = 99;",
+        "        readonly List<OrderLine> _lines = [];",
+        "",
+        "        public Guid CustomerId { get; } = customerId;",
+        "        public OrderStatus Status { get; private set; } = OrderStatus.Draft;",
+        "        public IReadOnlyList<OrderLine> Lines => _lines.AsReadOnly();",
+        "        public decimal Total => _lines.Sum(l => l.Total);",
+        "",
+        "        public void AddLine(string sku, int quantity, decimal unitPrice)",
+        "        {",
+        "            EnsureDraft();",
+        "            ArgumentException.ThrowIfNullOrWhiteSpace(sku);",
+        "            ArgumentOutOfRangeException.ThrowIfLessThan(quantity, 1);",
+        "            ArgumentOutOfRangeException.ThrowIfNegative(unitPrice);",
+        "            var index = _lines.FindIndex(l => l.Sku == sku);",
+        "            if (index >= 0)",
+        "            {",
+        "                var merged = _lines[index].Quantity + quantity;",
+        "                ArgumentOutOfRangeException.ThrowIfGreaterThan(merged, MaxQuantity, nameof(quantity));",
+        "                _lines[index] = _lines[index] with { Quantity = merged };",
+        "                return;",
+        "            }",
+        "            ArgumentOutOfRangeException.ThrowIfGreaterThan(quantity, MaxQuantity);",
+        "            if (_lines.Count >= MaxLines) throw new InvalidOperationException($\"An order has at most {MaxLines} lines.\");",
+        "            _lines.Add(new OrderLine(sku, quantity, unitPrice));",
+        "        }",
+        "",
+        "        public void RemoveLine(string sku)",
+        "        {",
+        "            EnsureDraft();",
+        "            _lines.RemoveAll(l => l.Sku == sku);",
+        "        }",
+        "",
+        "        public void Place()",
+        "        {",
+        "            EnsureDraft();",
+        "            if (_lines.Count == 0) throw new InvalidOperationException(\"An empty order cannot be placed.\");",
+        "            Status = OrderStatus.Placed;",
+        "        }",
+        "",
+        "        public void Cancel()",
+        "        {",
+        "            if (Status == OrderStatus.Cancelled) return;",
+        "            Status = OrderStatus.Cancelled;",
+        "        }",
+        "",
+        "        void EnsureDraft()",
+        "        {",
+        "            if (Status != OrderStatus.Draft) throw new InvalidOperationException($\"The order is {Status}; only a draft can change.\");",
+        "        }",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "public class OrderUsedRight",
+        "{",
+        "    static Sales.Domain.Order New() => new(Guid.NewGuid());",
+        "",
+        "    [Fact] public void Starts_as_an_empty_draft()",
+        "    {",
+        "        var o = New();",
+        "        Assert.Equal(Sales.Domain.OrderStatus.Draft, o.Status);",
+        "        Assert.Empty(o.Lines);",
+        "    }",
+        "    [Fact] public void Total_is_the_sum_of_lines()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 2, 10m); o.AddLine(\"B\", 1, 5.5m);",
+        "        Assert.Equal(25.5m, o.Total);",
+        "    }",
+        "    [Fact] public void Same_sku_merges_into_one_line()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 2, 10m); o.AddLine(\"A\", 3, 10m);",
+        "        Assert.Equal(5, Assert.Single(o.Lines).Quantity);",
+        "    }",
+        "    [Fact] public void Remove_line_and_missing_sku()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 1, 1m); o.RemoveLine(\"B\"); o.RemoveLine(\"A\");",
+        "        Assert.Empty(o.Lines);",
+        "    }",
+        "    [Fact] public void Place_then_cancel_twice()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 1, 1m); o.Place();",
+        "        Assert.Equal(Sales.Domain.OrderStatus.Placed, o.Status);",
+        "        o.Cancel(); o.Cancel();",
+        "        Assert.Equal(Sales.Domain.OrderStatus.Cancelled, o.Status);",
+        "    }",
+        "    [Fact] public void Twenty_lines_are_fine() { var o = New(); for (var i = 0; i < 20; i++) o.AddLine($\"S{i}\", 1, 1m); Assert.Equal(20, o.Lines.Count); }",
+        "}",
+        "",
+        "public class OrderUnderAttack",
+        "{",
+        "    static Sales.Domain.Order New() => new(Guid.NewGuid());",
+        "",
+        "    [Fact] public void Casting_Lines_cannot_add_a_line()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 1, 1m);",
+        "        try { (o.Lines as ICollection<Sales.Domain.OrderLine>)?.Add(new Sales.Domain.OrderLine(\"HACK\", 500, 0m)); } catch (NotSupportedException) { }",
+        "        Assert.Single(o.Lines);",
+        "    }",
+        "    [Fact] public void Status_has_no_public_setter() => Assert.False(typeof(Sales.Domain.Order).GetProperty(\"Status\")!.SetMethod?.IsPublic ?? false);",
+        "    [Fact] public void No_lines_after_placing()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 1, 1m); o.Place();",
+        "        Assert.Throws<InvalidOperationException>(() => o.AddLine(\"B\", 1, 1m));",
+        "        Assert.Throws<InvalidOperationException>(() => o.RemoveLine(\"A\"));",
+        "        Assert.Single(o.Lines);",
+        "    }",
+        "    [Fact] public void No_lines_after_cancelling() { var o = New(); o.Cancel(); Assert.Throws<InvalidOperationException>(() => o.AddLine(\"A\", 1, 1m)); }",
+        "    [Theory]",
+        "    [InlineData(0)]",
+        "    [InlineData(-3)]",
+        "    [InlineData(100)]",
+        "    public void Quantity_out_of_range(int qty) { var o = New(); Assert.Throws<ArgumentOutOfRangeException>(() => o.AddLine(\"A\", qty, 1m)); Assert.Empty(o.Lines); }",
+        "    [Fact] public void Negative_price() => Assert.Throws<ArgumentOutOfRangeException>(() => New().AddLine(\"A\", 1, -0.01m));",
+        "    [Theory]",
+        "    [InlineData(\"\")]",
+        "    [InlineData(\"   \")]",
+        "    public void Blank_sku(string sku) => Assert.ThrowsAny<ArgumentException>(() => New().AddLine(sku, 1, 1m));",
+        "    [Fact] public void Merging_past_99_is_refused_and_changes_nothing()",
+        "    {",
+        "        var o = New(); o.AddLine(\"A\", 60, 1m);",
+        "        Assert.Throws<ArgumentOutOfRangeException>(() => o.AddLine(\"A\", 40, 1m));",
+        "        Assert.Equal(60, Assert.Single(o.Lines).Quantity);",
+        "    }",
+        "    [Fact] public void The_21st_line_is_refused()",
+        "    {",
+        "        var o = New(); for (var i = 0; i < 20; i++) o.AddLine($\"S{i}\", 1, 1m);",
+        "        Assert.Throws<InvalidOperationException>(() => o.AddLine(\"S20\", 1, 1m));",
+        "        o.AddLine(\"S0\", 1, 1m);",
+        "        Assert.Equal(20, o.Lines.Count);",
+        "    }",
+        "    [Fact] public void An_empty_order_cannot_be_placed() { var o = New(); Assert.Throws<InvalidOperationException>(o.Place); Assert.Equal(Sales.Domain.OrderStatus.Draft, o.Status); }",
+        "    [Fact] public void Placing_twice_is_refused() { var o = New(); o.AddLine(\"A\", 1, 1m); o.Place(); Assert.Throws<InvalidOperationException>(o.Place); }",
+        "}"
+      ],
+      "hints": [
+        "Make the list private (`readonly List<OrderLine> _lines`) and expose `_lines.AsReadOnly()`. Make the `Status` setter private.",
+        "Write one private `EnsureDraft()` and call it first in `AddLine`, `RemoveLine` and `Place`.",
+        "For a merge, find the index of the existing SKU, check the summed quantity against 99 **before** changing anything, then replace the line with `with { Quantity = merged }`. Check the 20-line limit only for a new SKU."
+      ],
+      "explain": "Every test in `OrderUnderAttack` is a bug that really happens in codebases with open setters and exposed lists. Note the order of checks: validate everything, then change state, so a refused call leaves the aggregate exactly as it was."
+    }
+  ]
+}

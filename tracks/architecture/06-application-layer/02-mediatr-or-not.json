@@ -1,0 +1,218 @@
+{
+  "title": "MediatR or not, and pipeline behaviours",
+  "summary": "What a mediator gives you, what it costs (including its 2025 licence change), and how plain decorators add logging and transactions around every handler.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "What a mediator is",
+      "body": [
+        "Many .NET codebases send commands through a **mediator**: the endpoint calls `await sender.Send(new PlaceOrder(...))` and the library finds the handler. The popular one is **MediatR**. What it really gives you:",
+        "",
+        "- **pipeline behaviours**: code that wraps every handler (logging, validation, transactions, metrics) written once;",
+        "- endpoints that depend on one `ISender` instead of many handlers;",
+        "- a common shape the whole team recognises.",
+        "",
+        "What it costs: an indirection (\"go to definition\" on `Send` does not find the handler), runtime lookups, and a dependency.",
+        "",
+        "**The licence changed.** From **MediatR 13** (July 2025) the library is dual licensed (RPL-1.5 or a commercial licence) by Lucky Penny Software. There is a free *Community* licence for companies with under 5 million US dollars in gross annual revenue (and for non-profit and educational use); larger companies need a paid licence. Versions 12.x and earlier stay under Apache 2.0 but get no new fixes. AutoMapper changed the same way. Before you add either to a work project, check your company's policy."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A large company's service uses MediatR 12.4 only for `Send` and one logging behaviour. A teammate wants to upgrade to MediatR 13. What is the senior response?",
+      "options": [
+        "Point out that 13+ needs a commercial licence at our size, and weigh it against plain injected handlers plus a decorator, or an MIT alternative",
+        "Upgrade: NuGet packages are always free",
+        "Stay on 12.4 forever; old versions get security fixes",
+        "Rewrite the service in vertical slices first"
+      ],
+      "answer": 0,
+      "explain": "Licence cost is a real engineering trade-off now. If the team only uses `Send` and one behaviour, a 30-line decorator and DI registration do the same job. If they rely on many behaviours and notifications, paying (or moving to an alternative) can be cheaper than rewriting."
+    },
+    {
+      "type": "learn",
+      "title": "The alternatives",
+      "body": [
+        "- **Plain handlers, injected directly.** The endpoint takes `PlaceOrderHandler` as a parameter and calls `Handle`. Go to definition works, nothing to license. Cross-cutting code becomes **decorators** (next card).",
+        "- **Mediator** (martinothamar/Mediator, MIT): a source-generated mediator with a MediatR-like API. No reflection at run time, fast, works with Native AOT.",
+        "- **Wolverine** (MIT, from the Critter Stack): a mediator *and* a message bus with a built-in transactional outbox. More than a mediator; worth it when you also send messages.",
+        "",
+        "```csharp",
+        "// One interface, many handlers: the shape the decorators below rely on",
+        "public interface ICommandHandler<TCommand, TResult>",
+        "{",
+        "    Task<TResult> Handle(TCommand command, CancellationToken ct);",
+        "}",
+        "",
+        "// Program.cs",
+        "builder.Services.AddScoped<ICommandHandler<PlaceOrder, Result<OrderId>>, PlaceOrderHandler>();",
+        "app.MapPost(\"/orders\", async (PlaceOrder cmd, ICommandHandler<PlaceOrder, Result<OrderId>> handler, CancellationToken ct) =>",
+        "    (await handler.Handle(cmd, ct)).ToHttpResult());",
+        "```"
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the option to its main trade-off.",
+      "pairs": [
+        ["MediatR 13+", "familiar API and behaviours; a commercial licence for larger companies"],
+        ["MediatR 12.x", "Apache 2.0, but frozen: no new fixes"],
+        ["martinothamar/Mediator", "MIT, source generated, AOT friendly; a smaller community"],
+        ["Plain handlers + decorators", "no library at all; you write the wrapping yourself"]
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Decorators are pipeline behaviours",
+      "body": [
+        "A **decorator** implements the same interface as the handler it wraps, does something before and after, and calls the inner one. Stack them and you get a pipeline, exactly like MediatR behaviours or ASP.NET Core middleware:",
+        "",
+        "```csharp",
+        "public sealed class LoggingHandler<TCommand, TResult>(",
+        "    ICommandHandler<TCommand, TResult> inner, ILogger<LoggingHandler<TCommand, TResult>> log)",
+        "    : ICommandHandler<TCommand, TResult>",
+        "{",
+        "    public async Task<TResult> Handle(TCommand command, CancellationToken ct)",
+        "    {",
+        "        log.LogInformation(\"Handling {Command}\", typeof(TCommand).Name);",
+        "        var result = await inner.Handle(command, ct);",
+        "        log.LogInformation(\"Handled {Command}\", typeof(TCommand).Name);",
+        "        return result;",
+        "    }",
+        "}",
+        "```",
+        "",
+        "With plain `Microsoft.Extensions.DependencyInjection` you register the decorated chain by hand (or use the **Scrutor** package's `services.Decorate(typeof(ICommandHandler<,>), typeof(LoggingHandler<,>))`). Order matters: logging outside the transaction sees the commit fail; a transaction outside the validation would open a transaction for input that was never valid."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "A command goes through `Logging(Validation(Transaction(PlaceOrderHandler)))`. Put what happens in order.",
+      "lines": [
+        "Logging: log \"Handling PlaceOrder\"",
+        "Validation: check the command's shape; stop here if invalid",
+        "Transaction: begin",
+        "PlaceOrderHandler: load, call the domain, stage changes",
+        "Transaction: commit (SaveChanges)",
+        "Logging: log \"Handled PlaceOrder\""
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Write two decorators",
+      "prompt": [
+        "The handler interface and a unit of work are given:",
+        "",
+        "```csharp",
+        "public interface ICommandHandler<TCommand, TResult> { Task<TResult> Handle(TCommand command, CancellationToken ct); }",
+        "public interface IUnitOfWork { Task CommitAsync(CancellationToken ct); }",
+        "public interface IAuditLog { void Write(string line); }",
+        "```",
+        "",
+        "Write two generic decorators, each implementing `ICommandHandler<TCommand, TResult>` and taking the inner handler first in its constructor:",
+        "",
+        "1. `AuditingHandler<TCommand, TResult>(ICommandHandler<TCommand, TResult> inner, IAuditLog audit)`: writes `\"start {CommandTypeName}\"`, calls the inner handler, writes `\"end {CommandTypeName}\"`, returns its result. If the inner handler throws, write `\"failed {CommandTypeName}\"` and rethrow (keep the stack trace: `throw;`).",
+        "2. `CommittingHandler<TCommand, TResult>(ICommandHandler<TCommand, TResult> inner, IUnitOfWork uow)`: calls the inner handler, then `CommitAsync` once, then returns the result. If the inner handler throws, it must **not** commit.",
+        "",
+        "`{CommandTypeName}` is `typeof(TCommand).Name`."
+      ],
+      "starter": [
+        "public sealed class AuditingHandler<TCommand, TResult>(ICommandHandler<TCommand, TResult> inner, IAuditLog audit)",
+        "    : ICommandHandler<TCommand, TResult>",
+        "{",
+        "    public async Task<TResult> Handle(TCommand command, CancellationToken ct)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}",
+        "",
+        "public sealed class CommittingHandler<TCommand, TResult>(ICommandHandler<TCommand, TResult> inner, IUnitOfWork uow)",
+        "    : ICommandHandler<TCommand, TResult>",
+        "{",
+        "    public async Task<TResult> Handle(TCommand command, CancellationToken ct)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public sealed class AuditingHandler<TCommand, TResult>(ICommandHandler<TCommand, TResult> inner, IAuditLog audit)",
+        "    : ICommandHandler<TCommand, TResult>",
+        "{",
+        "    public async Task<TResult> Handle(TCommand command, CancellationToken ct)",
+        "    {",
+        "        var name = typeof(TCommand).Name;",
+        "        audit.Write($\"start {name}\");",
+        "        try",
+        "        {",
+        "            var result = await inner.Handle(command, ct);",
+        "            audit.Write($\"end {name}\");",
+        "            return result;",
+        "        }",
+        "        catch",
+        "        {",
+        "            audit.Write($\"failed {name}\");",
+        "            throw;",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "public sealed class CommittingHandler<TCommand, TResult>(ICommandHandler<TCommand, TResult> inner, IUnitOfWork uow)",
+        "    : ICommandHandler<TCommand, TResult>",
+        "{",
+        "    public async Task<TResult> Handle(TCommand command, CancellationToken ct)",
+        "    {",
+        "        var result = await inner.Handle(command, ct);",
+        "        await uow.CommitAsync(ct);",
+        "        return result;",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var dojoLog = new List<string>();",
+        "var dojoAudit = new DojoAudit(dojoLog);",
+        "var dojoUow = new DojoUow(dojoLog);",
+        "ICommandHandler<PlaceOrder, string> dojoPipe = new AuditingHandler<PlaceOrder, string>(new CommittingHandler<PlaceOrder, string>(new DojoPlace(dojoLog), dojoUow), dojoAudit);",
+        "var dojoResult = await dojoPipe.Handle(new PlaceOrder(\"KB-01\"), CancellationToken.None);",
+        "Dojo.Eq(\"the result comes back through both decorators\", \"order for KB-01\", dojoResult);",
+        "Dojo.Eq(\"order of events\", \"start PlaceOrder|handle KB-01|commit|end PlaceOrder\", string.Join(\"|\", dojoLog));",
+        "dojoLog.Clear();",
+        "await Dojo.ThrowsAsync<InvalidOperationException>(\"a failing handler's exception is rethrown\", async () => await dojoPipe.Handle(new PlaceOrder(\"\"), CancellationToken.None));",
+        "Dojo.Eq(\"a failure is audited and never committed\", \"start PlaceOrder|failed PlaceOrder\", string.Join(\"|\", dojoLog));",
+        "dojoLog.Clear();",
+        "ICommandHandler<Ping, int> dojoOther = new AuditingHandler<Ping, int>(new DojoPing(), dojoAudit);",
+        "Dojo.Eq(\"the same decorator wraps any command\", 42, await dojoOther.Handle(new Ping(), CancellationToken.None));",
+        "Dojo.Eq(\"...using the command's type name\", \"start Ping|end Ping\", string.Join(\"|\", dojoLog));",
+        "{{CODE}}",
+        "public interface ICommandHandler<TCommand, TResult> { Task<TResult> Handle(TCommand command, CancellationToken ct); }",
+        "public interface IUnitOfWork { Task CommitAsync(CancellationToken ct); }",
+        "public interface IAuditLog { void Write(string line); }",
+        "record PlaceOrder(string Sku);",
+        "record Ping;",
+        "sealed class DojoAudit(List<string> log) : IAuditLog { public void Write(string line) => log.Add(line); }",
+        "sealed class DojoUow(List<string> log) : IUnitOfWork { public Task CommitAsync(CancellationToken ct) { log.Add(\"commit\"); return Task.CompletedTask; } }",
+        "sealed class DojoPlace(List<string> log) : ICommandHandler<PlaceOrder, string>",
+        "{",
+        "    public async Task<string> Handle(PlaceOrder c, CancellationToken ct)",
+        "    {",
+        "        await Task.Yield();",
+        "        if (c.Sku.Length == 0) throw new InvalidOperationException(\"no sku\");",
+        "        log.Add($\"handle {c.Sku}\");",
+        "        return $\"order for {c.Sku}\";",
+        "    }",
+        "}",
+        "sealed class DojoPing : ICommandHandler<Ping, int> { public Task<int> Handle(Ping c, CancellationToken ct) => Task.FromResult(42); }"
+      ],
+      "forbid": [
+        { "pattern": "throw\\s+\\w", "message": "Rethrows with throw; (keeps the original stack trace)" }
+      ],
+      "hints": [
+        "Auditing: write start, then `try { var r = await inner.Handle(command, ct); write end; return r; } catch { write failed; throw; }`.",
+        "Committing needs no try/catch: if `inner.Handle` throws, the line with `CommitAsync` is simply never reached.",
+        "`typeof(TCommand).Name` gives `PlaceOrder` for `PlaceOrder`."
+      ],
+      "explain": "These two classes are the whole of what most teams use MediatR behaviours for. Registered once per handler (or with Scrutor's `Decorate`), every use case gets auditing and one commit, and each handler stays focused on its own job."
+    }
+  ]
+}

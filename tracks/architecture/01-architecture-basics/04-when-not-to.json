@@ -1,0 +1,159 @@
+{
+  "title": "When it is overkill, and vertical slices",
+  "summary": "Clean Architecture has a cost. Learn when a simpler shape is the senior choice, and how vertical slices organise code by feature.",
+  "minutes": 13,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The cost of four projects",
+      "body": [
+        "Clean Architecture is not free. For one feature you may write a request DTO, a command, a handler, a domain method, a repository interface, its EF implementation, a configuration class and a mapping back to a response. That pays off when the rules are rich and the service lives for years. It does not when the service is mostly **CRUD**: read a row, show it, save it back.",
+        "",
+        "Signs it is overkill:",
+        "",
+        "- handlers that only call `repository.Get` and `repository.Save` with nothing in between;",
+        "- a domain model whose classes are property bags mirroring the tables;",
+        "- interfaces with exactly one implementation that will never change and are never faked in a test;",
+        "- a small internal tool, a prototype, a function that glues two APIs together.",
+        "",
+        "> **Tip:** \"Which rules would break if this were wrong?\" If the answer is \"none, it is data in and data out\", a minimal API with EF Core directly in the endpoint is the honest design. You can still extract a domain later, when rules appear: that is what module 8 practises."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which shape fits each service best?",
+      "buckets": ["Simple: endpoints + EF Core", "Clean Architecture / DDD", "Vertical slices"],
+      "items": [
+        ["An internal admin page that edits a lookup table", 0],
+        ["A webhook relay that reshapes JSON from one API to another", 0],
+        ["Insurance claims with eligibility, fraud checks and approvals", 1],
+        ["A trading limit engine with many rules and auditors", 1],
+        ["A storefront API with 60 mostly independent endpoints of mixed complexity", 2],
+        ["A back office where each screen changes on its own schedule", 2]
+      ],
+      "explain": "Match the structure to the complexity of the domain, not to fashion. Many real services mix them: vertical slices at the top, a small rich domain under the slices that need it."
+    },
+    {
+      "type": "learn",
+      "title": "Vertical slices",
+      "body": [
+        "Layers cut the code **horizontally**: one change to \"cancel an order\" touches Web, Application, Domain and Infrastructure folders. **Vertical slice architecture** cuts by feature: everything for *Cancel order* sits together, and each slice decides how much structure it needs. A reporting slice can be one Dapper query; a pricing slice can call a rich domain model.",
+        "",
+        "```text",
+        "src/Shop.Web/",
+        "  Features/",
+        "    Orders/",
+        "      PlaceOrder.cs        record Command, Validator, Handler, endpoint mapping",
+        "      CancelOrder.cs",
+        "      OrderHistory.cs      a read-only query, straight to the database",
+        "  Domain/                 Order, Money: only what slices really share",
+        "  Infrastructure/         ShopDbContext",
+        "```",
+        "",
+        "The rule that keeps slices healthy: **slices do not call each other.** Shared behaviour moves down into the domain, not sideways into another slice."
+      ],
+      "dddviz": { "kind": "styles", "focus": "slices", "show": ["clean", "slices"] }
+    },
+    {
+      "type": "mcq",
+      "prompt": "Two slices, `PlaceOrder` and `ReorderLastOrder`, both need the rule \"orders over 10 000 need approval\". Where should it go?",
+      "options": [
+        "Into the shared domain (`Order` or a domain service), and both slices call it",
+        "`ReorderLastOrder` calls the `PlaceOrder` handler",
+        "Copy the rule into both handlers; slices must be independent",
+        "Into a base handler class both slices inherit"
+      ],
+      "answer": 0,
+      "explain": "Independence is about features changing separately, not about duplicating business rules. A rule is domain knowledge: put it in the domain once. Calling another slice's handler couples the two features; a base class hides the rule in an inheritance chain."
+    },
+    {
+      "type": "match",
+      "prompt": "Match the review comment to the design smell it points at.",
+      "pairs": [
+        ["\"This handler only forwards to the repository.\"", "ceremony without rules: maybe a simpler shape"],
+        ["\"Why does `CancelOrder` call `RefundHandler`?\"", "slices calling each other"],
+        ["\"`IUserService` has one implementation and no test uses it.\"", "an interface with no reason to exist"],
+        ["\"Changing the discount touched 7 files in 4 projects.\"", "a rule scattered across layers"]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "One slice, end to end",
+      "prompt": [
+        "Write the **Cancel order** slice as one static class, the way a vertical slice file looks (no web server here: the tests call `Handle` directly).",
+        "",
+        "```csharp",
+        "public static class CancelOrder",
+        "{",
+        "    public sealed record Command(int OrderId, string Reason);",
+        "    public static IReadOnlyList<string> Validate(Command c);   // error messages, empty when valid",
+        "    public static string Handle(Command c, Dictionary<int, string> statuses);",
+        "}",
+        "```",
+        "",
+        "- `Validate`: `\"OrderId must be positive\"` when `OrderId <= 0`; `\"Reason is required\"` when `Reason` is null or whitespace. Both can appear.",
+        "- `Handle` (assume the command is valid): `statuses` maps order id to status (`\"Placed\"`, `\"Shipped\"`, `\"Cancelled\"`).",
+        "  - unknown id: return `\"not-found\"`",
+        "  - `\"Shipped\"`: return `\"conflict\"` and change nothing",
+        "  - `\"Cancelled\"` already: return `\"ok\"` (cancelling twice is harmless: the operation is **idempotent**)",
+        "  - otherwise set it to `\"Cancelled\"` and return `\"ok\"`"
+      ],
+      "starter": [
+        "public static class CancelOrder",
+        "{",
+        "    public sealed record Command(int OrderId, string Reason);",
+        "",
+        "    public static IReadOnlyList<string> Validate(Command c)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "",
+        "    public static string Handle(Command c, Dictionary<int, string> statuses)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public static class CancelOrder",
+        "{",
+        "    public sealed record Command(int OrderId, string Reason);",
+        "",
+        "    public static IReadOnlyList<string> Validate(Command c)",
+        "    {",
+        "        var errors = new List<string>();",
+        "        if (c.OrderId <= 0) errors.Add(\"OrderId must be positive\");",
+        "        if (string.IsNullOrWhiteSpace(c.Reason)) errors.Add(\"Reason is required\");",
+        "        return errors;",
+        "    }",
+        "",
+        "    public static string Handle(Command c, Dictionary<int, string> statuses)",
+        "    {",
+        "        if (!statuses.TryGetValue(c.OrderId, out var status)) return \"not-found\";",
+        "        if (status == \"Shipped\") return \"conflict\";",
+        "        statuses[c.OrderId] = \"Cancelled\";",
+        "        return \"ok\";",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "Dojo.Eq(\"valid command has no errors\", 0, CancelOrder.Validate(new(5, \"customer asked\")).Count);",
+        "Dojo.Eq(\"both errors at once\", new List<string> { \"OrderId must be positive\", \"Reason is required\" }, CancelOrder.Validate(new(0, \"  \")).ToList());",
+        "var dojoS = new Dictionary<int, string> { [1] = \"Placed\", [2] = \"Shipped\", [3] = \"Cancelled\" };",
+        "Dojo.Eq(\"cancels a placed order\", \"ok\", CancelOrder.Handle(new(1, \"x\"), dojoS));",
+        "Dojo.Eq(\"the status is now Cancelled\", \"Cancelled\", dojoS[1]);",
+        "Dojo.Eq(\"a shipped order is a conflict\", \"conflict\", CancelOrder.Handle(new(2, \"x\"), dojoS));",
+        "Dojo.Eq(\"the shipped order is unchanged\", \"Shipped\", dojoS[2]);",
+        "Dojo.Eq(\"cancelling twice is ok\", \"ok\", CancelOrder.Handle(new(3, \"x\"), dojoS));",
+        "Dojo.Eq(\"unknown order\", \"not-found\", CancelOrder.Handle(new(99, \"x\"), dojoS));",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "Collect errors in a `List<string>` and return it.",
+        "`statuses.TryGetValue(c.OrderId, out var status)` handles the unknown id.",
+        "Only the shipped case refuses; placed and already-cancelled both end as `\"Cancelled\"` with `\"ok\"`."
+      ],
+      "explain": "A slice reads top to bottom: input, validation, behaviour. In a real service `Handle` returns `Results.NotFound()`, `Results.Conflict()` or `Results.NoContent()` and the dictionary is a `DbContext`. If cancellation rules grow (refunds, partial shipments), the behaviour moves into `Order.Cancel()` and the slice stays thin."
+    }
+  ]
+}

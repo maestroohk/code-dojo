@@ -75,6 +75,8 @@ public static class Validator
                     foreach (var msg in TestViz.Check(step)) Error(where, msg);     // "testviz" learn-card visuals
                     foreach (var msg in OtelViz.Check(step)) Error(where, msg);     // "otelviz" learn-card visuals
                     foreach (var msg in TfPlan.Check(step)) Error(where, msg);      // "tfplan" plan review cards
+                    foreach (var msg in ArchGraph.Check(runner, step)) Error(where, msg);   // "archgraph" dependency graphs (ArchViz.cs)
+                    foreach (var msg in DddViz.Check(step)) Error(where, msg);      // "dddviz" context maps, event storming, aggregates
                     if (step["build"] is { } build)
                     {
                         if (type != "code") throw new("\"build\" only works on code steps");

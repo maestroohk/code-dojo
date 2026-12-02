@@ -1,0 +1,243 @@
+{
+  "title": "Raising domain events",
+  "summary": "A domain event is a fact in the past tense, raised by the aggregate when its state really changes. Find them with event storming, then record them on the aggregate.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Facts, in the past tense",
+      "body": [
+        "A **domain event** records something the business cares about that **has happened**: `OrderPlaced`, `PaymentCaptured`, `SubscriptionPaused`. It is named in the past tense, in the ubiquitous language, and it is immutable: you cannot un-happen a fact.",
+        "",
+        "Events let one aggregate's change trigger work elsewhere **without the aggregate knowing who listens**. `Order.Place()` does not call the stock service, the email sender and the loyalty program; it records `OrderPlaced`, and **policies** (\"whenever an order is placed, reserve its stock\") react.",
+        "",
+        "Workshops find them with **event storming** (Alberto Brandolini): the business and developers put orange stickies for events on a wall in time order, then add the commands that cause them, the aggregates that decide, and the policies that react. Below is the result for a checkout. The events have fallen off the wall: put them back."
+      ],
+      "dddviz": {
+        "kind": "eventstorm",
+        "arrange": "events",
+        "columns": [
+          { "actor": "Customer", "readmodel": "Basket", "command": "Place order", "aggregate": "Order", "event": "Order placed", "policy": "When an order is placed, reserve its stock" },
+          { "command": "Reserve stock", "aggregate": "Stock", "event": "Stock reserved", "policy": "When stock is reserved, take the payment" },
+          { "command": "Capture payment", "system": "Payment provider", "event": "Payment captured", "policy": "When payment is captured, confirm the order", "hotspot": "What if payment fails after stock is reserved?" },
+          { "command": "Confirm order", "aggregate": "Order", "event": "Order confirmed", "policy": "When an order is confirmed, email the customer" },
+          { "command": "Send confirmation", "system": "Email service", "event": "Confirmation sent", "readmodel": "Order history" }
+        ]
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "Good domain event names, or not?",
+      "buckets": ["Good event", "Not an event"],
+      "items": [
+        ["`OrderPlaced`", 0],
+        ["`PaymentCaptured`", 0],
+        ["`StockReservationExpired`", 0],
+        ["`PlaceOrder`", 1],
+        ["`OrderUpdated`", 1],
+        ["`SendEmail`", 1],
+        ["`OrderRowInserted`", 1]
+      ],
+      "explain": "`PlaceOrder` and `SendEmail` are commands (requests that may be refused). `OrderUpdated` says nothing about what changed or why, so every listener must diff the order. `OrderRowInserted` is a database fact, not a business one."
+    },
+    {
+      "type": "mcq",
+      "prompt": "The hot spot asks: \"What if payment fails after stock is reserved?\" What does the board suggest is missing?",
+      "options": [
+        "A `Payment failed` event and a policy that releases the stock (a compensating action)",
+        "A database transaction around stock and payment",
+        "A retry loop inside `Order.Place()`",
+        "Nothing: payments do not fail"
+      ],
+      "answer": 0,
+      "explain": "Across aggregates and external systems there is no single transaction. Each failure is an event too, and a policy compensates (releases the reservation, cancels the order). Event storming makes these gaps visible before they are code."
+    },
+    {
+      "type": "learn",
+      "title": "Record them on the aggregate",
+      "body": [
+        "The usual implementation: the aggregate root keeps a list of events it raised; something outside collects and dispatches them after the save (next lesson).",
+        "",
+        "```csharp",
+        "public interface IDomainEvent;",
+        "",
+        "public abstract class AggregateRoot",
+        "{",
+        "    readonly List<IDomainEvent> _events = [];",
+        "    public IReadOnlyList<IDomainEvent> DomainEvents => _events.AsReadOnly();",
+        "    protected void Raise(IDomainEvent e) => _events.Add(e);",
+        "    public void ClearDomainEvents() => _events.Clear();",
+        "}",
+        "",
+        "public sealed record OrderPlaced(Guid OrderId, decimal Total) : IDomainEvent;",
+        "",
+        "public sealed class Order : AggregateRoot",
+        "{",
+        "    public void Place()",
+        "    {",
+        "        if (Status != OrderStatus.Draft) throw new InvalidOperationException(\"...\");",
+        "        Status = OrderStatus.Placed;",
+        "        Raise(new OrderPlaced(Id, Total));      // after the rule passed and the state changed",
+        "    }",
+        "}",
+        "```",
+        "",
+        "Raise an event **only when the state really changed**. A refused command raises nothing; a no-op (cancelling an order that is already cancelled) raises nothing either, or every listener has to cope with duplicates it did not need to see."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "What does this print?",
+      "code": [
+        "var order = new Order();",
+        "order.Cancel(\"changed my mind\");",
+        "order.Cancel(\"changed my mind\");",
+        "try { order.Place(); } catch (InvalidOperationException) { }",
+        "Console.WriteLine(string.Join(\",\", order.Events));",
+        "",
+        "class Order",
+        "{",
+        "    public List<string> Events { get; } = [];",
+        "    string _status = \"Draft\";",
+        "    public void Cancel(string reason)",
+        "    {",
+        "        if (_status == \"Cancelled\") return;",
+        "        _status = \"Cancelled\";",
+        "        Events.Add(\"OrderCancelled\");",
+        "    }",
+        "    public void Place()",
+        "    {",
+        "        if (_status != \"Draft\") throw new InvalidOperationException();",
+        "        _status = \"Placed\";",
+        "        Events.Add(\"OrderPlaced\");",
+        "    }",
+        "}"
+      ],
+      "answer": "OrderCancelled",
+      "explain": "The second cancel is a no-op and the place is refused, so only one fact happened."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Raise the event at the right moment.",
+      "code": [
+        "public void Pause(DateOnly today)",
+        "{",
+        "    if (Status != SubscriptionStatus.Active) __1__ new InvalidOperationException(\"not active\");",
+        "    Status = SubscriptionStatus.Paused;",
+        "    __2__(new SubscriptionPaused(Id, today));",
+        "}",
+        "",
+        "public sealed record SubscriptionPaused(Guid SubscriptionId, DateOnly On) : __3__;"
+      ],
+      "blanks": ["throw", "Raise", "IDomainEvent"],
+      "bank": ["return", "Publish", "Send", "INotification"],
+      "explain": "`INotification` is MediatR's marker interface. Many codebases use it for domain events, which ties the domain project to MediatR; a marker interface you own (`IDomainEvent`) keeps the domain free of packages. MediatR 13 and later is dual licensed (RPL-1.5 or commercial, free below 5 million USD revenue); 12.x stays Apache 2.0."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each part of the flow to its job.",
+      "pairs": [
+        ["Command", "a request that the aggregate may refuse: `PlaceOrder`"],
+        ["Aggregate", "checks the rules and decides"],
+        ["Domain event", "the fact recorded when the decision changed state"],
+        ["Policy", "reacts to an event by issuing the next command"]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "An order that records what happened",
+      "prompt": [
+        "Write the base class and an order that raises events:",
+        "",
+        "- `public interface IDomainEvent;`",
+        "- `public abstract class AggregateRoot` with `IReadOnlyList<IDomainEvent> DomainEvents` (read-only from outside), `protected void Raise(IDomainEvent e)` and `public void ClearDomainEvents()`.",
+        "- `public sealed record OrderPlaced(Guid OrderId, decimal Total) : IDomainEvent;` and `public sealed record OrderCancelled(Guid OrderId, string Reason) : IDomainEvent;`",
+        "- `public sealed class Order : AggregateRoot` with `Guid Id` (new per order), `string Status` (`\"Draft\"`, `\"Placed\"`, `\"Cancelled\"`), `decimal Total`, and:",
+        "  - `AddLine(decimal amount)`: only in Draft (else `InvalidOperationException`), adds to `Total`. No event.",
+        "  - `Place()`: only from Draft with `Total > 0` (else `InvalidOperationException`); raises `OrderPlaced`.",
+        "  - `Cancel(string reason)`: from Draft or Placed raises `OrderCancelled`; on a cancelled order it does nothing and raises nothing."
+      ],
+      "starter": [
+        "public interface IDomainEvent;",
+        "",
+        "public abstract class AggregateRoot",
+        "{",
+        "}",
+        "",
+        "public sealed class Order : AggregateRoot",
+        "{",
+        "}"
+      ],
+      "solution": [
+        "public interface IDomainEvent;",
+        "",
+        "public abstract class AggregateRoot",
+        "{",
+        "    readonly List<IDomainEvent> _events = [];",
+        "    public IReadOnlyList<IDomainEvent> DomainEvents => _events.AsReadOnly();",
+        "    protected void Raise(IDomainEvent e) => _events.Add(e);",
+        "    public void ClearDomainEvents() => _events.Clear();",
+        "}",
+        "",
+        "public sealed record OrderPlaced(Guid OrderId, decimal Total) : IDomainEvent;",
+        "public sealed record OrderCancelled(Guid OrderId, string Reason) : IDomainEvent;",
+        "",
+        "public sealed class Order : AggregateRoot",
+        "{",
+        "    public Guid Id { get; } = Guid.NewGuid();",
+        "    public string Status { get; private set; } = \"Draft\";",
+        "    public decimal Total { get; private set; }",
+        "",
+        "    public void AddLine(decimal amount)",
+        "    {",
+        "        if (Status != \"Draft\") throw new InvalidOperationException($\"Order is {Status}.\");",
+        "        Total += amount;",
+        "    }",
+        "",
+        "    public void Place()",
+        "    {",
+        "        if (Status != \"Draft\") throw new InvalidOperationException($\"Order is {Status}.\");",
+        "        if (Total <= 0) throw new InvalidOperationException(\"An empty order cannot be placed.\");",
+        "        Status = \"Placed\";",
+        "        Raise(new OrderPlaced(Id, Total));",
+        "    }",
+        "",
+        "    public void Cancel(string reason)",
+        "    {",
+        "        if (Status == \"Cancelled\") return;",
+        "        Status = \"Cancelled\";",
+        "        Raise(new OrderCancelled(Id, reason));",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var dojoO = new Order();",
+        "dojoO.AddLine(30m); dojoO.AddLine(12.5m);",
+        "Dojo.Eq(\"adding lines raises nothing\", 0, dojoO.DomainEvents.Count);",
+        "dojoO.Place();",
+        "Dojo.Eq(\"Place raises OrderPlaced with the id and total\", (IDomainEvent)new OrderPlaced(dojoO.Id, 42.5m), dojoO.DomainEvents.SingleOrDefault()!);",
+        "Dojo.Throws<InvalidOperationException>(\"placing twice is refused\", () => dojoO.Place());",
+        "Dojo.Eq(\"a refused command raises nothing\", 1, dojoO.DomainEvents.Count);",
+        "dojoO.Cancel(\"out of stock\"); dojoO.Cancel(\"again\");",
+        "Dojo.Eq(\"cancel raises one OrderCancelled, the second cancel nothing\", \"OrderPlaced,OrderCancelled\", string.Join(\",\", dojoO.DomainEvents.Select(e => e.GetType().Name)));",
+        "Dojo.Eq(\"OrderCancelled carries the reason\", \"out of stock\", ((OrderCancelled)dojoO.DomainEvents[1]).Reason);",
+        "dojoO.ClearDomainEvents();",
+        "Dojo.Eq(\"ClearDomainEvents empties the list\", 0, dojoO.DomainEvents.Count);",
+        "var dojoE = new Order();",
+        "Dojo.Throws<InvalidOperationException>(\"an empty order cannot be placed\", () => dojoE.Place());",
+        "Dojo.Throws<InvalidOperationException>(\"no lines after placing\", () => { var o = new Order(); o.AddLine(1m); o.Place(); o.AddLine(1m); });",
+        "var dojoView = new Order(); dojoView.AddLine(1m); dojoView.Place();",
+        "try { (dojoView.DomainEvents as ICollection<IDomainEvent>)?.Clear(); } catch (NotSupportedException) { }",
+        "Dojo.Eq(\"DomainEvents cannot be changed from outside\", 1, dojoView.DomainEvents.Count);",
+        "Dojo.Check(\"Raise is not public\", typeof(AggregateRoot).GetMethod(\"Raise\", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public) is null, \"make Raise protected: only the aggregate raises its events\");",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "The base class is the card's code: a private list, a read-only view, a protected `Raise`, a public `ClearDomainEvents`.",
+        "In `Place`, raise after both checks pass and the status changed.",
+        "In `Cancel`, return early when already cancelled, so nothing is raised."
+      ],
+      "explain": "The order now records facts and knows nothing about who reacts. Records give the events value equality, which makes them easy to assert in tests (`Assert.Equal(new OrderPlaced(id, 42.5m), ...)`)."
+    }
+  ]
+}

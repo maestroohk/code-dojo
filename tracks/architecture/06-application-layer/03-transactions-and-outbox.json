@@ -1,0 +1,185 @@
+{
+  "title": "Unit of work, transactions and the outbox",
+  "summary": "One use case, one SaveChanges: why the DbContext already is a unit of work, and how the outbox keeps a database write and a message in step.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The DbContext is a unit of work",
+      "body": [
+        "A **unit of work** collects every change a use case makes and writes them together, or not at all. EF Core's `DbContext` already does this: it tracks the entities you load and add, and `SaveChangesAsync` writes all the changes **in one transaction**.",
+        "",
+        "So the rule of thumb is: **one use case, one `SaveChangesAsync`, at the end.** Calling it in the middle (after the order, then again after the stock) means a failure halfway leaves half the work saved.",
+        "",
+        "```csharp",
+        "public interface IUnitOfWork { Task SaveChangesAsync(CancellationToken ct); }",
+        "",
+        "// Infrastructure: the context implements the port, so Application never sees DbContext",
+        "public sealed class ShopDbContext(DbContextOptions<ShopDbContext> o) : DbContext(o), IUnitOfWork",
+        "{",
+        "    Task IUnitOfWork.SaveChangesAsync(CancellationToken ct) => SaveChangesAsync(ct);",
+        "}",
+        "```",
+        "",
+        "Wrapping EF Core in your own generic `IRepository<T>` plus `IUnitOfWork` *per table* re-invents what the context already does. Repositories per **aggregate** are useful (module 7); repositories per table usually are not."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A handler calls `SaveChangesAsync` after adding the order, then calls the payment API, then saves the payment id. The payment API times out. What is the state?",
+      "options": [
+        "An order is saved with no payment, and nobody knows whether the card was charged",
+        "Nothing is saved: EF Core rolls back automatically",
+        "Both are saved, because the second save retries",
+        "The order is saved and marked as failed"
+      ],
+      "answer": 0,
+      "explain": "Two saves around a remote call is two transactions with an unknown in the middle. Keep the database work in one save, and make the remote call idempotent and driven by a message (the outbox, next), so it can be retried safely."
+    },
+    {
+      "type": "learn",
+      "title": "The outbox: a write and a message, together",
+      "body": [
+        "After placing an order you must also **tell other services** (`OrderPlaced` on a broker). Saving and publishing are two systems; whichever you do first, a crash between them loses or invents something. The **transactional outbox** fixes it: write the message as a **row in the same database, in the same SaveChanges** as the order. A background relay then reads unsent rows, publishes them, and marks them sent.",
+        "",
+        "```csharp",
+        "db.Orders.Add(order);",
+        "db.Outbox.Add(new OutboxMessage(Guid.NewGuid(), \"OrderPlaced\", JsonSerializer.Serialize(new { order.Id, order.Total })));",
+        "await db.SaveChangesAsync(ct);         // both rows, one transaction",
+        "```",
+        "",
+        "The relay publishes **at least once**, so consumers must be idempotent (remember the message id). The messaging topic covers the relay and the inbox in depth: *Messaging → Delivery guarantees*. Wolverine, MassTransit (v9 is commercial; v8 stays open source) and NServiceBus ship outboxes built in."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "Put the outbox flow in order, from the request to the consumer.",
+      "lines": [
+        "the handler adds the order and an `OutboxMessage` row",
+        "one `SaveChangesAsync` commits both in a transaction",
+        "the relay reads rows where `SentAt` is null",
+        "the relay publishes each to the broker",
+        "the relay sets `SentAt` on the published rows",
+        "the consumer checks the message id against its inbox before acting"
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Safe or unsafe?",
+      "buckets": ["Safe", "Unsafe"],
+      "items": [
+        ["save the order and an outbox row in one `SaveChangesAsync`", 0],
+        ["a consumer that ignores message ids it has already processed", 0],
+        ["publish to the broker, then `SaveChangesAsync`", 1],
+        ["`SaveChangesAsync`, then publish in the same request", 1],
+        ["a relay that deletes the row before publishing", 1],
+        ["a relay that publishes, then marks the row sent", 0]
+      ],
+      "explain": "Anything that spans the database and the broker without the outbox has a crash window. Marking sent *after* publishing can publish twice (fine, with idempotent consumers); deleting first can lose the message (not fine)."
+    },
+    {
+      "type": "code",
+      "framework": "efcore",
+      "title": "Place an order with an outbox",
+      "prompt": [
+        "Write `PlaceOrderHandler` so the order and its `OrderPlaced` message are saved **together or not at all**. The context and entities are in the tests' code:",
+        "",
+        "```csharp",
+        "public sealed class Order { public int Id { get; set; } public string Number { get; set; } = \"\"; public int TotalCents { get; set; } }   // Number has a unique index",
+        "public sealed class OutboxMessage { public Guid Id { get; set; } public string Type { get; set; } = \"\"; public string Payload { get; set; } = \"\"; public DateTime? SentAt { get; set; } }",
+        "public sealed class ShopDb : DbContext { public DbSet<Order> Orders; public DbSet<OutboxMessage> Outbox; ... }",
+        "```",
+        "",
+        "```csharp",
+        "public sealed class PlaceOrderHandler(ShopDb db)",
+        "{",
+        "    public Task<int> Handle(string number, int totalCents, CancellationToken ct);",
+        "}",
+        "```",
+        "",
+        "- add the `Order` and an `OutboxMessage` with a new `Guid`, `Type = \"OrderPlaced\"` and `Payload` = the JSON of `new { number, totalCents }` (`System.Text.Json.JsonSerializer.Serialize`)",
+        "- call `SaveChangesAsync` **once**, after both are added, and return the new order's `Id`",
+        "- a duplicate `number` makes the save throw `DbUpdateException`: let it propagate. The tests check that no outbox row is left behind."
+      ],
+      "starter": [
+        "public sealed class PlaceOrderHandler(ShopDb db)",
+        "{",
+        "    public async Task<int> Handle(string number, int totalCents, CancellationToken ct)",
+        "    {",
+        "        var order = new Order { Number = number, TotalCents = totalCents };",
+        "        db.Orders.Add(order);",
+        "        await db.SaveChangesAsync(ct);",
+        "        // TODO: tell the other services",
+        "        return order.Id;",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public sealed class PlaceOrderHandler(ShopDb db)",
+        "{",
+        "    public async Task<int> Handle(string number, int totalCents, CancellationToken ct)",
+        "    {",
+        "        var order = new Order { Number = number, TotalCents = totalCents };",
+        "        db.Orders.Add(order);",
+        "        db.Outbox.Add(new OutboxMessage",
+        "        {",
+        "            Id = Guid.NewGuid(),",
+        "            Type = \"OrderPlaced\",",
+        "            Payload = System.Text.Json.JsonSerializer.Serialize(new { number, totalCents }),",
+        "        });",
+        "        await db.SaveChangesAsync(ct);",
+        "        return order.Id;",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "using var dojoConn = new SqliteConnection(\"Data Source=:memory:\");",
+        "dojoConn.Open();",
+        "var dojoOpts = new DbContextOptionsBuilder<ShopDb>().UseSqlite(dojoConn).Options;",
+        "using (var db = new ShopDb(dojoOpts)) db.Database.EnsureCreated();",
+        "var dojoSaves = new DojoSaves();",
+        "int dojoId;",
+        "using (var db = new ShopDb(dojoOpts, dojoSaves)) dojoId = await new PlaceOrderHandler(db).Handle(\"SO-1001\", 4999, CancellationToken.None);",
+        "using (var db = new ShopDb(dojoOpts))",
+        "{",
+        "    Dojo.Eq(\"the order is saved and its id returned\", \"SO-1001\", db.Orders.Single(o => o.Id == dojoId).Number);",
+        "    var dojoMsg = db.Outbox.SingleOrDefault();",
+        "    Dojo.Eq(\"one outbox message, of type OrderPlaced\", \"OrderPlaced\", dojoMsg?.Type);",
+        "    Dojo.Eq(\"...with the order in its payload\", \"{\\\"number\\\":\\\"SO-1001\\\",\\\"totalCents\\\":4999}\", dojoMsg?.Payload);",
+        "    Dojo.Eq(\"...not yet sent\", (DateTime?)null, dojoMsg?.SentAt);",
+        "    Dojo.Check(\"...with a real id\", dojoMsg is not null && dojoMsg.Id != Guid.Empty, \"set Id = Guid.NewGuid()\");",
+        "}",
+        "Dojo.Eq(\"SaveChanges is called once per use case\", 1, dojoSaves.Count);",
+        "using (var db = new ShopDb(dojoOpts))",
+        "    await Dojo.ThrowsAsync<DbUpdateException>(\"a duplicate order number fails\", async () => await new PlaceOrderHandler(db).Handle(\"SO-1001\", 100, CancellationToken.None));",
+        "using (var db = new ShopDb(dojoOpts))",
+        "{",
+        "    Dojo.Eq(\"...and leaves no orphan outbox message\", 1, db.Outbox.Count());",
+        "    Dojo.Eq(\"...and no second order\", 1, db.Orders.Count());",
+        "}",
+        "{{CODE}}",
+        "public sealed class Order { public int Id { get; set; } public string Number { get; set; } = \"\"; public int TotalCents { get; set; } }",
+        "public sealed class OutboxMessage { public Guid Id { get; set; } public string Type { get; set; } = \"\"; public string Payload { get; set; } = \"\"; public DateTime? SentAt { get; set; } }",
+        "public sealed class DojoSaves : SaveChangesInterceptor",
+        "{",
+        "    public int Count;",
+        "    public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData e, InterceptionResult<int> r, CancellationToken ct = default) { Count++; return ValueTask.FromResult(r); }",
+        "    public override InterceptionResult<int> SavingChanges(DbContextEventData e, InterceptionResult<int> r) { Count++; return r; }",
+        "}",
+        "public sealed class ShopDb(DbContextOptions<ShopDb> options, DojoSaves? saves = null) : DbContext(options)",
+        "{",
+        "    public DbSet<Order> Orders => Set<Order>();",
+        "    public DbSet<OutboxMessage> Outbox => Set<OutboxMessage>();",
+        "    protected override void OnConfiguring(DbContextOptionsBuilder b) { if (saves is not null) b.AddInterceptors(saves); }",
+        "    protected override void OnModelCreating(ModelBuilder m) => m.Entity<Order>().HasIndex(o => o.Number).IsUnique();",
+        "}"
+      ],
+      "hints": [
+        "Add the outbox row before the save, not after it.",
+        "`db.Outbox.Add(new OutboxMessage { Id = Guid.NewGuid(), Type = \"OrderPlaced\", Payload = JsonSerializer.Serialize(new { number, totalCents }) });`",
+        "Then exactly one `await db.SaveChangesAsync(ct);`."
+      ],
+      "explain": "Both rows go in one transaction: the duplicate number rolls back the outbox row with it, so no service ever hears about an order that does not exist. A relay (a `BackgroundService` polling `Outbox.Where(m => m.SentAt == null)`) publishes later, at least once."
+    }
+  ]
+}

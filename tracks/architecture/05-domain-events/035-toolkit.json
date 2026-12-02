@@ -1,0 +1,67 @@
+{
+  "title": "Senior's toolkit: domain events in EF Core",
+  "summary": "The EF Core hooks, mediator options and outbox queries people reach for when wiring domain events.",
+  "minutes": 8,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: domain events in EF Core",
+      "body": "Reach for these when you wire event dispatch into a service, or review a PR that does.",
+      "toolkit": [
+        { "cmd": "ChangeTracker.Entries<AggregateRoot>()", "lang": "csharp", "what": "Every tracked aggregate, so you can collect their events before the save.", "flags": [["Where(e => e.Entity.DomainEvents.Count > 0)", "only the ones that raised something"], ["e.State", "Added, Modified, Deleted: useful when deleted aggregates raise events too"]], "example": "var events = ChangeTracker.Entries<AggregateRoot>().SelectMany(e => e.Entity.DomainEvents).ToList();" },
+        { "cmd": "class DispatchDomainEvents : SaveChangesInterceptor", "lang": "csharp", "what": "Hook into every save without overriding `SaveChangesAsync` in each context. Collect in `SavingChangesAsync`, dispatch in `SavedChangesAsync` (after the commit), forget in `SaveChangesFailedAsync`.", "flags": [["SavingChangesAsync", "before the SQL runs: too early to dispatch"], ["SavedChangesAsync", "after a successful save"], ["SaveChangesFailedAsync", "the save threw: dispatch nothing"]], "example": "services.AddDbContext<ShopDb>((sp, o) => o.UseNpgsql(cs).AddInterceptors(sp.GetRequiredService<DispatchDomainEvents>()));", "when": "several DbContexts share the same dispatch rule" },
+        { "cmd": "b.Entity<Order>().Ignore(o => o.DomainEvents)", "lang": "csharp", "what": "Tell EF Core the event list is not a column or a relationship. Forgetting it gives a model-building error, or worse, a table of events.", "flags": [], "example": "modelBuilder.Entity<Order>().Ignore(o => o.DomainEvents);" },
+        { "cmd": "await publisher.Publish(notification, ct)", "lang": "csharp", "what": "MediatR's in-process publish (`INotification` handlers). MediatR v13+ (2025) is dual licensed RPL-1.5 / commercial, free for companies under $5M revenue; 12.x stays Apache 2.0. A 20-line `IDomainEventDispatcher` over `IServiceProvider` often does the same job.", "flags": [["INotificationHandler<T>", "one class per handler, resolved from DI"], ["PublishStrategy", "sequential by default; parallel only if handlers are independent"]], "example": "foreach (var handler in sp.GetServices<IDomainEventHandler<OrderPlaced>>()) await handler.Handle(e, ct);" },
+        { "cmd": "await db.Outbox.Where(m => m.ProcessedAt == null).OrderBy(m => m.OccurredAt).Take(50).ToListAsync(ct)", "lang": "csharp", "what": "The relay's batch query. Mark rows processed with `ExecuteUpdateAsync` after publishing.", "flags": [["Take(50)", "bounded batches"], ["ExecuteUpdateAsync", "one UPDATE, no tracking"], ["FOR UPDATE SKIP LOCKED", "PostgreSQL: lets several relay instances share the table without double work"]], "example": "await db.Outbox.Where(m => ids.Contains(m.Id)).ExecuteUpdateAsync(s => s.SetProperty(m => m.ProcessedAt, now), ct);" },
+        { "cmd": "db.Database.CreateExecutionStrategy().ExecuteAsync(...)", "lang": "csharp", "what": "With retrying providers (SQL Server `EnableRetryOnFailure`), a manual transaction must run inside the execution strategy, or EF Core throws.", "flags": [["EnableRetryOnFailure", "retries transient failures"], ["BeginTransactionAsync", "only inside the strategy's delegate"]], "example": "await db.Database.CreateExecutionStrategy().ExecuteAsync(async () => { await using var tx = await db.Database.BeginTransactionAsync(ct); /* ... */ await tx.CommitAsync(ct); });" }
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the interceptor method to what belongs in it.",
+      "pairs": [
+        ["`SavingChangesAsync`", "collect the events from tracked aggregates"],
+        ["`SavedChangesAsync`", "clear the events and dispatch them"],
+        ["`SaveChangesFailedAsync`", "forget the collected events, dispatch nothing"],
+        ["`OnModelCreating`", "`Ignore(o => o.DomainEvents)`"]
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the relay's batch: oldest unprocessed messages first, 50 at a time.",
+      "code": [
+        "var batch = await db.Outbox",
+        "    .Where(m => m.ProcessedAt == __1__)",
+        "    .__2__(m => m.OccurredAt)",
+        "    .__3__(50)",
+        "    .ToListAsync(ct);"
+      ],
+      "blanks": ["null", "OrderBy", "Take"],
+      "bank": ["default", "OrderByDescending", "Skip", "First"]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A PR registers the `DispatchDomainEvents` interceptor (which keeps the collected events in a field) as a **singleton**. What do you ask?",
+      "options": [
+        "Two requests saving at the same time would share the field; make it scoped, or key the pending events by `eventData.Context`",
+        "Nothing: interceptors must be singletons",
+        "Ask for `ConfigureAwait(false)` in every method",
+        "Ask them to dispatch in `SavingChangesAsync` instead"
+      ],
+      "answer": 0,
+      "explain": "A singleton with per-save state is a race: request A's events could be dispatched by request B's save. Stateless interceptors can be singletons; stateful ones must be scoped (resolved with the context) or keep state per context."
+    },
+    {
+      "type": "sort",
+      "prompt": "In review: fine, or ask a question?",
+      "buckets": ["Ask a question", "Fine"],
+      "items": [
+        ["An event handler sends an invoice email in-process after the commit, with no retry", 0],
+        ["The domain event type `OrderPlaced` is serialized and published to Kafka as is", 0],
+        ["A consumer handles a message without checking its message id", 0],
+        ["The outbox row is added in the same `SaveChangesAsync` as the order", 1],
+        ["A handler that refreshes a local cache logs and swallows its own failure", 1]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,222 @@
+{
+  "title": "CQRS done lightly: read models",
+  "summary": "Commands go through the domain; queries do not have to. Project straight to DTOs with AsNoTracking and Select, one SQL query per screen.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Two paths",
+      "body": [
+        "**CQRS** (command query responsibility segregation) sounds big, but its light form is one sentence: *writes go through the domain model, reads do not have to.*",
+        "",
+        "- A **command** loads an aggregate, runs its rules, saves. The rich model earns its keep here.",
+        "- A **query** only reads. Loading whole aggregates (with all their lines and children) to show three columns on a screen wastes work, and repositories built for aggregates turn into a chatty mess when a page needs data from five of them.",
+        "",
+        "So queries get their own **read models**: flat DTOs shaped for one screen, filled by one query straight from the database. Same database, same tables, no event sourcing, no second store. That is CQRS as most teams use it.",
+        "",
+        "> **Tip:** the heavy forms (separate read database, projections fed by events) are real, but only worth it when read and write loads or shapes really diverge. Start light."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The order list page shows number, customer name, total and line count for 50 orders. The code calls `orderRepository.GetById` for each order, then `customerRepository.GetById`. What is the light CQRS fix?",
+      "options": [
+        "A query handler that projects `Orders` joined with customers straight into a `OrderListItem` DTO, in one SQL query",
+        "Cache every aggregate in memory",
+        "Add `Include` everywhere in the repositories",
+        "Move the page to a separate read database fed by events"
+      ],
+      "answer": 0,
+      "explain": "100 round trips become one. The query does not need the domain's invariants (it changes nothing), so it can skip the aggregates and read exactly the columns the screen shows."
+    },
+    {
+      "type": "learn",
+      "title": "Projections with EF Core",
+      "body": [
+        "`Select` into a DTO makes EF Core write SQL for **only those columns**, including joins for navigation properties you read in the projection. Nothing is tracked (no change tracker cost) because DTOs are not entities, and `AsNoTracking()` makes the intent explicit for queries that return entities.",
+        "",
+        "```csharp",
+        "public sealed record OrderListItem(string Number, string Customer, int TotalCents, int Lines);",
+        "",
+        "public sealed class OrderListQuery(ShopDb db)        // lives in Infrastructure, behind an Application interface",
+        "{",
+        "    public Task<List<OrderListItem>> Run(int customerId, CancellationToken ct) =>",
+        "        db.Orders",
+        "          .AsNoTracking()",
+        "          .Where(o => o.CustomerId == customerId)",
+        "          .OrderByDescending(o => o.PlacedAt)",
+        "          .Select(o => new OrderListItem(o.Number, o.Customer.Name, o.Lines.Sum(l => l.PriceCents * l.Quantity), o.Lines.Count))",
+        "          .ToListAsync(ct);",
+        "}",
+        "```",
+        "",
+        "**Dapper** is the other common choice for read models: you write the SQL yourself and it maps rows to your DTO (`conn.QueryAsync<OrderListItem>(sql, new { customerId })`). It is fast and explicit; you lose LINQ and compile-time column checks. The dojo cannot install Dapper, so the exercises use EF Core projections; the idea is identical."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete a read-model query that returns DTOs for one customer in one SQL query.",
+      "code": [
+        "var rows = await db.Orders",
+        "    .__1__()",
+        "    .Where(o => o.CustomerId == id)",
+        "    .__2__(o => new OrderListItem(o.Number, o.__3__.Name, o.Lines.Count))",
+        "    .ToListAsync(ct);"
+      ],
+      "blanks": ["AsNoTracking", "Select", "Customer"],
+      "bank": ["Include", "AsTracking", "SelectMany", "Find"],
+      "explain": "No `Include` needed: reading `o.Customer.Name` inside `Select` makes EF Core join for you, and only that column comes back."
+    },
+    {
+      "type": "sort",
+      "prompt": "Command side or query side?",
+      "buckets": ["Command: load the aggregate", "Query: project a read model"],
+      "items": [
+        ["cancel an order", 0],
+        ["add a line to an order, checking the credit limit", 0],
+        ["the customer's order history page", 1],
+        ["a CSV export of last month's sales", 1],
+        ["change a product's price", 0],
+        ["a dashboard tile with today's order count", 1]
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Where does the read-model query class live, if Application must not reference EF Core?",
+      "options": [
+        "Application declares `IOrderListQuery` returning DTOs; Infrastructure implements it with EF Core (or Dapper)",
+        "In the domain, next to `Order`",
+        "In Application, with a package reference to EF Core just for queries",
+        "In the endpoint, always"
+      ],
+      "answer": 0,
+      "explain": "The same port and adapter idea as repositories. In a vertical-slice codebase the query often sits right in the slice next to the endpoint, which is fine there: that slice *is* the outer layer."
+    },
+    {
+      "type": "code",
+      "framework": "efcore",
+      "title": "A read model for the order history page",
+      "prompt": [
+        "The model is in the tests' code: `Customer { Id, Name }`, `Order { Id, Number, CustomerId, Customer, PlacedOn (DateOnly), Lines }`, `OrderLine { Id, OrderId, Sku, Quantity, PriceCents }`, and `ShopDb` with `Customers`, `Orders`, `OrderLines`.",
+        "",
+        "Write the read side for the history page:",
+        "",
+        "```csharp",
+        "public sealed record OrderHistoryRow(string Number, DateOnly PlacedOn, int Lines, int TotalCents);",
+        "public sealed class OrderHistoryQuery(ShopDb db)",
+        "{",
+        "    public Task<List<OrderHistoryRow>> Run(int customerId, CancellationToken ct);",
+        "}",
+        "```",
+        "",
+        "- only that customer's orders, **newest first** (`PlacedOn` descending, then `Number` ascending)",
+        "- `Lines` is the number of lines; `TotalCents` the sum of `Quantity * PriceCents` (0 for an order with no lines)",
+        "- **one** SQL command, and nothing left in the change tracker (the tests count both)"
+      ],
+      "starter": [
+        "public sealed record OrderHistoryRow(string Number, DateOnly PlacedOn, int Lines, int TotalCents);",
+        "",
+        "public sealed class OrderHistoryQuery(ShopDb db)",
+        "{",
+        "    public async Task<List<OrderHistoryRow>> Run(int customerId, CancellationToken ct)",
+        "    {",
+        "        // the old way: load the aggregates, then compute",
+        "        var orders = await db.Orders.Where(o => o.CustomerId == customerId).ToListAsync(ct);",
+        "        var rows = new List<OrderHistoryRow>();",
+        "        foreach (var o in orders)",
+        "        {",
+        "            var lines = await db.OrderLines.Where(l => l.OrderId == o.Id).ToListAsync(ct);",
+        "            rows.Add(new OrderHistoryRow(o.Number, o.PlacedOn, lines.Count, lines.Sum(l => l.Quantity * l.PriceCents)));",
+        "        }",
+        "        return rows.OrderByDescending(r => r.PlacedOn).ThenBy(r => r.Number).ToList();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public sealed record OrderHistoryRow(string Number, DateOnly PlacedOn, int Lines, int TotalCents);",
+        "",
+        "public sealed class OrderHistoryQuery(ShopDb db)",
+        "{",
+        "    public Task<List<OrderHistoryRow>> Run(int customerId, CancellationToken ct) =>",
+        "        db.Orders",
+        "            .AsNoTracking()",
+        "            .Where(o => o.CustomerId == customerId)",
+        "            .OrderByDescending(o => o.PlacedOn).ThenBy(o => o.Number)",
+        "            .Select(o => new OrderHistoryRow(o.Number, o.PlacedOn, o.Lines.Count, o.Lines.Sum(l => l.Quantity * l.PriceCents)))",
+        "            .ToListAsync(ct);",
+        "}"
+      ],
+      "template": [
+        "using var dojoConn = new SqliteConnection(\"Data Source=:memory:\");",
+        "dojoConn.Open();",
+        "var dojoOpts = new DbContextOptionsBuilder<ShopDb>().UseSqlite(dojoConn).Options;",
+        "using (var db = new ShopDb(dojoOpts))",
+        "{",
+        "    db.Database.EnsureCreated();",
+        "    var ana = new Customer { Name = \"Ana\" };",
+        "    var ben = new Customer { Name = \"Ben\" };",
+        "    db.AddRange(ana, ben);",
+        "    db.Orders.AddRange(",
+        "        new Order { Number = \"SO-1\", Customer = ana, PlacedOn = new DateOnly(2026, 10, 1), Lines = [new() { Sku = \"A\", Quantity = 2, PriceCents = 500 }, new() { Sku = \"B\", Quantity = 1, PriceCents = 250 }] },",
+        "        new Order { Number = \"SO-3\", Customer = ana, PlacedOn = new DateOnly(2026, 11, 2), Lines = [new() { Sku = \"C\", Quantity = 3, PriceCents = 100 }] },",
+        "        new Order { Number = \"SO-2\", Customer = ana, PlacedOn = new DateOnly(2026, 11, 2) },",
+        "        new Order { Number = \"SO-9\", Customer = ben, PlacedOn = new DateOnly(2026, 11, 20), Lines = [new() { Sku = \"A\", Quantity = 1, PriceCents = 500 }] });",
+        "    db.SaveChanges();",
+        "}",
+        "using (var db = new ShopDb(dojoOpts))",
+        "{",
+        "    DojoSql.Commands = 0;",
+        "    var rows = await new OrderHistoryQuery(db).Run(1, CancellationToken.None);",
+        "    var dojoCommands = DojoSql.Commands;",
+        "    Dojo.Eq(\"Ana's orders, newest first\", \"SO-2|SO-3|SO-1\", string.Join(\"|\", rows.Select(r => r.Number)));",
+        "    Dojo.Eq(\"line counts\", \"0|1|2\", string.Join(\"|\", rows.Select(r => r.Lines)));",
+        "    Dojo.Eq(\"totals (0 without lines)\", \"0|300|1250\", string.Join(\"|\", rows.Select(r => r.TotalCents)));",
+        "    Dojo.Eq(\"dates\", \"2026-11-02\", rows[0].PlacedOn.ToString(\"yyyy-MM-dd\"));",
+        "    Dojo.Check(\"one SQL command, whatever the number of orders\", dojoCommands == 1, $\"it ran {dojoCommands} commands\");",
+        "    Dojo.Eq(\"nothing is tracked\", 0, db.ChangeTracker.Entries().Count());",
+        "    Dojo.Eq(\"another customer sees only theirs\", \"SO-9\", string.Join(\"|\", (await new OrderHistoryQuery(db).Run(2, CancellationToken.None)).Select(r => r.Number)));",
+        "}",
+        "{{CODE}}",
+        "public sealed class Customer { public int Id { get; set; } public string Name { get; set; } = \"\"; }",
+        "public sealed class Order",
+        "{",
+        "    public int Id { get; set; }",
+        "    public string Number { get; set; } = \"\";",
+        "    public int CustomerId { get; set; }",
+        "    public Customer Customer { get; set; } = null!;",
+        "    public DateOnly PlacedOn { get; set; }",
+        "    public List<OrderLine> Lines { get; set; } = [];",
+        "}",
+        "public sealed class OrderLine { public int Id { get; set; } public int OrderId { get; set; } public string Sku { get; set; } = \"\"; public int Quantity { get; set; } public int PriceCents { get; set; } }",
+        "public sealed class ShopDb(DbContextOptions<ShopDb> options) : DbContext(options)",
+        "{",
+        "    public DbSet<Customer> Customers => Set<Customer>();",
+        "    public DbSet<Order> Orders => Set<Order>();",
+        "    public DbSet<OrderLine> OrderLines => Set<OrderLine>();",
+        "}",
+        "static class DojoSql",
+        "{",
+        "    public static int Commands;",
+        "    [System.Runtime.CompilerServices.ModuleInitializer]",
+        "    internal static void Start() => System.Diagnostics.DiagnosticListener.AllListeners.Subscribe(new Watcher());",
+        "    sealed class Watcher : IObserver<System.Diagnostics.DiagnosticListener>, IObserver<KeyValuePair<string, object?>>",
+        "    {",
+        "        public void OnNext(System.Diagnostics.DiagnosticListener listener) { if (listener.Name == \"Microsoft.EntityFrameworkCore\") listener.Subscribe(this); }",
+        "        public void OnNext(KeyValuePair<string, object?> e) { if (e.Key == \"Microsoft.EntityFrameworkCore.Database.Command.CommandExecuted\") Interlocked.Increment(ref Commands); }",
+        "        public void OnError(Exception error) { }",
+        "        public void OnCompleted() { }",
+        "    }",
+        "}"
+      ],
+      "require": [
+        { "pattern": "\\.Select\\s*\\(", "message": "Projects with Select" }
+      ],
+      "hints": [
+        "Start from `db.Orders.AsNoTracking().Where(o => o.CustomerId == customerId)`.",
+        "Sort in the query: `.OrderByDescending(o => o.PlacedOn).ThenBy(o => o.Number)`.",
+        "Project: `.Select(o => new OrderHistoryRow(o.Number, o.PlacedOn, o.Lines.Count, o.Lines.Sum(l => l.Quantity * l.PriceCents)))`. EF Core turns `Count` and `Sum` into subqueries in the same SQL."
+      ],
+      "explain": "The page cost one round trip instead of 1 + N, and read only five columns. On SQLite and SQL Server, `Sum` over no rows becomes `COALESCE(..., 0)` in the SQL EF Core writes, so the empty order shows 0."
+    }
+  ]
+}

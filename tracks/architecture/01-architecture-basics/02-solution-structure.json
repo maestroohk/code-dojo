@@ -1,0 +1,429 @@
+{
+  "title": "A solution that enforces it",
+  "summary": "Domain, Application, Infrastructure and Web as projects, the references between them, the composition root, and a dependency graph drawn from real compiled code.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Four projects, three references",
+      "body": [
+        "In .NET the cheapest way to enforce the dependency rule is the compiler: put each layer in its own project and only add the references the rule allows. A type the project cannot see is a type it cannot use.",
+        "",
+        "```text",
+        "src/",
+        "  Shop.Domain/           entities, value objects, domain events     (no references)",
+        "  Shop.Application/      use cases, ports (IOrderRepository)       -> Domain",
+        "  Shop.Infrastructure/   EF Core, HTTP clients, email              -> Application, Domain",
+        "  Shop.Web/              endpoints, Program.cs (composition root)  -> Application, Infrastructure",
+        "tests/",
+        "  Shop.Domain.Tests/  Shop.Application.Tests/  Shop.ArchitectureTests/",
+        "```",
+        "",
+        "```bash",
+        "dotnet new sln -n Shop                      # .NET 10 creates Shop.slnx (the XML solution format)",
+        "dotnet new classlib -o src/Shop.Domain",
+        "dotnet new classlib -o src/Shop.Application",
+        "dotnet add src/Shop.Application reference src/Shop.Domain",
+        "dotnet add src/Shop.Infrastructure reference src/Shop.Application",
+        "dotnet sln add (ls -r src/**/*.csproj)",
+        "```",
+        "",
+        "**Web references Infrastructure** only so `Program.cs` can register the implementations (`services.AddScoped<IOrderRepository, EfOrderRepository>()`). That one file is the **composition root**: the only place that knows every concrete type. Endpoints themselves should only call Application."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete `Shop.Infrastructure.csproj` so it can implement the Application ports and use EF Core.",
+      "code": [
+        "<Project Sdk=\"Microsoft.NET.Sdk\">",
+        "  <PropertyGroup>",
+        "    <TargetFramework>net10.0</TargetFramework>",
+        "  </PropertyGroup>",
+        "  <ItemGroup>",
+        "    <__1__ Include=\"..\\Shop.Application\\Shop.Application.csproj\" />",
+        "    <__2__ Include=\"Microsoft.EntityFrameworkCore.SqlServer\" Version=\"10.0.0\" />",
+        "  </ItemGroup>",
+        "</Project>"
+      ],
+      "blanks": [
+        "ProjectReference",
+        "PackageReference"
+      ],
+      "bank": [
+        "Reference",
+        "Using",
+        "FrameworkReference"
+      ],
+      "explain": "Projects reference projects with `ProjectReference`; NuGet packages are `PackageReference`. Domain and Application have neither EF Core nor ASP.NET Core packages, so their code *cannot* name `DbContext` or `HttpContext`."
+    },
+    {
+      "type": "learn",
+      "title": "See the dependencies",
+      "body": [
+        "This graph is drawn from **real compiled code**: the dojo compiles the files below with Roslyn and records every type each type really uses (base types, attributes, fields, parameters, `new`, method calls). Layers come from the namespaces. This sample follows the rule, so every arrow points down or inward.",
+        "",
+        "Hover a type to light up its arrows; click one to see the exact line. Press **Edit the code** and add `using Microsoft.EntityFrameworkCore;` plus a `DbSet<Order>` property to `Order`, then redraw."
+      ],
+      "archgraph": {
+        "title": "Shop, following the dependency rule",
+        "expect": 0,
+        "files": [
+          {
+            "path": "Shop.Domain/Order.cs",
+            "code": [
+              "namespace Shop.Domain;",
+              "",
+              "public readonly record struct OrderId(Guid Value);",
+              "",
+              "public sealed class Order",
+              "{",
+              "    readonly List<OrderLine> _lines = [];",
+              "    public OrderId Id { get; } = new(Guid.NewGuid());",
+              "    public IReadOnlyList<OrderLine> Lines => _lines;",
+              "    public decimal Total => _lines.Sum(l => l.Price * l.Quantity);",
+              "",
+              "    public void Add(string sku, int quantity, decimal price)",
+              "    {",
+              "        if (quantity <= 0) throw new ArgumentOutOfRangeException(nameof(quantity));",
+              "        _lines.Add(new OrderLine(sku, quantity, price));",
+              "    }",
+              "}",
+              "",
+              "public sealed record OrderLine(string Sku, int Quantity, decimal Price);"
+            ]
+          },
+          {
+            "path": "Shop.Application/PlaceOrder.cs",
+            "code": [
+              "using Shop.Domain;",
+              "",
+              "namespace Shop.Application;",
+              "",
+              "public interface IOrderRepository",
+              "{",
+              "    void Add(Order order);",
+              "    Task SaveChangesAsync(CancellationToken ct);",
+              "}",
+              "",
+              "public sealed record PlaceOrder(string Sku, int Quantity, decimal Price);",
+              "",
+              "public sealed class PlaceOrderHandler(IOrderRepository orders)",
+              "{",
+              "    public async Task<OrderId> Handle(PlaceOrder cmd, CancellationToken ct)",
+              "    {",
+              "        var order = new Order();",
+              "        order.Add(cmd.Sku, cmd.Quantity, cmd.Price);",
+              "        orders.Add(order);",
+              "        await orders.SaveChangesAsync(ct);",
+              "        return order.Id;",
+              "    }",
+              "}"
+            ]
+          },
+          {
+            "path": "Shop.Infrastructure/EfOrderRepository.cs",
+            "code": [
+              "using Microsoft.EntityFrameworkCore;",
+              "using Shop.Application;",
+              "using Shop.Domain;",
+              "",
+              "namespace Shop.Infrastructure;",
+              "",
+              "public sealed class ShopDbContext(DbContextOptions<ShopDbContext> options) : DbContext(options)",
+              "{",
+              "    public DbSet<Order> Orders => Set<Order>();",
+              "}",
+              "",
+              "public sealed class EfOrderRepository(ShopDbContext db) : IOrderRepository",
+              "{",
+              "    public void Add(Order order) => db.Orders.Add(order);",
+              "    public Task SaveChangesAsync(CancellationToken ct) => db.SaveChangesAsync(ct);",
+              "}"
+            ]
+          },
+          {
+            "path": "Shop.Web/OrderEndpoints.cs",
+            "code": [
+              "using Microsoft.AspNetCore.Builder;",
+              "using Microsoft.AspNetCore.Http;",
+              "using Shop.Application;",
+              "",
+              "namespace Shop.Web;",
+              "",
+              "public static class OrderEndpoints",
+              "{",
+              "    public static void MapOrders(this WebApplication app) =>",
+              "        app.MapPost(\"/orders\", async (PlaceOrder cmd, PlaceOrderHandler handler, CancellationToken ct) =>",
+              "            Results.Created($\"/orders/{(await handler.Handle(cmd, ct)).Value}\", null));",
+              "}"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "mcq",
+      "prompt": "Which of these is **not** a dependency-rule violation?",
+      "options": [
+        "`Shop.Web/Program.cs` registers `EfOrderRepository` for `IOrderRepository`",
+        "`Order` in `Shop.Domain` has a `[Table(\"orders\")]` attribute",
+        "`PlaceOrderHandler` in `Shop.Application` takes a `ShopDbContext`",
+        "`Money` in `Shop.Domain` logs with `ILogger<Money>`"
+      ],
+      "answer": 0,
+      "explain": "The composition root is allowed to know everything: it is where outer and inner are wired together. The others make inner code depend on EF Core (an attribute is a dependency too), on Infrastructure, or on a logging framework."
+    },
+    {
+      "type": "learn",
+      "title": "A PR that breaks the rule",
+      "body": [
+        "Now the same shop after three \"quick fixes\" in one pull request. Each red arrow is a dependency the rule forbids, with the line that caused it. The *References each layer needs* list shows what the projects would need, and the cycle: Domain would need Infrastructure, which already needs Domain, so they could not be separate projects at all. In a single-project codebase nothing stops this, which is why it happens."
+      ],
+      "archgraph": {
+        "title": "The same shop after three quick fixes",
+        "expect": 3,
+        "focus": "Order",
+        "code": [
+          "// File: Shop.Domain/Order.cs",
+          "using System.ComponentModel.DataAnnotations.Schema;",
+          "using Shop.Infrastructure;",
+          "",
+          "namespace Shop.Domain",
+          "{",
+          "    [Table(\"orders\")]",
+          "    public sealed class Order",
+          "    {",
+          "        public Guid Id { get; set; }",
+          "        public decimal Total { get; set; }",
+          "",
+          "        public void Ship(ShopDbContext db)",
+          "        {",
+          "            db.AuditLog.Add($\"order {Id} shipped\");",
+          "        }",
+          "    }",
+          "}",
+          "// File: Shop.Application/PlaceOrder.cs",
+          "using Shop.Domain;",
+          "using Shop.Infrastructure;",
+          "",
+          "namespace Shop.Application",
+          "{",
+          "    public sealed class PlaceOrderHandler(ShopDbContext db)",
+          "    {",
+          "        public Guid Handle(decimal total)",
+          "        {",
+          "            var order = new Order { Id = Guid.NewGuid(), Total = total };",
+          "            db.Orders.Add(order);",
+          "            return order.Id;",
+          "        }",
+          "    }",
+          "}",
+          "// File: Shop.Infrastructure/ShopDbContext.cs",
+          "using Shop.Domain;",
+          "",
+          "namespace Shop.Infrastructure",
+          "{",
+          "    public sealed class ShopDbContext",
+          "    {",
+          "        public List<Order> Orders { get; } = [];",
+          "        public List<string> AuditLog { get; } = [];",
+          "    }",
+          "}"
+        ]
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "Which project should each type live in?",
+      "buckets": [
+        "Shop.Domain",
+        "Shop.Application",
+        "Shop.Infrastructure",
+        "Shop.Web"
+      ],
+      "items": [
+        [
+          "`Money` value object",
+          0
+        ],
+        [
+          "`OrderPlaced` domain event",
+          0
+        ],
+        [
+          "`IEmailSender` port",
+          1
+        ],
+        [
+          "`CancelOrderHandler`",
+          1
+        ],
+        [
+          "`SmtpEmailSender`",
+          2
+        ],
+        [
+          "`OrderConfiguration : IEntityTypeConfiguration<Order>`",
+          2
+        ],
+        [
+          "`OrdersEndpoints.MapOrders`",
+          3
+        ],
+        [
+          "`builder.Services.AddDbContext<ShopDbContext>(...)`",
+          3
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "mode": "fix",
+      "title": "Fix the quick fixes",
+      "prompt": [
+        "This is the shop from the red graph above. Make it follow the dependency rule **without changing what it does**:",
+        "",
+        "- `Shop.Domain` uses nothing from Infrastructure and has no persistence attributes (remove `[Table]`).",
+        "- `Order.Ship()` takes no parameters and records the audit text in a new read-only property `public IReadOnlyList<string> Events` (add `\"order {Id} shipped\"`). Infrastructure can save it later.",
+        "- `Shop.Application` declares `public interface IOrderRepository { void Add(Order order); }` and `PlaceOrderHandler` takes that instead of `ShopDbContext`.",
+        "- `Shop.Infrastructure` gets `public sealed class InMemoryOrderRepository(ShopDbContext db) : IOrderRepository` that adds to `db.Orders`.",
+        "",
+        "Keep the block-scoped namespaces (one file holds every \"project\" here). Paste your result into the graph card above with **Edit the code** to see it turn grey."
+      ],
+      "starter": [
+        "using System.ComponentModel.DataAnnotations.Schema;",
+        "",
+        "namespace Shop.Domain",
+        "{",
+        "    using Shop.Infrastructure;",
+        "",
+        "    [Table(\"orders\")]",
+        "    public sealed class Order",
+        "    {",
+        "        public Guid Id { get; set; }",
+        "        public decimal Total { get; set; }",
+        "",
+        "        public void Ship(ShopDbContext db)",
+        "        {",
+        "            db.AuditLog.Add($\"order {Id} shipped\");",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "namespace Shop.Application",
+        "{",
+        "    using Shop.Domain;",
+        "    using Shop.Infrastructure;",
+        "",
+        "    public sealed class PlaceOrderHandler(ShopDbContext db)",
+        "    {",
+        "        public Guid Handle(decimal total)",
+        "        {",
+        "            var order = new Order { Id = Guid.NewGuid(), Total = total };",
+        "            db.Orders.Add(order);",
+        "            return order.Id;",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "namespace Shop.Infrastructure",
+        "{",
+        "    using Shop.Domain;",
+        "",
+        "    public sealed class ShopDbContext",
+        "    {",
+        "        public List<Order> Orders { get; } = [];",
+        "        public List<string> AuditLog { get; } = [];",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "namespace Shop.Domain",
+        "{",
+        "    public sealed class Order",
+        "    {",
+        "        readonly List<string> _events = [];",
+        "        public Guid Id { get; set; }",
+        "        public decimal Total { get; set; }",
+        "        public IReadOnlyList<string> Events => _events;",
+        "",
+        "        public void Ship() => _events.Add($\"order {Id} shipped\");",
+        "    }",
+        "}",
+        "",
+        "namespace Shop.Application",
+        "{",
+        "    using Shop.Domain;",
+        "",
+        "    public interface IOrderRepository",
+        "    {",
+        "        void Add(Order order);",
+        "    }",
+        "",
+        "    public sealed class PlaceOrderHandler(IOrderRepository orders)",
+        "    {",
+        "        public Guid Handle(decimal total)",
+        "        {",
+        "            var order = new Order { Id = Guid.NewGuid(), Total = total };",
+        "            orders.Add(order);",
+        "            return order.Id;",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "namespace Shop.Infrastructure",
+        "{",
+        "    using Shop.Application;",
+        "    using Shop.Domain;",
+        "",
+        "    public sealed class ShopDbContext",
+        "    {",
+        "        public List<Order> Orders { get; } = [];",
+        "        public List<string> AuditLog { get; } = [];",
+        "    }",
+        "",
+        "    public sealed class InMemoryOrderRepository(ShopDbContext db) : IOrderRepository",
+        "    {",
+        "        public void Add(Order order) => db.Orders.Add(order);",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var dojoDb = new Shop.Infrastructure.ShopDbContext();",
+        "var dojoHandler = new Shop.Application.PlaceOrderHandler(new Shop.Infrastructure.InMemoryOrderRepository(dojoDb));",
+        "var dojoId = dojoHandler.Handle(42.5m);",
+        "Dojo.Eq(\"Handle saves one order\", 1, dojoDb.Orders.Count);",
+        "Dojo.Eq(\"the saved order has the returned id\", dojoId, dojoDb.Orders[0].Id);",
+        "Dojo.Eq(\"the saved order has the total\", 42.5m, dojoDb.Orders[0].Total);",
+        "dojoDb.Orders[0].Ship();",
+        "Dojo.Eq(\"Ship() records the event\", $\"order {dojoId} shipped\", dojoDb.Orders[0].Events.SingleOrDefault());",
+        "static IEnumerable<Type> DojoUses(Type t)",
+        "{",
+        "    const System.Reflection.BindingFlags all = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;",
+        "    foreach (var a in t.CustomAttributes) yield return a.AttributeType;",
+        "    foreach (var f in t.GetFields(all)) yield return f.FieldType;",
+        "    foreach (var p in t.GetProperties(all)) yield return p.PropertyType;",
+        "    foreach (var m in t.GetMethods(all)) { yield return m.ReturnType; foreach (var p in m.GetParameters()) yield return p.ParameterType; }",
+        "    foreach (var c in t.GetConstructors(all)) foreach (var p in c.GetParameters()) yield return p.ParameterType;",
+        "}",
+        "var dojoTypes = typeof(Shop.Domain.Order).Assembly.GetTypes();",
+        "string DojoBad(string inner, params string[] forbidden) => string.Join(\", \", dojoTypes.Where(t => t.Namespace == inner)",
+        "    .SelectMany(t => DojoUses(t).Select(u => (t, u)))",
+        "    .Where(x => x.u.Namespace is { } ns && forbidden.Any(f => ns.StartsWith(f)))",
+        "    .Select(x => $\"{x.t.Name} uses {x.u.Name}\").Distinct());",
+        "var dojoDomainBad = DojoBad(\"Shop.Domain\", \"Shop.Infrastructure\", \"Shop.Application\", \"System.ComponentModel.DataAnnotations\");",
+        "Dojo.Check(\"Shop.Domain depends on nothing outer\", dojoDomainBad.Length == 0, dojoDomainBad);",
+        "var dojoAppBad = DojoBad(\"Shop.Application\", \"Shop.Infrastructure\");",
+        "Dojo.Check(\"Shop.Application does not use Shop.Infrastructure\", dojoAppBad.Length == 0, dojoAppBad);",
+        "Dojo.Check(\"IOrderRepository is an interface in Shop.Application\", dojoTypes.Any(t => t.FullName == \"Shop.Application.IOrderRepository\" && t.IsInterface), \"declare the port where the use case can see it\");",
+        "{{CODE}}"
+      ],
+      "hints": [
+        "Start in the domain: remove the attribute and the `using`, and change `Ship` to add to a private `List<string>` exposed as `Events`.",
+        "In Application, declare `IOrderRepository` and change the handler's constructor parameter to it.",
+        "Infrastructure implements the port: `public sealed class InMemoryOrderRepository(ShopDbContext db) : IOrderRepository`."
+      ],
+      "explain": "The behaviour is the same, but now the arrows only point inward. The audit text became something the domain *records* rather than *writes*: saving it is infrastructure's job, which is exactly where domain events come from (module 5)."
+    }
+  ]
+}

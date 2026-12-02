@@ -1,0 +1,239 @@
+{
+  "title": "Use cases, validation and results",
+  "summary": "What a command handler does and does not do, which layer checks what, and when to return a result instead of throwing.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The application layer coordinates",
+      "body": [
+        "The **application layer** holds one class per use case: *place order*, *cancel order*, *register member*. Each one is a **command handler** (it changes something) or a **query handler** (it reads something). A command handler has a short, boring shape:",
+        "",
+        "1. load the aggregate(s) it needs through a port (`IOrderRepository`)",
+        "2. call **one** domain method that holds the rule (`order.Cancel(reason, now)`)",
+        "3. save, as one unit of work",
+        "4. return what the caller needs (an id, a result)",
+        "",
+        "```csharp",
+        "public sealed record CancelOrder(OrderId Id, string Reason);",
+        "",
+        "public sealed class CancelOrderHandler(IOrderRepository orders, IUnitOfWork uow, TimeProvider clock)",
+        "{",
+        "    public async Task<Result> Handle(CancelOrder cmd, CancellationToken ct)",
+        "    {",
+        "        var order = await orders.FindAsync(cmd.Id, ct);",
+        "        if (order is null) return Result.NotFound($\"order {cmd.Id}\");",
+        "        var outcome = order.Cancel(cmd.Reason, clock.GetUtcNow());   // the rule lives here",
+        "        if (outcome.IsFailure) return outcome;",
+        "        await uow.SaveChangesAsync(ct);",
+        "        return Result.Ok();",
+        "    }",
+        "}",
+        "```",
+        "",
+        "If a handler grows `if` statements about the business (\"shipped orders cannot be cancelled unless...\"), that logic is leaking out of the domain. Move it into the aggregate."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A `ShipOrderHandler` contains `if (order.Lines.Sum(l => l.Weight) > 30 && order.Country != \"NL\") throw ...`. What would a senior say in review?",
+      "options": [
+        "That is a business rule: move it into `Order.Ship()` (or a domain service) so every use case gets it",
+        "Fine: handlers are where rules go",
+        "Move it to the endpoint so it runs earlier",
+        "Move it into the repository's `SaveChanges`"
+      ],
+      "answer": 0,
+      "explain": "Handlers that hold rules turn the domain into a data bag (an *anemic model*). The next use case that ships an order (a bulk shipment, an admin tool) will forget the rule. One rule, one place: the aggregate."
+    },
+    {
+      "type": "learn",
+      "title": "Validate at the right layer",
+      "body": [
+        "There are two different kinds of \"invalid\", and they belong in different places:",
+        "",
+        "| Kind | Example | Where | Failure looks like |",
+        "|---|---|---|---|",
+        "| **Input shape** | email missing, quantity is `\"abc\"`, page size 5000 | at the edge: endpoint, request validator (FluentValidation, `DataAnnotations` on the *request DTO*, .NET 10 minimal API validation) | `400` with field errors |",
+        "| **Business invariant** | cannot cancel a shipped order, credit limit exceeded, SKU already taken | in the domain (aggregate or domain service), sometimes needing data the handler loads | `409` / `422` with a reason |",
+        "",
+        "Edge validation is cheap and protects the system from garbage. It is **not** a replacement for domain checks: the domain must stay correct even when called from a queue consumer or a test that skipped the endpoint. So the domain validates its own invariants always, and the edge validates shape so users get friendly, field-level messages.",
+        "",
+        "> **Tip:** the classic mistake is validating a business rule *only* in a FluentValidation validator that queries the database (\"is this SKU unique?\"). It races with concurrent requests. Back it with a unique index, and treat the validator as a friendly early answer."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Where should each check live?",
+      "buckets": ["Edge (request validation)", "Domain (invariant)", "Database (constraint)"],
+      "items": [
+        ["`email` is present and looks like an email", 0],
+        ["`pageSize` is between 1 and 100", 0],
+        ["an order cannot be cancelled after shipping", 1],
+        ["a loan cannot push a member over 5 open loans", 1],
+        ["two members can never share an email, even under concurrent sign-ups", 2],
+        ["an order line always points at an existing order", 2]
+      ],
+      "explain": "Shape at the edge, rules in the domain, and the last line of defence (uniqueness, foreign keys) in the database, because only the database sees every concurrent writer."
+    },
+    {
+      "type": "learn",
+      "title": "Results or exceptions?",
+      "body": [
+        "Exceptions are for the **unexpected**: the database is down, a bug broke an assumption. An *expected* outcome of a use case (\"that order does not exist\", \"the credit limit is reached\") is not exceptional: it is part of the API. Returning it as a value makes it visible in the signature, cheap, and impossible to forget.",
+        "",
+        "```csharp",
+        "public enum ErrorKind { Validation, NotFound, Conflict }",
+        "public sealed record Error(ErrorKind Kind, string Message);",
+        "",
+        "public sealed record Result<T>",
+        "{",
+        "    public T? Value { get; }",
+        "    public Error? Error { get; }",
+        "    public bool IsSuccess => Error is null;",
+        "    Result(T? value, Error? error) { Value = value; Error = error; }",
+        "    public static Result<T> Ok(T value) => new(value, null);",
+        "    public static Result<T> Fail(ErrorKind kind, string message) => new(default, new Error(kind, message));",
+        "}",
+        "```",
+        "",
+        "The endpoint then maps kinds to HTTP once: `Validation` → 400, `NotFound` → 404, `Conflict` → 409 (as `ProblemDetails`). Libraries such as ErrorOr, FluentResults and OneOf do the same; a small type of your own is fine too.",
+        "",
+        "Trade-off, honestly: results add noise when every call can fail (`if (r.IsFailure) return r;` everywhere). Many teams use results at the application boundary and let the domain throw for programming errors (a negative quantity passed by buggy code)."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "What does this print?",
+      "code": [
+        "var results = new[] { Withdraw(100, 30), Withdraw(100, 130), Withdraw(100, -5) };",
+        "Console.WriteLine(string.Join(\" \", results.Select(r => r.Ok ? $\"ok:{r.Balance}\" : $\"fail:{r.Error}\")));",
+        "",
+        "static (bool Ok, int Balance, string? Error) Withdraw(int balance, int amount) =>",
+        "    amount <= 0 ? (false, balance, \"amount\")",
+        "    : amount > balance ? (false, balance, \"funds\")",
+        "    : (true, balance - amount, null);"
+      ],
+      "answer": "ok:70 fail:funds fail:amount",
+      "explain": "Each expected failure comes back as a value with a reason the caller can map: no try/catch, no stack trace built for a normal outcome."
+    },
+    {
+      "type": "match",
+      "prompt": "Match each outcome to how a well-designed use case reports it.",
+      "pairs": [
+        ["the order id does not exist", "`Result` with `NotFound` → 404"],
+        ["the order is already shipped", "`Result` with `Conflict` → 409"],
+        ["the database connection drops", "an exception, caught by the global handler → 500"],
+        ["a developer passes `null` for a required argument", "`ArgumentNullException` (a bug, fail fast)"]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "A handler that returns results",
+      "prompt": [
+        "Write `RegisterMemberHandler` for a library. The types it uses are given in the tests' code: `ErrorKind`, `Result<T>` (as on the card: `Ok`, `Fail`, `IsSuccess`, `Value`, `Error`), `Member`, and `IMemberRepository`:",
+        "",
+        "```csharp",
+        "public interface IMemberRepository",
+        "{",
+        "    bool EmailTaken(string email);",
+        "    void Add(Member member);",
+        "}",
+        "public sealed class Member(int id, string name, string email) { public int Id => id; public string Name => name; public string Email => email; }",
+        "```",
+        "",
+        "Write:",
+        "",
+        "```csharp",
+        "public sealed record RegisterMember(string Name, string Email);",
+        "public sealed class RegisterMemberHandler(IMemberRepository members, Func<int> nextId)",
+        "{",
+        "    public Result<int> Handle(RegisterMember cmd);",
+        "}",
+        "```",
+        "",
+        "- blank (null or whitespace) name: `Validation`, message `\"name is required\"`",
+        "- email without an `@`: `Validation`, message `\"email is invalid\"`",
+        "- emails are compared **trimmed and lower case**; if `EmailTaken` says yes: `Conflict`, message `\"email already registered\"`",
+        "- otherwise create `new Member(nextId(), name.Trim(), normalisedEmail)`, `Add` it, and return `Ok(id)`",
+        "- nothing is added when the command fails, and `nextId()` is only called on success"
+      ],
+      "starter": [
+        "public sealed record RegisterMember(string Name, string Email);",
+        "",
+        "public sealed class RegisterMemberHandler(IMemberRepository members, Func<int> nextId)",
+        "{",
+        "    public Result<int> Handle(RegisterMember cmd)",
+        "    {",
+        "        throw new NotImplementedException();",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "public sealed record RegisterMember(string Name, string Email);",
+        "",
+        "public sealed class RegisterMemberHandler(IMemberRepository members, Func<int> nextId)",
+        "{",
+        "    public Result<int> Handle(RegisterMember cmd)",
+        "    {",
+        "        if (string.IsNullOrWhiteSpace(cmd.Name)) return Result<int>.Fail(ErrorKind.Validation, \"name is required\");",
+        "        var email = (cmd.Email ?? \"\").Trim().ToLowerInvariant();",
+        "        if (!email.Contains('@')) return Result<int>.Fail(ErrorKind.Validation, \"email is invalid\");",
+        "        if (members.EmailTaken(email)) return Result<int>.Fail(ErrorKind.Conflict, \"email already registered\");",
+        "        var member = new Member(nextId(), cmd.Name.Trim(), email);",
+        "        members.Add(member);",
+        "        return Result<int>.Ok(member.Id);",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "var dojoRepo = new DojoMembers();",
+        "var dojoIds = 0;",
+        "var dojoH = new RegisterMemberHandler(dojoRepo, () => ++dojoIds + 100);",
+        "var dojoOk = dojoH.Handle(new RegisterMember(\"  Ana \", \" Ana@Example.com \"));",
+        "Dojo.Eq(\"a valid member is registered\", true, dojoOk.IsSuccess);",
+        "Dojo.Eq(\"...and gets the next id\", 101, dojoOk.Value);",
+        "Dojo.Eq(\"...stored with a trimmed name and a normalised email\", \"Ana|ana@example.com\", string.Join(\"|\", dojoRepo.Added.Select(m => m.Name + \"|\" + m.Email)));",
+        "var dojoDup = dojoH.Handle(new RegisterMember(\"Ana B\", \"ANA@example.com\"));",
+        "Dojo.Eq(\"a taken email is a conflict\", (ErrorKind?)ErrorKind.Conflict, dojoDup.Error?.Kind);",
+        "Dojo.Eq(\"...with a reason\", \"email already registered\", dojoDup.Error?.Message);",
+        "var dojoNoName = dojoH.Handle(new RegisterMember(\" \", \"ben@example.com\"));",
+        "Dojo.Eq(\"a blank name fails validation\", \"Validation: name is required\", $\"{dojoNoName.Error?.Kind}: {dojoNoName.Error?.Message}\");",
+        "var dojoBadEmail = dojoH.Handle(new RegisterMember(\"Ben\", \"ben.example.com\"));",
+        "Dojo.Eq(\"an email without @ fails validation\", \"Validation: email is invalid\", $\"{dojoBadEmail.Error?.Kind}: {dojoBadEmail.Error?.Message}\");",
+        "Dojo.Eq(\"failures add nothing\", 1, dojoRepo.Added.Count);",
+        "Dojo.Eq(\"failures use no ids\", 1, dojoIds);",
+        "Dojo.Check(\"Handle returns results, it does not throw\", typeof(RegisterMemberHandler).GetMethod(\"Handle\")!.ReturnType == typeof(Result<int>), \"return Result<int>\");",
+        "{{CODE}}",
+        "public enum ErrorKind { Validation, NotFound, Conflict }",
+        "public sealed record Error(ErrorKind Kind, string Message);",
+        "public sealed record Result<T>",
+        "{",
+        "    public T? Value { get; }",
+        "    public Error? Error { get; }",
+        "    public bool IsSuccess => Error is null;",
+        "    Result(T? value, Error? error) { Value = value; Error = error; }",
+        "    public static Result<T> Ok(T value) => new(value, null);",
+        "    public static Result<T> Fail(ErrorKind kind, string message) => new(default, new Error(kind, message));",
+        "}",
+        "public interface IMemberRepository { bool EmailTaken(string email); void Add(Member member); }",
+        "public sealed class Member(int id, string name, string email) { public int Id => id; public string Name => name; public string Email => email; }",
+        "sealed class DojoMembers : IMemberRepository",
+        "{",
+        "    public List<Member> Added { get; } = [];",
+        "    public bool EmailTaken(string email) => Added.Any(m => m.Email == email);",
+        "    public void Add(Member member) => Added.Add(member);",
+        "}"
+      ],
+      "forbid": [
+        { "pattern": "\\bthrow\\b", "message": "Expected failures are results, not exceptions" }
+      ],
+      "hints": [
+        "Check in order: name, email shape, then `members.EmailTaken(email)` with the normalised email.",
+        "Normalise once: `var email = cmd.Email.Trim().ToLowerInvariant();`",
+        "Only on success: `var member = new Member(nextId(), cmd.Name.Trim(), email); members.Add(member); return Result<int>.Ok(member.Id);`"
+      ],
+      "explain": "The signature now tells every caller the three ways this can go, and the endpoint maps them to 400, 409 and 201 in one place. The email check here is a friendly early answer; a unique index on the column still guards against two sign-ups at the same moment."
+    }
+  ]
+}
