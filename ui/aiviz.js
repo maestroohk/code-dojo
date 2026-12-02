@@ -133,7 +133,7 @@ function tokenStrip(usage, model, { ttl } = {}) {
     ['input', 'Input', u.input, p.input],
     ['write', 'Cache write', u.cacheWrite, p.input * (ttl === '1h' ? 2 : 1.25)],
     ['read', 'Cache read', u.cacheRead, p.cacheRead],
-    ['output', 'Output', u.output, p.output],
+    ['outp', 'Output', u.output, p.output],
   ];
   const total = costOf(usage, model, ttl);
   const prompt = u.input + u.cacheWrite + u.cacheRead;
@@ -206,7 +206,7 @@ function inspector(spec) {
   const total = calls.reduce((s, c) => { const r = readResponse(c.response); return s + (r.error ? 0 : costOf(r.usage, c.request?.model || r.model, c.ttl)); }, 0);
   const wrap = h(`div.aiviz.ai-inspector${spec.compact ? '.compact' : ''}`,
     spec.title && h('div.ai-title', spec.title),
-    h('div.ai-grid', h('div.ai-side', list, calls.length > 1 && h('div.ai-total', `${calls.length} calls · ${fmtUsd(total)}`)), pane),
+    calls.length > 1 ? h('div.ai-grid', h('div.ai-side', list, h('div.ai-total', `${calls.length} calls · ${fmtUsd(total)}`)), pane) : pane,
     h('div.muted.small.ai-foot', `Prices per million tokens as of ${PRICES_AS_OF}; cache writes at 1.25× input (5-minute TTL).`),
     spec.caption && h('p.ai-caption', spec.caption));
   show(Math.min(spec.select || 0, calls.length - 1));
@@ -266,7 +266,7 @@ function loopView(spec) {
       const on = ti <= upto;
       const seg = (cls, n) => n > 0 && h(`div.ai-seg.${cls}`, { style: { height: `${(100 * n / maxPrompt).toFixed(2)}%` }, title: `${cls}: ${n} tokens` });
       return h(`div.ai-bar${on ? '' : '.later'}`,
-        h('div.ai-bar-stack', seg('output', u.output), seg('input', u.input), seg('write', u.cacheWrite), seg('read', u.cacheRead)),
+        h('div.ai-bar-stack', seg('outp', u.output), seg('input', u.input), seg('write', u.cacheWrite), seg('read', u.cacheRead)),
         h('div.ai-bar-label', `#${k + 1}`),
         h('div.ai-bar-cost', on ? fmtUsd(totals[k].cost) : ''));
     }));
@@ -306,7 +306,7 @@ function loopView(spec) {
       counter, h('span.muted.small', ` ${priceOf(model).name}`)),
     h('div.ai-lanes-wrap', lanes),
     h('div.ai-chart-wrap', h('div.ai-chart-title', 'Tokens per request (stacked) and the running cost'), chart,
-      h('div.ai-legend', [['read', 'cache read'], ['write', 'cache write'], ['input', 'uncached input'], ['output', 'output']].map(([c, l]) => h('span', h(`i.ai-sw.${c}`), l)))),
+      h('div.ai-legend', [['read', 'cache read'], ['write', 'cache write'], ['input', 'uncached input'], ['outp', 'output']].map(([c, l]) => h('span', h(`i.ai-sw.${c}`), l)))),
     detail,
     spec.caption && h('p.ai-caption', spec.caption));
   wrap.addEventListener('keydown', e => {
@@ -342,7 +342,7 @@ function contextView(spec) {
     put(bar, segs.map(s => h(`div.ai-ctx-seg.${s.kind}${s.cached ? '.cached' : ''}`,
       { style: { flexGrow: String(s.tokens) }, title: `${s.label}: ${s.tokens.toLocaleString('en-US')} tokens` },
       s.tokens / all > 0.07 && h('span', s.label))),
-      maxTokens > 0 && h('div.ai-ctx-seg.output', { style: { flexGrow: String(maxTokens) }, title: `max_tokens: ${maxTokens}` }, maxTokens / all > 0.07 && h('span', 'answer')));
+      maxTokens > 0 && h('div.ai-ctx-seg.outp', { style: { flexGrow: String(maxTokens) }, title: `max_tokens: ${maxTokens}` }, maxTokens / all > 0.07 && h('span', 'answer')));
     const pct = Math.min(100, 100 * all / windowSize);
     put(win, h(`div.ai-ctx-fill${pct > 90 ? '.over' : ''}`, { style: { width: `${Math.max(pct, 0.4)}%` } }),
       h('span.ai-ctx-winlabel', `${fmtTok(all)} of ${fmtTok(windowSize)} (${pct < 1 ? pct.toFixed(2) : Math.round(pct)}%)`));
@@ -350,7 +350,7 @@ function contextView(spec) {
     const cached = segs.filter(s => s.cached).reduce((s, x) => s + x.tokens, 0);
     const cost = (cached * p.cacheRead + (used - cached) * p.input) / 1e6;
     const uncachedCost = used * p.input / 1e6;
-    put(table, segs.concat(maxTokens ? [{ label: KIND_LABEL.output, kind: 'output', tokens: maxTokens, reserved: true }] : []).map(s =>
+    put(table, segs.concat(maxTokens ? [{ label: KIND_LABEL.output, kind: 'outp', tokens: maxTokens, reserved: true }] : []).map(s =>
       h('div.ai-ctx-row', h(`i.ai-sw.${s.kind}`), h('span', s.label || KIND_LABEL[s.kind]), h('span.num', s.tokens.toLocaleString('en-US')),
         h('span.muted', s.reserved ? 'reserved, billed only if used' : s.cached ? 'cached prefix' : ''))));
     put(sum,
