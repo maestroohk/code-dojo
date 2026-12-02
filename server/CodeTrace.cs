@@ -100,7 +100,7 @@ public static class CodeTrace
                                 "Stack`1" => "stack", "Queue`1" => "queue", "LinkedList`1" => "deque",
                                 "HashSet`1" or "SortedSet`1" => "set", "Dictionary`2" or "SortedDictionary`2" => "map", _ => null,
                             };
-                            text = Dojo.Show(v);
+                            text = Dojo.Show(v) is { Length: > 160 } long_ ? long_[..157] + "..." : Dojo.Show(v);   // the boxes carry the items
                         }
                         else if (v is not string && v is System.Collections.IEnumerable)
                             text = "(a query: it has not run)";
@@ -159,10 +159,16 @@ public static class CodeTrace
         {
             var run = await runner.Run(program, req.Stdin);
             var steps = new JsonArray();
-            var truncated = false;
+            // The run's output is capped: when the steps (with their arrays and tables) outgrow it, the last line is cut
+            // off. Keep the steps that arrived whole and report it as a truncated trace.
+            var truncated = run.Truncated;
             foreach (var line in run.Stdout.Replace("\r\n", "\n").Split('\n'))
             {
-                if (line.StartsWith("\u0002T|")) steps.Add(JsonNode.Parse(line[3..]));
+                if (line.StartsWith("\u0002T|"))
+                {
+                    try { steps.Add(JsonNode.Parse(line[3..])); }
+                    catch (System.Text.Json.JsonException) { truncated = true; break; }
+                }
                 else if (line.StartsWith("\u0002STOP")) truncated = true;
             }
             var output = string.Concat(steps.Select(s => (string?)s?["o"] ?? ""));
