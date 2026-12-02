@@ -67,7 +67,7 @@ function wireView(spec) {
     spec.caption && h('p.small.muted.rv-caption', spec.caption),
     h('div.rv-inputs',
       h('label.rv-field', h('span.rv-label', 'Message (JSON, as protobuf maps it)'), jsonIn),
-      h('details.rv-schema', { open: !!spec.openProto }, h('summary.rv-label', 'Schema (.proto): edit it and watch the bytes change'), protoIn)),
+      h('details.rv-schema', { open: spec.openProto !== false }, h('summary.rv-label', 'Schema (.proto): edit it and watch the bytes change'), protoIn)),
     status, out);
   encode();
   return root;
@@ -102,7 +102,7 @@ function wireResult(r, spec) {
       h('div.rv-sub', `The same ${r.size} bytes, read by ${r.readAs.label || r.readAs.type}`),
       unknown.length
         ? h('p.small', h('span.warn', `${unknown.length} field${unknown.length > 1 ? 's' : ''} this version does not know (${unknown.map(u => '#' + u.field).join(', ')}). `),
-          'The parser skips them by their wire type and keeps their bytes as unknown fields: re-serializing the message writes them back unchanged.')
+          unknown.length > 1 ? 'The parser skips them by their wire type and keeps their bytes as unknown fields: re-serializing the message writes them back unchanged.' : 'The parser skips it by its wire type and keeps its bytes as an unknown field: re-serializing the message writes it back unchanged.')
         : h('p.small.good', 'Every field number is known to this version: it reads the message without loss.'),
       strip2.el, d2,
       h('div.rv-cols', h('div', segTree(r.readAs.segments, strip2, d2)), h('div', schemaTable(r.readAs.schema, r.readAs.segments)))));
@@ -152,7 +152,7 @@ function showDetail(detail, sg, bytes, at) {
 
 function segTree(segs, strip, detail) {
   const rows = segs.filter(x => x.role !== 'tag').map(x => {
-    const tag = segs.find(t => t.role === 'tag' && t.end === x.start) || segs.find(t => t.role === 'tag' && t.path === x.path && t.end <= x.start);
+    const tag = x.path.endsWith(']') ? null : segs.filter(t => t.role === 'tag' && t.path === x.path && t.end <= x.start).sort((a, b) => b.end - a.end)[0];
     const label = x.role === 'len' ? null : x;
     return label && h('div.rv-row' + (x.unknown ? '.unk' : ''), {
       style: { '--h': hue(x.depth === 0 ? x.field : +(x.path.split('.')[1] && segs.find(t => t.depth === 0 && x.start >= t.start && x.start < t.end)?.field || x.field)), paddingLeft: `${8 + x.depth * 16}px` },
@@ -170,7 +170,7 @@ function segTree(segs, strip, detail) {
 function schemaTable(schema, segs) {
   const present = new Set(segs.filter(x => x.depth === 0 && x.role === 'tag').map(x => x.field));
   return h('table.rv-table', h('tbody', (schema || []).map(f => h('tr' + (present.has(f.number) ? '' : '.absent'),
-    h('td.mono', `${f.number}`), h('td.mono', f.name), h('td.mono.muted', [f.label, f.type].filter(Boolean).join(' ')),
+    h('td.mono', `${f.number}`), h('td.mono.rv-nowrap', f.name), h('td.mono.muted', [f.label, f.type].filter(Boolean).join(' ')),
     h('td.small', present.has(f.number) ? '' : h('span.muted', 'not on the wire'))))));
 }
 
@@ -219,7 +219,7 @@ function timelineView(spec) {
 function sequence(r) {
   const ev = r.events || [];
   const tEnd = Math.max(r.clientEndMs || 0, r.serverEndMs || 0, ...ev.map(e => e.t), r.deadlineMs || 0, r.cancelAfterMs || 0, 1);
-  const W = 720, top = 34, rowH = 22, cx = 150, sx = W - 150;
+  const W = 880, top = 34, rowH = 22, cx = 255, sx = W - 255;
   // Time runs down the page, but every event also gets its own row so nothing overlaps: y = max(time scale, previous + row).
   const scale = Math.max(0.35, Math.min(2.2, (ev.length * rowH * 1.25) / tEnd));
   const ys = [];
