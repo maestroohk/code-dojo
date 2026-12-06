@@ -233,7 +233,8 @@ public static class Pacing
     static readonly string[] ColdOfKeys = ["tests", "template", "require", "forbid", "setup", "check", "stateQuery", "framework", "stdin", "solution", "uses",
         "checks", "image", "network",   // terminal steps
         "xunit", "pytest",              // xUnit and pytest steps: the target, the planted bugs and the hidden tests
-        "interleavings"];               // code steps graded under every interleaving (Interleave.cs)
+        "interleavings",                // code steps graded under every interleaving (Interleave.cs)
+        "proto"];                       // gRPC steps: the .proto protoc compiles for them (CSharpRunner.Rpc.cs)
 
     /// <summary>
     /// "coldOf": "track/module/lesson#N" (N is the 1-based step number): copy the grading of that step onto this one.

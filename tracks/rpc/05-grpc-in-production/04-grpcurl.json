@@ -1,0 +1,137 @@
+{
+  "title": "grpcurl: reproduce any call",
+  "summary": "The senior's first move with a misbehaving gRPC service: call it by hand. Discover services with reflection, send metadata, read rich errors, see default values, work from the .proto when reflection is off, and reproduce a DEADLINE_EXCEEDED.",
+  "minutes": 22,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: grpcurl",
+      "body": "grpcurl (FullStory, MIT) is curl for gRPC: JSON in, JSON out, protobuf and HTTP/2 in between. These are the flags that come up every week.",
+      "toolkit": [
+        { "cmd": "grpcurl -plaintext localhost:5000 list",
+          "what": "List the services a server exposes through reflection (`list SERVICE` lists its methods).",
+          "flags": [["-plaintext", "no TLS: local and in-cluster development"], ["-insecure", "TLS, but do not verify the certificate"], ["list", "services, or methods of one service"]],
+          "example": "grpcurl -plaintext localhost:5000 list shop.catalog.v1.CatalogService",
+          "when": "you meet a service for the first time" },
+        { "cmd": "grpcurl -plaintext localhost:5000 describe shop.catalog.v1.Product",
+          "what": "Print the .proto definition of a service, method or message, as the server knows it.",
+          "flags": [["describe", "a fully qualified name; without one, everything"], ["-msg-template", "with describe: print a JSON template of a request message"]],
+          "example": "grpcurl -plaintext -msg-template localhost:5000 describe shop.catalog.v1.GetProductRequest",
+          "when": "writing the -d body for a method you have not called before" },
+        { "cmd": "grpcurl -plaintext -H 'authorization: Bearer $TOKEN' -d '{\"sku\": \"KB-101\"}' localhost:5000 shop.catalog.v1.CatalogService/GetProduct",
+          "what": "Call a method with a JSON request and request metadata.",
+          "flags": [["-d", "the request; `-d @` reads one or more messages from stdin (client streaming)"], ["-H", "a metadata header; repeatable"], ["-emit-defaults", "print fields that hold their default value (0, \"\", false)"], ["-v", "verbose: also print response headers and trailers"]],
+          "example": "grpcurl -plaintext -v -emit-defaults -H 'x-request-id: r-1' -d '{\"sku\": \"MS-202\"}' localhost:5000 shop.catalog.v1.CatalogService/GetProduct",
+          "when": "reproducing a bug report exactly" },
+        { "cmd": "grpcurl -plaintext -import-path ./protos -proto shop/catalog/v1/catalog.proto -max-time 2 -d '{}' localhost:5000 shop.catalog.v1.CatalogService/ListProducts",
+          "what": "Call a server that has reflection off, using the .proto files instead; with a deadline.",
+          "flags": [["-import-path", "a root for imports (repeatable)"], ["-proto", "a .proto file, relative to an import path"], ["-protoset", "a compiled descriptor set instead (`buf build -o set.binpb`)"], ["-max-time", "the deadline in seconds (sent as grpc-timeout)"]],
+          "example": "grpcurl -plaintext -protoset set.binpb -max-time 0.5 -d '{\"query\": \"keyboard\"}' localhost:5000 shop.catalog.v1.CatalogService/SearchProducts",
+          "when": "production-like environments where reflection is disabled" }
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each grpcurl flag to what it does.",
+      "pairs": [
+        ["`-plaintext`", "connect without TLS"],
+        ["`-emit-defaults`", "show fields that hold 0, \"\" or false"],
+        ["`-max-time 0.5`", "a 500 ms deadline for the call"],
+        ["`-H 'k: v'`", "send request metadata"],
+        ["`-proto` with `-import-path`", "use .proto files when reflection is off"]
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "`grpcurl ... GetProduct` for MS-202 prints `{ \"sku\": \"MS-202\", \"name\": \"Wireless mouse\", \"price_cents\": \"2900\" }`, no `stock`. A colleague says stock is broken. Is it?",
+      "options": [
+        "Probably not: stock is 0, and proto3 does not send default values, so the JSON omits it. Run again with `-emit-defaults` to see `\"stock\": 0`",
+        "Yes: a missing field means the server did not set it",
+        "Yes: grpcurl always prints every field",
+        "No: grpcurl hides int32 fields"
+      ],
+      "answer": 0,
+      "explain": "Out of stock is exactly the case that hides. The same thing happens in logs that print messages as JSON: zero values simply vanish."
+    },
+    {
+      "type": "terminal",
+      "image": "rpc",
+      "title": "Explore the catalog service",
+      "prompt": [
+        "The catalog service is running on `127.0.0.1:50051` (no TLS, reflection on). `~/README.txt` says what every call",
+        "needs. Use **grpcurl**:",
+        "",
+        "1. Save the list of services into `~/answers/services.txt`.",
+        "2. Call `GetProduct` for `KB-101` and save its JSON output into `~/answers/kb-101.json`.",
+        "3. Call `GetProduct` with an empty SKU. The error carries a `google.rpc.BadRequest` detail: write the name of the",
+        "   field it complains about into `~/answers/field.txt`.",
+        "4. Stream `ListProducts` **with default values shown**, into `~/answers/products.json`."
+      ],
+      "setup": ["bash \"$DOJO_FILES/grpcd.sh\" explore"],
+      "checks": [
+        { "name": "services.txt lists the catalog service", "cmd": "grep -x 'shop.catalog.v1.CatalogService' ~/answers/services.txt",
+          "fail": "`grpcurl -plaintext 127.0.0.1:50051 list > ~/answers/services.txt`" },
+        { "name": "kb-101.json is the product", "cmd": "jq -r .name ~/answers/kb-101.json", "expectOutput": "Mechanical keyboard",
+          "fail": "Without the authorization header the call fails with UNAUTHENTICATED (see ~/README.txt)." },
+        { "name": "the invalid field is sku", "cmd": "tr -d ' \\n' < ~/answers/field.txt", "expectOutput": "sku",
+          "fail": "Call GetProduct with `-d '{\"sku\": \"\"}'` and read the `field_violations` in the error details." },
+        { "name": "products.json has all five products, stock included", "cmd": "jq -s 'length, (map(select(.stock == 0)) | length)' ~/answers/products.json | tr '\\n' ' '",
+          "expectOutput": "5 1", "fail": "Use `-emit-defaults`, or the out-of-stock product has no `stock` field at all." }
+      ],
+      "hints": [
+        "Every call except `list` needs `-H 'authorization: Bearer dojo-dev-token'`.",
+        "`grpcurl -plaintext -H 'authorization: Bearer dojo-dev-token' -d '{\"sku\": \"KB-101\"}' 127.0.0.1:50051 shop.catalog.v1.CatalogService/GetProduct > ~/answers/kb-101.json`",
+        "`grpcurl -plaintext -emit-defaults -H 'authorization: Bearer dojo-dev-token' 127.0.0.1:50051 shop.catalog.v1.CatalogService/ListProducts > ~/answers/products.json`"
+      ],
+      "solution": [
+        "cat ~/README.txt",
+        "grpcurl -plaintext 127.0.0.1:50051 list > ~/answers/services.txt",
+        "grpcurl -plaintext -H 'authorization: Bearer dojo-dev-token' -d '{\"sku\": \"KB-101\"}' 127.0.0.1:50051 shop.catalog.v1.CatalogService/GetProduct > ~/answers/kb-101.json",
+        "grpcurl -plaintext -H 'authorization: Bearer dojo-dev-token' -d '{\"sku\": \"\"}' 127.0.0.1:50051 shop.catalog.v1.CatalogService/GetProduct",
+        "echo sku > ~/answers/field.txt",
+        "grpcurl -plaintext -emit-defaults -H 'authorization: Bearer dojo-dev-token' 127.0.0.1:50051 shop.catalog.v1.CatalogService/ListProducts > ~/answers/products.json"
+      ],
+      "explain": "Reflection, metadata, rich error details and default values: everything an app sees, without writing a line of client code. When a bug report says \"the API returns nothing for stock\", this is how you prove in a minute whether it is the API or the client."
+    },
+    {
+      "type": "terminal",
+      "image": "rpc",
+      "title": "Reproduce a DEADLINE_EXCEEDED",
+      "prompt": [
+        "Users report that search \"times out\". The frontend calls `SearchProducts` with a **500 ms** deadline. The",
+        "service runs on `127.0.0.1:50051`, but here **reflection is off**: the contract is in",
+        "`~/contracts/shop/catalog/v1/catalog.proto`.",
+        "",
+        "1. Reproduce the failure: call `SearchProducts` with `{\"query\": \"keyboard\"}` and a 0.5 s deadline. Save what",
+        "   grpcurl prints (stdout **and** stderr) into `~/answers/deadline.txt`.",
+        "2. Call it again with a deadline long enough to succeed and save the reply into `~/answers/search.json`.",
+        "3. The server logs every call to `/var/log/dojo-grpcd.log`, with the deadline it received. How many milliseconds",
+        "   does a search take? Write the number into `~/answers/search-ms.txt`."
+      ],
+      "setup": ["bash \"$DOJO_FILES/grpcd.sh\" slow"],
+      "checks": [
+        { "name": "deadline.txt shows DeadlineExceeded", "cmd": "cat ~/answers/deadline.txt", "expectContains": "DeadlineExceeded",
+          "fail": "`grpcurl ... -max-time 0.5 ... > ~/answers/deadline.txt 2>&1` (errors go to stderr)." },
+        { "name": "search.json has the keyboard", "cmd": "jq -r '.products[0].sku' ~/answers/search.json", "expectOutput": "KB-101",
+          "fail": "Use a larger -max-time (the search needs more than a second), with `-import-path ~/contracts -proto shop/catalog/v1/catalog.proto`." },
+        { "name": "the server saw your 0.5 s deadline", "cmd": "grep -E 'SearchProducts deadline=0\\.[0-9]+s' /var/log/dojo-grpcd.log", "quiet": true,
+          "fail": "The log has no SearchProducts call with a sub-second deadline: did the first call use -max-time 0.5?" },
+        { "name": "a search takes 1500 ms", "cmd": "tr -d ' \\nms' < ~/answers/search-ms.txt", "expectOutput": "1500",
+          "fail": "`grep SearchProducts /var/log/dojo-grpcd.log` shows how long a successful search took." }
+      ],
+      "hints": [
+        "Without reflection: `grpcurl -plaintext -import-path ~/contracts -proto shop/catalog/v1/catalog.proto ...`.",
+        "`-max-time 0.5` sets the deadline; `> ~/answers/deadline.txt 2>&1` keeps the error message too.",
+        "`grep SearchProducts /var/log/dojo-grpcd.log` shows `deadline=0.497s` for your call and `OK (1 found after 1500 ms)` for the slow one."
+      ],
+      "solution": [
+        "grpcurl -plaintext -import-path ~/contracts -proto shop/catalog/v1/catalog.proto -max-time 0.5 -d '{\"query\": \"keyboard\"}' 127.0.0.1:50051 shop.catalog.v1.CatalogService/SearchProducts > ~/answers/deadline.txt 2>&1",
+        "grpcurl -plaintext -import-path ~/contracts -proto shop/catalog/v1/catalog.proto -max-time 3 -d '{\"query\": \"keyboard\"}' 127.0.0.1:50051 shop.catalog.v1.CatalogService/SearchProducts > ~/answers/search.json",
+        "grep SearchProducts /var/log/dojo-grpcd.log",
+        "echo 1500 > ~/answers/search-ms.txt"
+      ],
+      "explain": "The log line `SearchProducts -> stopped: the caller's deadline passed` is what you want to see: the server noticed the deadline and stopped. The fix is not \"raise the frontend's deadline to 2 s\" without thought: it is making search fast enough (an index, a cache) or giving the user partial results by streaming them."
+    }
+  ]
+}

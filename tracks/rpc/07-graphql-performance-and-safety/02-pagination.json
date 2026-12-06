@@ -1,0 +1,198 @@
+{
+  "title": "Pagination with Relay connections",
+  "summary": "Why lists need a page size limit, offset against cursor pagination, the Relay connection shape (edges, nodes, pageInfo, cursors) that clients and tools expect, and [UsePaging] in Hot Chocolate with a maximum page size.",
+  "minutes": 18,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Every list is a page",
+      "body": [
+        "`books: [Book!]!` returns *all* books. With 40 rows in development that is fine; with 4 million in production one",
+        "query reads them all. Lists that can grow are paginated, and the GraphQL world has a standard shape for it, the",
+        "**Relay connection**:",
+        "",
+        "```graphql",
+        "type Query { books(first: Int, after: String, last: Int, before: String): BooksConnection }",
+        "type BooksConnection {",
+        "  edges: [BooksEdge!]        # each node with its cursor",
+        "  nodes: [Book!]             # shortcut when you do not need cursors per item",
+        "  pageInfo: PageInfo!        # hasNextPage, hasPreviousPage, startCursor, endCursor",
+        "  totalCount: Int!           # optional: costs a COUNT(*)",
+        "}",
+        "```",
+        "",
+        "```graphql",
+        "query { books(first: 20, after: \"MTk=\") { nodes { title } pageInfo { hasNextPage endCursor } } }",
+        "```",
+        "",
+        "A **cursor** is an opaque string the server can turn back into a position. Cursor (keyset) pagination stays",
+        "correct while rows are inserted, and with a key it can use an index (`WHERE id > @last ORDER BY id`); offset",
+        "pagination (`skip: 40, take: 20`) shows duplicates or skips rows when data changes between pages, and gets slower",
+        "the deeper you go."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A feed uses `skip`/`take`. While a user reads page 1, five new posts arrive at the top. What does page 2 show?",
+      "options": [
+        "Five posts from page 1 again: every row moved down by five",
+        "Exactly the next posts",
+        "An error",
+        "Only the new posts"
+      ],
+      "answer": 0,
+      "explain": "Offsets count rows, and the rows moved. A cursor names a position (\"after post 1041\"), so new rows at the top do not disturb page 2."
+    },
+    {
+      "type": "learn",
+      "title": "[UsePaging] in Hot Chocolate",
+      "body": [
+        "```csharp fragment",
+        "public class Query",
+        "{",
+        "    [UsePaging(MaxPageSize = 50, IncludeTotalCount = true)]",
+        "    public IQueryable<Book> GetBooks(LibraryDb db) => db.Books.OrderBy(b => b.Id);   // always a stable order",
+        "}",
+        "```",
+        "",
+        "Hot Chocolate builds the connection type, the `first/after/last/before` arguments and the cursors. With an",
+        "`IQueryable` from EF Core the page becomes SQL (`OFFSET/FETCH` by default; `HotChocolate.Data` adds keyset paging).",
+        "`MaxPageSize` is your guard: a request for `first: 10000` is refused with an error instead of reading 10,000 rows.",
+        "`DefaultPageSize` applies when the client sends neither `first` nor `last`. Global defaults:",
+        "`.ModifyPagingOptions(o => { o.MaxPageSize = 50; o.IncludeTotalCount = true; })`."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each part of a connection to what the client uses it for.",
+      "pairs": [
+        [
+          "`pageInfo.endCursor`",
+          "the `after` argument of the next page"
+        ],
+        [
+          "`pageInfo.hasNextPage`",
+          "whether to show \"Load more\""
+        ],
+        [
+          "`edges.cursor`",
+          "resuming from one particular item"
+        ],
+        [
+          "`nodes`",
+          "the items, when per-item cursors are not needed"
+        ],
+        [
+          "`totalCount`",
+          "\"1,204 results\" (an extra COUNT query)"
+        ]
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Ask for the next page of 20 after the cursor you got, and whether there is another.",
+      "code": [
+        "query Next($cursor: String) {",
+        "  books(__1__: 20, __2__: $cursor) {",
+        "    nodes { title }",
+        "    __3__ { hasNextPage __4__ }",
+        "  }",
+        "}"
+      ],
+      "blanks": [
+        "first",
+        "after",
+        "pageInfo",
+        "endCursor"
+      ],
+      "bank": [
+        "take",
+        "skip",
+        "before",
+        "startCursor",
+        "edges"
+      ],
+      "explain": "`first`/`after` page forwards, `last`/`before` backwards. The next request's `after` is this response's `endCursor`."
+    },
+    {
+      "type": "code",
+      "framework": "web+graphql",
+      "title": "Page through the catalogue",
+      "prompt": [
+        "Turn `books` into a Relay connection:",
+        "",
+        "- `[UsePaging]` on `GetBooks`, with **`MaxPageSize = 10`** and **`IncludeTotalCount = true`**;",
+        "- books in a stable order: by `Id`.",
+        "",
+        "The tests read page 1 with `first: 4`, follow `endCursor` to page 2, read the last page, and check that a request",
+        "for `first: 100` is refused."
+      ],
+      "starter": [
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>();",
+        "var app = builder.Build();",
+        "app.MapGraphQL();",
+        "app.Run();",
+        "",
+        "public class Query",
+        "{",
+        "    public IEnumerable<Book> GetBooks() => Catalog.Books;",
+        "}",
+        "",
+        "public record Book(int Id, string Title);",
+        "",
+        "public static class Catalog",
+        "{",
+        "    public static readonly List<Book> Books = Enumerable.Range(1, 23).Select(i => new Book(i, $\"Book {i:00}\")).Reverse().ToList();",
+        "}"
+      ],
+      "solution": [
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>();",
+        "var app = builder.Build();",
+        "app.MapGraphQL();",
+        "app.Run();",
+        "",
+        "public class Query",
+        "{",
+        "    [UsePaging(MaxPageSize = 10, IncludeTotalCount = true)]",
+        "    public IEnumerable<Book> GetBooks() => Catalog.Books.OrderBy(b => b.Id);",
+        "}",
+        "",
+        "public record Book(int Id, string Title);",
+        "",
+        "public static class Catalog",
+        "{",
+        "    public static readonly List<Book> Books = Enumerable.Range(1, 23).Select(i => new Book(i, $\"Book {i:00}\")).Reverse().ToList();",
+        "}"
+      ],
+      "hints": [
+        "`[UsePaging(MaxPageSize = 10, IncludeTotalCount = true)]` above the method.",
+        "The list is stored newest first: return `Catalog.Books.OrderBy(b => b.Id)`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    const string Page = \"query($after: String) { books(first: 4, after: $after) { nodes { id title } pageInfo { hasNextPage endCursor } totalCount } }\";",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        var p1 = await DojoGraphQL.Post(http, Page, new { after = (string?)null });",
+        "        Dojo.Check(\"no errors\", DojoGraphQL.Errors(p1).Count == 0, string.Join(\"; \", DojoGraphQL.Errors(p1)));",
+        "        Dojo.Eq(\"page 1 has 4 books\", 4, DojoGraphQL.Count(p1, \"data.books.nodes\"));",
+        "        Dojo.Eq(\"...starting at Book 01 (ordered by id)\", \"Book 01\", DojoGraphQL.At(p1, \"data.books.nodes.0.title\"));",
+        "        Dojo.Eq(\"totalCount\", \"23\", DojoGraphQL.At(p1, \"data.books.totalCount\"));",
+        "        Dojo.Eq(\"hasNextPage\", \"true\", DojoGraphQL.At(p1, \"data.books.pageInfo.hasNextPage\"));",
+        "        var p2 = await DojoGraphQL.Post(http, Page, new { after = DojoGraphQL.At(p1, \"data.books.pageInfo.endCursor\") });",
+        "        Dojo.Eq(\"page 2 (after the end cursor) starts at Book 05\", \"Book 05\", DojoGraphQL.At(p2, \"data.books.nodes.0.title\"));",
+        "        var last = await DojoGraphQL.Post(http, \"{ books(last: 3) { nodes { title } pageInfo { hasNextPage } } }\");",
+        "        Dojo.Eq(\"last: 3 ends at Book 23\", \"Book 23\", DojoGraphQL.At(last, \"data.books.nodes.2.title\"));",
+        "        var big = await DojoGraphQL.Post(http, \"{ books(first: 100) { nodes { title } } }\");",
+        "        Dojo.Check(\"first: 100 is refused (max page size 10)\", DojoGraphQL.Errors(big).Count > 0, big.ToString());",
+        "    }",
+        "}"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,328 @@
+{
+  "title": "Securing a graph: depth, cost, persisted operations, auth",
+  "summary": "A public GraphQL endpoint runs queries written by strangers. Limit how deep and how expensive they may be, accept only known operations from your own apps, authorize per field, and know how federation splits a graph across teams.",
+  "minutes": 24,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The client writes the query: plan for hostile ones",
+      "body": [
+        "With REST you decide what each endpoint costs. With GraphQL the **client** decides, and a cycle in the schema",
+        "(`author → books → author → books ...`) lets anyone write a query that fans out exponentially:",
+        "",
+        "```graphql",
+        "{ books(first: 50) { nodes { author { books(first: 50) { nodes { author { books(first: 50) { nodes { title } } } } } } } } }",
+        "```",
+        "",
+        "That is 50 × 50 × 50 = 125,000 books for one small POST. The defences, from cheapest to strongest:",
+        "",
+        "1. **Depth limit**: reject queries nested deeper than N levels (`AddMaxExecutionDepthRule(8)`).",
+        "2. **Cost analysis**: give every field a cost, multiply by list sizes (`first`), and reject before executing.",
+        "   Hot Chocolate 14+ does this by default, following IBM's GraphQL cost directive spec, and reports the cost of a",
+        "   query when asked (`GraphQL-Cost: report` header). Tune with `.ModifyCostOptions(o => { o.MaxFieldCost = 1000; })`",
+        "   and `[Cost(...)]`, `[ListSize(...)]` on expensive fields.",
+        "3. **Paging limits** (`MaxPageSize`), so no single list is unbounded.",
+        "4. **Timeouts**: an execution timeout (`ModifyRequestOptions(o => o.ExecutionTimeout = ...)`).",
+        "5. **Persisted (trusted) operations**: production accepts only the operations your own apps were built with."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Why is a depth limit alone not enough?",
+      "options": [
+        "A shallow query can still be huge: `{ a: books(first: 50) {...} b: books(first: 50) {...} ... }` with 100 aliases is depth 2. Cost analysis counts breadth and list sizes too",
+        "Depth limits slow every query down",
+        "Depth is always 1 in GraphQL",
+        "Clients can turn the limit off"
+      ],
+      "answer": 0,
+      "explain": "Attackers use aliases and wide selections as easily as nesting. Cost analysis looks at the whole query."
+    },
+    {
+      "type": "learn",
+      "title": "Persisted operations and authorization",
+      "body": [
+        "**Persisted (trusted) operations.** At build time, your app's GraphQL operations are extracted (Strawberry Shake,",
+        "Relay compiler, GraphQL Code Generator) and registered with the server by hash. In production the app sends",
+        "`{ \"id\": \"a1b2c3...\", \"variables\": {...} }` instead of the query text, and the server refuses anything it does not",
+        "know. Arbitrary queries become impossible, payloads shrink, and a `GET /graphql?id=...` is cacheable by a CDN.",
+        "In Hot Chocolate: an operation document storage (`AddFileSystemOperationDocumentStorage(\"./operations\")`, Redis,",
+        "or the Nitro registry) plus the request option that allows only persisted operations.",
+        "",
+        "**Authorization per field.** One endpoint serves every caller, so authorization is per type or field, not per URL:",
+        "",
+        "```csharp fragment",
+        "builder.Services.AddGraphQLServer().AddAuthorization()    // package HotChocolate.AspNetCore.Authorization",
+        "    .AddQueryType<Query>();",
+        "",
+        "public record Customer(int Id, string Name)",
+        "{",
+        "    [Authorize(Policy = \"Support\")]                        // only support staff see e-mail addresses",
+        "    public string GetEmail([Service] CustomerDb db) => db.EmailOf(Id);",
+        "}",
+        "```",
+        "",
+        "An unauthorized field becomes `null` with an `AUTH_NOT_AUTHORIZED` error, while the rest of the response is served.",
+        "And check **object-level** access in resolvers and DataLoaders too (\"may this user see order 1042?\"): field",
+        "policies do not know which object they are on.",
+        "",
+        "**Introspection** is off outside Development by default in Hot Chocolate 16 (module 6)."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which defence stops each attack?",
+      "buckets": [
+        "Depth or cost limit",
+        "Persisted operations",
+        "Field authorization"
+      ],
+      "items": [
+        [
+          "A query nesting author → books → author eight levels deep",
+          0
+        ],
+        [
+          "A script sending a brand new, never-seen query from a stolen app token",
+          1
+        ],
+        [
+          "A logged-in customer selecting `email` on other customers",
+          2
+        ],
+        [
+          "200 aliases of `books(first: 50)` in one query",
+          0
+        ],
+        [
+          "Scraping the whole catalogue with crafted queries against the public app's endpoint",
+          1
+        ],
+        [
+          "A partner account reading `costPrice`, which only buyers may see",
+          2
+        ]
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "One graph, many teams: federation",
+      "body": [
+        "In a large company one team cannot own the whole graph. **Federation** lets each team run its own GraphQL service",
+        "(a *subgraph*: catalogue, reviews, orders) and a **gateway** composes them into one graph for clients. A type can",
+        "be extended across subgraphs: the catalogue owns `Book { isbn title }`, the reviews service adds `Book.reviews`",
+        "and resolves it by the book's key.",
+        "",
+        "- **Apollo Federation** (v2) is the most common spec; gateways: Apollo Router, Hot Chocolate Fusion, Cosmo, Hive.",
+        "- **Hot Chocolate Fusion** is ChilliCream's gateway (composite schemas, now an open GraphQL Foundation spec draft).",
+        "- Schema changes are checked against a **schema registry** in CI (composition errors and breaking changes for",
+        "  operations clients really use), exactly like `buf breaking` for protobuf.",
+        "",
+        "Tools you will meet: **Nitro** (ChilliCream's GraphQL IDE, formerly Banana Cake Pop; served at `/graphql` in a",
+        "browser in development, with a hosted version and schema registry), GraphiQL, Postman and Insomnia."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The reviews team wants to add `Book.reviews` while the catalogue team owns `Book`. In a federated graph, how?",
+      "options": [
+        "The reviews subgraph declares `Book` by its key (isbn) and adds the `reviews` field; the gateway composes both and calls the reviews subgraph for that field",
+        "The catalogue team adds a resolver that calls the reviews database",
+        "Clients send two queries and join them",
+        "The gateway copies the reviews table"
+      ],
+      "answer": 0,
+      "explain": "Each team owns its fields and deploys independently; the gateway plans which subgraph resolves what. The price is a composition step in CI and a gateway hop at run time."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: protecting a graph",
+      "body": "The limits a public Hot Chocolate endpoint needs, and how to see what a query costs.",
+      "toolkit": [
+        {
+          "cmd": ".AddMaxExecutionDepthRule(8)",
+          "what": "Reject operations nested deeper than N levels during validation.",
+          "flags": [
+            [
+              "skipIntrospectionFields",
+              "second argument: do not count introspection fields"
+            ]
+          ],
+          "example": "builder.Services.AddGraphQLServer().AddQueryType<Query>().AddMaxExecutionDepthRule(8);",
+          "when": "every public graph",
+          "lang": "csharp"
+        },
+        {
+          "cmd": ".ModifyCostOptions(o => { o.MaxFieldCost = 2000; o.MaxTypeCost = 2000; })",
+          "what": "Tune the default cost analysis (IBM cost spec): field cost and type cost budgets per operation.",
+          "flags": [
+            [
+              "MaxFieldCost",
+              "the computational cost budget"
+            ],
+            [
+              "MaxTypeCost",
+              "the data (object count) budget"
+            ],
+            [
+              "[Cost(10)] / [ListSize(...)]",
+              "annotate expensive fields and list sizes"
+            ]
+          ],
+          "example": "builder.Services.AddGraphQLServer().AddQueryType<Query>().ModifyCostOptions(o => o.MaxFieldCost = 2000);",
+          "when": "HC0047 refuses a legitimate screen, or before going public",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "[UsePaging(MaxPageSize = 50, DefaultPageSize = 20, IncludeTotalCount = true)]",
+          "what": "A Relay connection with a hard cap on page size.",
+          "flags": [
+            [
+              "MaxPageSize",
+              "larger `first`/`last` is an error"
+            ],
+            [
+              "DefaultPageSize",
+              "when the client sends neither"
+            ],
+            [
+              "IncludeTotalCount",
+              "adds totalCount (an extra COUNT)"
+            ]
+          ],
+          "example": "[UsePaging(MaxPageSize = 50)] public IQueryable<Order> GetOrders(ShopDb db) => db.Orders.OrderByDescending(o => o.Id);",
+          "when": "every list that can grow",
+          "lang": "csharp"
+        },
+        {
+          "cmd": ".ModifyRequestOptions(o => o.ExecutionTimeout = TimeSpan.FromSeconds(5))",
+          "what": "Stop executing an operation after a time budget.",
+          "flags": [
+            [
+              "ExecutionTimeout",
+              "default 30 s; lower it for interactive APIs"
+            ]
+          ],
+          "example": "builder.Services.AddGraphQLServer().ModifyRequestOptions(o => o.ExecutionTimeout = TimeSpan.FromSeconds(5));",
+          "when": "public endpoints and anything behind a user interface",
+          "lang": "csharp"
+        }
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Protect the endpoint: depth 8, a cost budget of 2000, a 5-second timeout.",
+      "code": [
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>()",
+        "    .__1__(8)",
+        "    .__2__(o => o.MaxFieldCost = 2000)",
+        "    .ModifyRequestOptions(o => o.__3__ = TimeSpan.FromSeconds(5));"
+      ],
+      "blanks": [
+        "AddMaxExecutionDepthRule",
+        "ModifyCostOptions",
+        "ExecutionTimeout"
+      ],
+      "bank": [
+        "AddDepthLimit",
+        "SetMaxCost",
+        "Timeout",
+        "MaxExecutionTime"
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "web+graphql",
+      "title": "Put limits on the public endpoint",
+      "prompt": [
+        "The catalogue graph below has the classic cycle (`Book.author`, `Author.books`). Before it goes public:",
+        "",
+        "- reject any operation nested deeper than **5** levels (`AddMaxExecutionDepthRule(5)`);",
+        "- page `books` with `[UsePaging(MaxPageSize = 20)]` on both `Query.GetBooks` and `Author.GetBooks`.",
+        "",
+        "Normal app queries must keep working. **Run checks** sends an app query, a deep one and an oversized page."
+      ],
+      "starter": [
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>();",
+        "var app = builder.Build();",
+        "app.MapGraphQL();",
+        "app.Run();",
+        "",
+        "public class Query",
+        "{",
+        "    public IEnumerable<Book> GetBooks() => Data.Books;",
+        "}",
+        "",
+        "public record Author(int Id, string Name)",
+        "{",
+        "    public IEnumerable<Book> GetBooks() => Data.Books.Where(b => b.AuthorId == Id);",
+        "}",
+        "",
+        "public record Book(int Id, string Title, [property: GraphQLIgnore] int AuthorId)",
+        "{",
+        "    public Author GetAuthor() => Data.Authors.First(a => a.Id == AuthorId);",
+        "}",
+        "",
+        "public static class Data",
+        "{",
+        "    public static readonly List<Author> Authors = Enumerable.Range(1, 5).Select(i => new Author(i, $\"Author {i}\")).ToList();",
+        "    public static readonly List<Book> Books = Enumerable.Range(1, 60).Select(i => new Book(i, $\"Book {i}\", 1 + i % 5)).ToList();",
+        "}"
+      ],
+      "solution": [
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGraphQLServer().AddQueryType<Query>().AddMaxExecutionDepthRule(5);",
+        "var app = builder.Build();",
+        "app.MapGraphQL();",
+        "app.Run();",
+        "",
+        "public class Query",
+        "{",
+        "    [UsePaging(MaxPageSize = 20)]",
+        "    public IEnumerable<Book> GetBooks() => Data.Books;",
+        "}",
+        "",
+        "public record Author(int Id, string Name)",
+        "{",
+        "    [UsePaging(MaxPageSize = 20)]",
+        "    public IEnumerable<Book> GetBooks() => Data.Books.Where(b => b.AuthorId == Id);",
+        "}",
+        "",
+        "public record Book(int Id, string Title, [property: GraphQLIgnore] int AuthorId)",
+        "{",
+        "    public Author GetAuthor() => Data.Authors.First(a => a.Id == AuthorId);",
+        "}",
+        "",
+        "public static class Data",
+        "{",
+        "    public static readonly List<Author> Authors = Enumerable.Range(1, 5).Select(i => new Author(i, $\"Author {i}\")).ToList();",
+        "    public static readonly List<Book> Books = Enumerable.Range(1, 60).Select(i => new Book(i, $\"Book {i}\", 1 + i % 5)).ToList();",
+        "}"
+      ],
+      "hints": [
+        "`AddGraphQLServer().AddQueryType<Query>().AddMaxExecutionDepthRule(5)`.",
+        "`[UsePaging(MaxPageSize = 20)]` on both `GetBooks` methods; clients then select `nodes { ... }`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        var appQuery = await DojoGraphQL.Post(http, \"{ books(first: 10) { nodes { title author { name } } pageInfo { hasNextPage } } }\");",
+        "        Dojo.Check(\"the app's query works\", DojoGraphQL.Errors(appQuery).Count == 0, appQuery.ToString());",
+        "        Dojo.Eq(\"...and returns 10 books\", 10, DojoGraphQL.Count(appQuery, \"data.books.nodes\"));",
+        "        var deep = await DojoGraphQL.Post(http, \"{ books(first: 5) { nodes { author { books(first: 5) { nodes { author { books(first: 5) { nodes { title } } } } } } } } }\");",
+        "        Dojo.Check(\"a query 9 levels deep is rejected\", DojoGraphQL.Errors(deep).Count > 0 && DojoGraphQL.At(deep, \"data\") is null, deep.ToString());",
+        "        var big = await DojoGraphQL.Post(http, \"{ books(first: 60) { nodes { title } } }\");",
+        "        Dojo.Check(\"a page of 60 is refused\", DojoGraphQL.Errors(big).Count > 0, big.ToString());",
+        "        var unpaged = await DojoGraphQL.Post(http, \"{ books { nodes { title } } }\");",
+        "        Dojo.Check(\"without first, a default page is returned, not all 60\", DojoGraphQL.Count(unpaged, \"data.books.nodes\") is > 0 and <= 20, unpaged.ToString());",
+        "    }",
+        "}"
+      ]
+    }
+  ]
+}

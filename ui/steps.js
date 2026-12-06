@@ -24,6 +24,7 @@ import { pipeViz } from './pspipe.js';
 import { tfPlan } from './tfplan.js';
 import { archVisuals } from './archviz.js';
 import { azViz } from './azviz.js';
+import { rpcViz } from './rpcviz.js';
 import { sqlVisuals, withSqlVisuals, sqlPlanButton } from './sqlviz.js';
 import { problemExtras } from './interview.js';   // interview problems: timed practice link, reference + trace after solving
 
@@ -232,6 +233,7 @@ function learn(step, ctx) {
       archVisuals(step),
       step.azviz && azViz(step.azviz),
       step.aiviz && aiViz(step.aiviz),
+      step.rpcviz && rpcViz(step.rpcviz),
       sqlVisuals(step)),
     ready: () => true, check: async () => ({ correct: true }), reveal() {}, lock() {},
   };

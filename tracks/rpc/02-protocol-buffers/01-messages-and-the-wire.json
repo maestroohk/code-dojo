@@ -1,0 +1,323 @@
+{
+  "title": "Messages and the wire format",
+  "summary": "proto3 syntax, scalar types and field numbers, and exactly what bytes they become: tags, varints, ZigZag and length-delimited fields, drawn from the real encoder.",
+  "minutes": 18,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A .proto file",
+      "body": [
+        "```protobuf",
+        "syntax = \"proto3\";                              // always first; proto2 and Editions exist, proto3 is what you will write",
+        "package shop.v1;                                // the namespace on the wire: shop.v1.Order, /shop.v1.OrderService/...",
+        "option csharp_namespace = \"Shop.V1\";           // the C# namespace of the generated classes",
+        "",
+        "import \"google/protobuf/timestamp.proto\";",
+        "",
+        "message Order {",
+        "  int64 id = 1;                                 // type, name, FIELD NUMBER",
+        "  string customer_id = 2;                       // snake_case in .proto, CustomerId in C#, customerId in JSON",
+        "  repeated OrderLine lines = 3;                 // a list",
+        "  google.protobuf.Timestamp placed_at = 4;      // a message from another file",
+        "}",
+        "",
+        "message OrderLine {",
+        "  string sku = 1;",
+        "  int32 quantity = 2;",
+        "}",
+        "```",
+        "",
+        "The number after `=` is the field's identity **on the wire**. Names exist only in the `.proto` and in generated code.",
+        "That single fact explains every rule of schema evolution in the next module: you may rename a field freely, but its",
+        "number is forever.",
+        "",
+        "- Numbers **1 to 15** take one byte of tag; 16 to 2047 take two. Give the busiest fields the small numbers.",
+        "- 19000 to 19999 are reserved for the protobuf implementation; the maximum is 536,870,911.",
+        "- Put a version in the package (`shop.v1`): it lets `shop.v2` live beside it when a breaking change is unavoidable."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A teammate renames `string customer_id = 2;` to `string client_id = 2;` and keeps the number. Old services still send the old version. What breaks on the wire?",
+      "options": [
+        "Nothing on the wire: only the number 2 travels, so old and new code read each other's messages. Generated code and the JSON mapping (`clientId`) change, so callers' source code and JSON clients do break",
+        "Every old message fails to parse",
+        "Old services see the field as unknown",
+        "protoc refuses to compile a renamed field"
+      ],
+      "answer": 0,
+      "explain": "The binary format carries numbers, never names. Renaming is safe for binary peers, but it breaks code that uses the generated property and anything that speaks the JSON mapping (JSON transcoding, grpcurl output, logs). `buf breaking` flags it for that reason unless you only check the WIRE rules."
+    },
+    {
+      "type": "learn",
+      "title": "See it: one message on the wire",
+      "body": [
+        "This card runs the real thing: **protoc** compiles the schema, the message is encoded with Google.Protobuf's",
+        "`CodedOutputStream`, and the bytes are decoded again as a parser reads them. Hover a byte. Then change the JSON:",
+        "set `gift` to `true`, add a line, make `id` larger than 127 or set `customerId` to `\"\"` and watch which bytes appear",
+        "or disappear."
+      ],
+      "rpcviz": {
+        "kind": "wire",
+        "type": "Order",
+        "proto": [
+          "syntax = \"proto3\";",
+          "package shop.v1;",
+          "",
+          "message Order {",
+          "  int64 id = 1;",
+          "  string customer_id = 2;",
+          "  repeated OrderLine lines = 3;",
+          "  bool gift = 4;",
+          "}",
+          "",
+          "message OrderLine {",
+          "  string sku = 1;",
+          "  int32 quantity = 2;",
+          "}"
+        ],
+        "json": {
+          "id": 1042,
+          "customerId": "c-77",
+          "lines": [
+            {
+              "sku": "KB-101",
+              "quantity": 1
+            },
+            {
+              "sku": "MS-202",
+              "quantity": 2
+            }
+          ],
+          "gift": false
+        },
+        "caption": "Every field starts with a tag: (field_number << 3) | wire_type. Strings and embedded messages are LEN: a length, then the bytes. gift = false is not on the wire at all: in proto3, a field without presence that holds its default value is simply not written."
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "Which wire type does each field use?",
+      "buckets": [
+        "VARINT (0)",
+        "LEN (2)",
+        "I64 (1) or I32 (5)"
+      ],
+      "items": [
+        [
+          "`int64 id`",
+          0
+        ],
+        [
+          "`bool gift`",
+          0
+        ],
+        [
+          "`string customer_id`",
+          1
+        ],
+        [
+          "`OrderLine line` (a message)",
+          1
+        ],
+        [
+          "`double weight_kg`",
+          2
+        ],
+        [
+          "`fixed32 crc`",
+          2
+        ],
+        [
+          "`repeated int32 quantities` (packed)",
+          1
+        ],
+        [
+          "`Status status` (an enum)",
+          0
+        ]
+      ],
+      "explain": "Integers, booleans and enums are varints. Strings, bytes, embedded messages and packed repeated scalars are length-delimited. `double`, `fixed64`, `sfixed64` take 8 bytes; `float`, `fixed32`, `sfixed32` take 4."
+    },
+    {
+      "type": "learn",
+      "title": "Varints, and why int32 is a bad choice for negative numbers",
+      "body": [
+        "A **varint** stores 7 bits per byte, low bits first; the top bit of each byte says \"another byte follows\". So 1 is one",
+        "byte (`01`), 150 is two (`96 01`), and a number below 128 always fits in one.",
+        "",
+        "Negative numbers are the trap. An `int32` of **-1** is sign-extended to 64 bits and takes **10 bytes**. The `sint32`",
+        "and `sint64` types use **ZigZag** encoding first (0 → 0, -1 → 1, 1 → 2, -2 → 3 ...) so small negative values stay small.",
+        "",
+        "| You store | Use | Why |",
+        "|---|---|---|",
+        "| ids, counts, quantities (never negative) | `int64`, `int32` (or `uint64`) | small and simple |",
+        "| deltas, offsets, temperatures (often negative) | `sint32`, `sint64` | ZigZag keeps -1 at one byte |",
+        "| hashes, random 64-bit ids (always large) | `fixed64` | a varint of a large number is 10 bytes; fixed is always 8 |",
+        "| money | `int64` cents, or `google.type.Money` | never `double`: 0.1 + 0.2 != 0.3 |",
+        "",
+        "Field number, wire type and value are all you need to decode a message without its schema. That is what",
+        "`protoc --decode_raw` does, and it is how you read a payload from a dead-letter queue at 3 a.m."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A message has one field, `int32 delta = 1;`, set to **-1**. How many bytes is the encoded message?",
+      "options": [
+        "11: one tag byte and a 10-byte varint",
+        "2: one tag byte and one value byte",
+        "5: one tag byte and 4 bytes",
+        "0: -1 is the default"
+      ],
+      "answer": 0,
+      "explain": "Negative `int32` values are sign-extended to 64 bits, so the varint needs all 10 bytes. With `sint32 delta = 1;` the same value is 2 bytes: ZigZag turns -1 into 1. The default of an `int32` is 0, not -1, so it is written."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the message: a package with a version, the C# namespace, a list of lines, and a temperature that is often negative.",
+      "code": [
+        "syntax = \"proto3\";",
+        "__1__ telemetry.v1;",
+        "option __2__ = \"Telemetry.V1\";",
+        "",
+        "message Reading {",
+        "  string sensor_id = 1;",
+        "  __3__ celsius_tenths = 2;",
+        "  __4__ string tags = 3;",
+        "}"
+      ],
+      "blanks": [
+        "package",
+        "csharp_namespace",
+        "sint32",
+        "repeated"
+      ],
+      "bank": [
+        "namespace",
+        "int32",
+        "list",
+        "double",
+        "csharp_package"
+      ],
+      "explain": "`sint32` because a temperature in tenths is often negative; `repeated` for a list. Storing tenths in an integer avoids floating point surprises."
+    },
+    {
+      "type": "learn",
+      "title": "The C# that protoc generates",
+      "body": [
+        "In a project, `Grpc.Tools` runs protoc at build time for every `<Protobuf Include=\"Protos\\orders.proto\" />` item. For",
+        "each message you get a sealed partial class:",
+        "",
+        "```csharp fragment",
+        "var order = new Order { Id = 1042, CustomerId = \"c-77\" };      // PascalCase properties",
+        "order.Lines.Add(new OrderLine { Sku = \"KB-101\", Quantity = 1 }); // repeated: a get-only RepeatedField<T>",
+        "",
+        "byte[] bytes = order.ToByteArray();                             // encode (Google.Protobuf)",
+        "Order back = Order.Parser.ParseFrom(bytes);                     // decode: the static Parser",
+        "string json = JsonFormatter.Default.Format(order);              // the official JSON mapping",
+        "bool same = back.Equals(order);                                 // value equality, generated",
+        "```",
+        "",
+        "Strings are never null in generated messages (`\"\"` is the default); message-typed fields are `null` until set."
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "grpc",
+      "title": "Read a message from the dead-letter queue",
+      "prompt": [
+        "The order consumer keeps rejecting one message. Ops pasted its body from the dead-letter queue as hex. Write two methods",
+        "against the generated classes of this schema (compiled for you by protoc):",
+        "",
+        "```protobuf",
+        "syntax = \"proto3\";",
+        "package shop.v1;",
+        "option csharp_namespace = \"Shop.V1\";",
+        "import \"google/protobuf/timestamp.proto\";",
+        "",
+        "enum OrderStatus {",
+        "  ORDER_STATUS_UNSPECIFIED = 0;",
+        "  ORDER_STATUS_PLACED = 1;",
+        "  ORDER_STATUS_PAID = 2;",
+        "  ORDER_STATUS_SHIPPED = 3;",
+        "}",
+        "message Order {",
+        "  int64 id = 1;",
+        "  string customer_id = 2;",
+        "  OrderStatus status = 3;",
+        "  int64 total_cents = 4;",
+        "  google.protobuf.Timestamp placed_at = 5;",
+        "}",
+        "```",
+        "",
+        "- `Order Decode(string hex)`: the bytes from the hex string (`Convert.FromHexString`), parsed with `Order.Parser`.",
+        "- `string Summary(Order order)`: `\"order 1042 Paid 129.00 on 2026-11-30\"`: the id, the status as C# names it, the",
+        "  total in units with two decimals, and the UTC date it was placed (`yyyy-MM-dd`). When `placed_at` is missing,",
+        "  end with `on unknown date` instead.",
+        "",
+        "Notice what the C# generator does to enum names: `ORDER_STATUS_PAID` becomes `OrderStatus.Paid`."
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.v1;",
+        "option csharp_namespace = \"Shop.V1\";",
+        "import \"google/protobuf/timestamp.proto\";",
+        "",
+        "enum OrderStatus {",
+        "  ORDER_STATUS_UNSPECIFIED = 0;",
+        "  ORDER_STATUS_PLACED = 1;",
+        "  ORDER_STATUS_PAID = 2;",
+        "  ORDER_STATUS_SHIPPED = 3;",
+        "}",
+        "message Order {",
+        "  int64 id = 1;",
+        "  string customer_id = 2;",
+        "  OrderStatus status = 3;",
+        "  int64 total_cents = 4;",
+        "  google.protobuf.Timestamp placed_at = 5;",
+        "}"
+      ],
+      "starter": [
+        "using Shop.V1;",
+        "",
+        "Order Decode(string hex)",
+        "{",
+        "    return new Order();",
+        "}",
+        "",
+        "string Summary(Order order)",
+        "{",
+        "    return \"\";",
+        "}"
+      ],
+      "solution": [
+        "using Shop.V1;",
+        "",
+        "Order Decode(string hex) => Order.Parser.ParseFrom(Convert.FromHexString(hex));",
+        "",
+        "string Summary(Order order)",
+        "{",
+        "    var date = order.PlacedAt is null ? \"unknown date\" : order.PlacedAt.ToDateTime().ToString(\"yyyy-MM-dd\");",
+        "    return $\"order {order.Id} {order.Status} {order.TotalCents / 100m:F2} on {date}\";",
+        "}"
+      ],
+      "hints": [
+        "`Order.Parser.ParseFrom(Convert.FromHexString(hex))` decodes it.",
+        "A message-typed field is `null` when absent: check `order.PlacedAt is null`. `order.PlacedAt.ToDateTime()` gives a UTC `DateTime`; `order.TotalCents / 100m` keeps the decimals exact."
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoPaid = new Order { Id = 1042, CustomerId = \"c-77\", Status = OrderStatus.Paid, TotalCents = 12900,",
+        "    PlacedAt = Google.Protobuf.WellKnownTypes.Timestamp.FromDateTime(new DateTime(2026, 11, 30, 9, 15, 0, DateTimeKind.Utc)) };",
+        "var dojoHex = Convert.ToHexString(dojoPaid.ToByteArray());",
+        "var dojoBack = Decode(dojoHex);",
+        "Dojo.Check(\"Decode gives back the same message\", dojoPaid.Equals(dojoBack), \"Decoded: \" + dojoBack);",
+        "Dojo.Eq(\"Summary of the paid order\", \"order 1042 Paid 129.00 on 2026-11-30\", Summary(dojoBack));",
+        "var dojoOld = Decode(\"08D30F1204632D3132180120F403\");",
+        "Dojo.Eq(\"Summary of the message from the queue (no placed_at)\", \"order 2003 Placed 5.00 on unknown date\", Summary(dojoOld));",
+        "Dojo.Eq(\"an empty payload is a valid, all-default message\", \"order 0 Unspecified 0.00 on unknown date\", Summary(Decode(\"\")));"
+      ],
+      "explain": "Two things bite people here. A message field that was never set is `null`, so `order.PlacedAt.ToDateTime()` throws a NullReferenceException in the consumer: exactly the kind of bug that fills a dead-letter queue. And an empty byte array is a perfectly valid message where every field has its default, which is why `UNSPECIFIED = 0` should never mean anything real."
+    }
+  ]
+}

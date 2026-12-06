@@ -684,6 +684,45 @@ and its `replace` texts occur in the target), and runs the `solution` through th
 and catch every mutant. Write mutants a good suite should catch (a boundary, a dropped rule, a wrong rounding, a skipped
 call), never one no test can see (an equivalent mutant), and not ones that only rename things.
 
+### gRPC and GraphQL steps (`"framework": "grpc"`, `"graphql"`)
+
+`tracks/rpc` is the reference. The parts combine with the others: `"grpc"` (console), `"web+grpc"`, `"web+graphql"`,
+`"web+grpc+graphql"`, `"xunit+web+grpc"`, `"xunit+graphql"`. They add grpc-dotnet 2.85 (server, client, reflection, health
+checks, gRPC-Web, `Grpc.StatusProto`), `Microsoft.AspNetCore.Grpc.JsonTranscoding` 10.0 and Hot Chocolate 16.7 (server
+`CSharpRunner.Rpc.cs`; restored like the OpenTelemetry libraries and copied to `rpclibs/`).
+
+- **`"proto"`**: a step's `.proto` as lines (saved as `service.proto`) or `{ "name.proto": lines }` for several files. The
+  real **protoc** and **grpc_csharp_plugin** from Grpc.Tools generate the messages, the `XxxBase` service classes and the
+  clients before the learner's code is compiled, as `<Protobuf>` items do in a project. The well-known types and
+  `google/api/annotations.proto` / `http.proto` are on the include path. protoc errors show on the `.proto`'s lines.
+  `coldOf` copies `proto`. Show the `.proto` in the prompt: the learner cannot edit it.
+- Implicit usings: `Grpc.Core`, `Grpc.Net.Client`, `Google.Protobuf` (not `Google.Protobuf.WellKnownTypes`: its `Enum` and
+  `Type` clash with `System`); for GraphQL `HotChocolate`, `HotChocolate.Types`, `HotChocolate.Execution`, `GreenDonut`.
+- **gRPC web steps run on real Kestrel over HTTP/2 without TLS**: the endpoint is HTTP/2 only and the tests' `HttpClient`
+  speaks HTTP/2 (plain `GetAsync`/`PostAsJsonAsync` included). An `HttpRequestMessage` you build yourself defaults to
+  HTTP/1.1: use `DojoGrpc.Request(method, url, content)`.
+- Helpers: `DojoGrpc.Channel(http)` (a real `GrpcChannel` to the server under test), `await DojoGrpc.Status("name", StatusCode.NotFound, async () => ...)`,
+  `await DojoGrpc.Fails(async () => ...)` (the `RpcException` or null); `await DojoGraphQL.Post(http, query, variables)` (a JSON
+  POST to `/graphql`), `DojoGraphQL.At(json, "data.books.0.title")`, `.Count(json, path)`, `.Errors(json)`, `.Code(json, i)`.
+- Tests run in the same process as the server, so they can read static counters in the learner's code (query counts for
+  N+1 checks, attempts for retry checks). Always give client calls a deadline.
+- The app runs as `Production`: Hot Chocolate refuses introspection (`HC0046`) and applies cost analysis (`HC0047`).
+- xUnit steps host the app with `builder.WebHost.UseTestServer()` and call it with
+  `GrpcChannel.ForAddress(server.BaseAddress, new GrpcChannelOptions { HttpHandler = server.CreateHandler() })`.
+
+Terminal steps with `"image": "rpc"` get **buf** 1.75, **grpcurl** 1.9.4, `protoc` (from grpcio-tools) and **dojo-grpcd**,
+a real gRPC catalog service (grpcio: reflection, `grpc.health.v1`, rich errors, deadlines; logs to `/var/log/dojo-grpcd.log`):
+`dojo-grpcd start [--auth] [--no-reflection] [--search-ms N] [--unhealthy] [--ignore-deadline]` on `127.0.0.1:50051`. Its
+contract is `/usr/local/share/proto/shop/catalog/v1/catalog.proto`.
+
+**`"rpcviz"` on a learn card** (`ui/rpcviz.js`, run for real by `server/RpcViz.cs`; `dojo validate` runs each card):
+
+| `kind` | Shows | Fields |
+|---|---|---|
+| `wire` | the protobuf bytes of a message (protoc + Google.Protobuf's `CodedOutputStream`), each tag, varint, length and payload coloured by field and decoded, bits on hover; the learner edits the JSON and the `.proto` | `proto`, `type`, `json`, optional `readAs: { proto, type, label }` (decode the same bytes with another schema version: unknown fields), `openProto`, `caption`, `title` |
+| `timeline` | a real grpc-dotnet call (Kestrel HTTP/2 + GrpcChannel) as a sequence diagram from both sides; the learner switches modes and knobs | `mode` (`unary`, `server`, `client`, `bidi`), `messages`, `serverDelayMs`, `clientDelayMs`, `deadlineMs`, `cancelAfterMs`, `honorCancellation`, `failAt`, `failCode`, optional `expect` (the status validate requires, e.g. `DeadlineExceeded`) |
+| `resolvers` | a real Hot Chocolate 16 execution over SQLite (authors, books, reviews): the resolver tree with timings and the SQL each resolver ran, naive (N+1) against DataLoader, with query counts | `query` (editable), `mode` (`naive` or `dataloader`) |
+
 ### Testing visuals (`"testviz"` on a learn card)
 
 `ui/testviz.js` draws, under the card's text:

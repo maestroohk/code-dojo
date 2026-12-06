@@ -1,0 +1,284 @@
+{
+  "title": "buf lint and buf breaking",
+  "summary": "The Buf CLI as the schema gate in every pull request: buf.yaml v2, the STANDARD lint rules and why they exist, breaking-change categories (FILE, PACKAGE, WIRE_JSON, WIRE), and comparing against main in Git.",
+  "minutes": 24,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why a tool, not a reviewer",
+      "body": [
+        "Reviewers miss a renumbered field in a 300-line diff. **buf** (the Buf CLI, Apache 2.0) checks every `.proto` change",
+        "mechanically, and most teams that publish protobuf APIs run it on every pull request:",
+        "",
+        "- `buf lint` checks style and design rules: names, package versions, enum zero values, request/response naming.",
+        "- `buf breaking --against <old>` compares the schema with an older version (a Git branch or tag, a file, or the",
+        "  Buf Schema Registry) and lists every change that would break existing clients.",
+        "- `buf format -w` formats the files; `buf build` compiles them; `buf generate` runs code generators from `buf.gen.yaml`.",
+        "",
+        "A workspace is configured by `buf.yaml` at the repository root:",
+        "",
+        "```yaml",
+        "version: v2",
+        "modules:",
+        "  - path: proto              # the import root: proto/shop/catalog/v1/catalog.proto is \"shop/catalog/v1/catalog.proto\"",
+        "lint:",
+        "  use: [STANDARD]            # the default set",
+        "breaking:",
+        "  use: [FILE]                # the default and strictest category",
+        "```",
+        "",
+        "Breaking categories, strictest first: **FILE** (generated code keeps compiling, per file), **PACKAGE** (the same,",
+        "per package), **WIRE_JSON** (binary and JSON clients keep working; source code may need edits), **WIRE** (only",
+        "the binary encoding). Pick the one that matches who depends on you: a public API with generated SDKs wants FILE;",
+        "an internal service whose clients regenerate in lockstep can live with WIRE_JSON."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each STANDARD lint rule to the problem it prevents.",
+      "pairs": [
+        [
+          "`ENUM_ZERO_VALUE_SUFFIX`",
+          "the default value means something real (`IN_STOCK = 0`), so an unset field looks like a real state"
+        ],
+        [
+          "`ENUM_VALUE_PREFIX`",
+          "two enums in one package both declare `UNKNOWN`, and protobuf's C++-style scoping makes that a compile error"
+        ],
+        [
+          "`PACKAGE_VERSION_SUFFIX`",
+          "no room for a `v2` beside `v1` when a breaking change is unavoidable"
+        ],
+        [
+          "`FIELD_LOWER_SNAKE_CASE`",
+          "JSON names and generated names come out inconsistent across languages"
+        ],
+        [
+          "`RPC_REQUEST_RESPONSE_UNIQUE`",
+          "two methods share a request type, so one can never get a field the other must not have"
+        ]
+      ],
+      "explain": "Lint rules look like style, but almost each one exists because of a real evolution problem. That is why teams adopt STANDARD wholesale and only add exceptions with a reason."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: buf",
+      "body": "The four buf commands that run in CI, and the input syntax that lets `buf breaking` compare against anything.",
+      "toolkit": [
+        {
+          "cmd": "buf lint",
+          "what": "Check every .proto in the workspace against the lint rules in buf.yaml.",
+          "flags": [
+            [
+              "--error-format",
+              "`text` (default), `json`, `github-actions` (annotations on the PR diff)"
+            ],
+            [
+              "--path",
+              "only some files or folders"
+            ]
+          ],
+          "example": "buf lint --error-format=github-actions",
+          "when": "every pull request; locally before you push"
+        },
+        {
+          "cmd": "buf breaking --against '.git#branch=main'",
+          "what": "List every breaking change between the working copy and another version of the schema.",
+          "flags": [
+            [
+              "--against",
+              "an input: `.git#branch=main`, `.git#tag=v1.4.0`, `https://example.com/org/api.git#branch=main`, `image.binpb`, `buf.build/acme/catalog`"
+            ],
+            [
+              "--error-format",
+              "as for lint"
+            ]
+          ],
+          "example": "buf breaking --against '.git#tag=v1.4.0'",
+          "when": "every pull request that touches a .proto; before tagging a release"
+        },
+        {
+          "cmd": "buf format -w",
+          "what": "Rewrite .proto files in the canonical format (like `dotnet format` or `gofmt`).",
+          "flags": [
+            [
+              "-w",
+              "write the changes (without it, print them)"
+            ],
+            [
+              "-d",
+              "show a diff; with `--exit-code` fails CI on unformatted files"
+            ]
+          ],
+          "example": "buf format -d --exit-code",
+          "when": "a pre-commit hook or a CI check, so diffs show only real changes"
+        },
+        {
+          "cmd": "buf build -o -#format=json | jq '.file[].messageType[].name'",
+          "what": "Compile the workspace into a descriptor set (an \"image\") and inspect it.",
+          "flags": [
+            [
+              "-o",
+              "the output: a file (`image.binpb`) or `-` for stdout"
+            ],
+            [
+              "#format=json",
+              "JSON instead of binary"
+            ]
+          ],
+          "example": "buf build -o image.binpb && buf breaking --against image.binpb",
+          "when": "a compile error you cannot read in context, or a check written with jq"
+        }
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "The CI step for a pull request: lint with annotations on the diff, then compare with the main branch.",
+      "code": [
+        "buf lint __1__=github-actions",
+        "buf __2__ __3__ '.git#branch=main'"
+      ],
+      "blanks": [
+        "--error-format",
+        "breaking",
+        "--against"
+      ],
+      "bank": [
+        "--format",
+        "diff",
+        "--compare",
+        "--base"
+      ],
+      "explain": "In GitHub Actions most teams use the `bufbuild/buf-action` action, which runs exactly these with the PR's base branch."
+    },
+    {
+      "type": "terminal",
+      "image": "rpc",
+      "title": "Make the new schema pass buf lint",
+      "prompt": [
+        "`~/catalog` is the API repository. You are on branch `add-catalog`, which adds the first version of",
+        "`proto/shop/catalog/v1/catalog.proto`. CI fails on `buf lint`.",
+        "",
+        "1. `cd ~/catalog` and run `buf lint`. Read every line: `file:line:column:message (RULE)`.",
+        "2. Fix the `.proto` (edit it with `nano`, or with `sed -i`) until `buf lint` prints nothing. Nothing has been",
+        "   released yet, so renaming and renumbering are fine **in this file**.",
+        "3. Do **not** change `buf.yaml`: switching rules off is not a fix.",
+        "4. Commit your fix on the branch."
+      ],
+      "setup": [
+        "bash \"$DOJO_FILES/buf.sh\" lint"
+      ],
+      "checks": [
+        {
+          "name": "buf lint passes",
+          "cmd": "cd ~/catalog && buf lint",
+          "fail": "`buf lint` still reports problems. Run it in `~/catalog` and fix each rule it names."
+        },
+        {
+          "name": "buf.yaml is unchanged",
+          "cmd": "sha256sum ~/catalog/buf.yaml | cut -d' ' -f1 | diff -q - /opt/dojo/state/buf-yaml.sha",
+          "fail": "Put buf.yaml back (`git checkout main -- buf.yaml`) and fix the .proto instead."
+        },
+        {
+          "name": "the service and the field are still there, renamed",
+          "cmd": "cd ~/catalog && buf build -o -#format=json | jq -r '.file[] | select(.name == \"shop/catalog/v1/catalog.proto\") | (.service[].name), (.messageType[] | select(.name == \"Product\") | .field[].name)' | sort | tr '\\n' ' '",
+          "expectOutput": "CatalogService availability price_cents product_name sku",
+          "fail": "Expected the service `CatalogService` and the Product fields `sku`, `product_name`, `price_cents`, `availability`."
+        },
+        {
+          "name": "the work is committed",
+          "cmd": "cd ~/catalog && test -z \"$(git status --porcelain)\" && test \"$(git rev-list --count main..add-catalog)\" -ge 2",
+          "fail": "Commit your fix: `git commit -am \"Fix buf lint\"`."
+        }
+      ],
+      "hints": [
+        "Four rules fail: the service name needs a `Service` suffix; enum values need the `AVAILABILITY_` prefix; the zero value must end in `_UNSPECIFIED`; field names are lower_snake_case.",
+        "The enum becomes `AVAILABILITY_UNSPECIFIED = 0; AVAILABILITY_IN_STOCK = 1; AVAILABILITY_OUT_OF_STOCK = 2; AVAILABILITY_DISCONTINUED = 3;`.",
+        "`sed -i 's/^service Catalog {/service CatalogService {/; s/productName/product_name/' proto/shop/catalog/v1/catalog.proto`, then fix the enum the same way or in nano."
+      ],
+      "solution": [
+        "cd ~/catalog",
+        "buf lint",
+        "sed -i 's/^service Catalog {/service CatalogService {/; s/productName/product_name/' proto/shop/catalog/v1/catalog.proto",
+        "sed -i 's/  IN_STOCK = 0;/  AVAILABILITY_UNSPECIFIED = 0;\\n  AVAILABILITY_IN_STOCK = 1;/; s/  OUT_OF_STOCK = 1;/  AVAILABILITY_OUT_OF_STOCK = 2;/; s/  DISCONTINUED = 2;/  AVAILABILITY_DISCONTINUED = 3;/' proto/shop/catalog/v1/catalog.proto",
+        "buf lint",
+        "git commit -qam \"Fix buf lint: service suffix, enum prefixes and zero value, snake_case field\""
+      ],
+      "explain": "The enum fix matters most: with `IN_STOCK = 0`, every product whose availability was never set (an old producer, a bug, an empty message) would claim to be in stock."
+    },
+    {
+      "type": "mcq",
+      "prompt": "`buf breaking` reports `Field \"3\" with name \"price\" on message \"Product\" changed type from \"int64\" to \"string\"`. The author says \"it's a better design\". What do you ask for in review?",
+      "options": [
+        "Keep `int64 price_cents = 3;` as it is and add the new representation as a **new** field (a new number); deprecate the old one and remove it (reserved) once no client reads it",
+        "Approve: types can change if all clients upgrade",
+        "Change the number to 33 so it does not clash",
+        "Turn off FIELD_WIRE_JSON_COMPATIBLE_TYPE in buf.yaml"
+      ],
+      "answer": 0,
+      "explain": "Old clients would read the string's bytes as a varint (or fail to parse). Expand and contract: add the new field, write both for a while, migrate readers, then stop writing the old field and reserve it."
+    },
+    {
+      "type": "terminal",
+      "image": "rpc",
+      "title": "Get a pull request past buf breaking",
+      "prompt": [
+        "`~/catalog` (branch `price-currency`) changes the released v1 API: it wants prices with a currency and drops the",
+        "gift-wrap flag. CI runs `buf breaking --against '.git#branch=main'` (this repository's `buf.yaml` uses the",
+        "**WIRE_JSON** category) and fails.",
+        "",
+        "1. Run the check and read what it reports.",
+        "2. Keep the intent, without breaking anybody:",
+        "   - `price_cents` stays exactly as it was (field 3, `int64`); add `string currency = 6;` for the currency;",
+        "   - `gift_wrap` stays removed, but its number **and** name must be reserved.",
+        "3. `buf lint` and `buf breaking --against '.git#branch=main'` both pass. Commit."
+      ],
+      "setup": [
+        "bash \"$DOJO_FILES/buf.sh\" breaking"
+      ],
+      "checks": [
+        {
+          "name": "buf breaking against main passes",
+          "cmd": "cd ~/catalog && buf breaking --against '.git#branch=main'",
+          "fail": "Run `buf breaking --against '.git#branch=main'` in ~/catalog and fix every line it prints."
+        },
+        {
+          "name": "buf lint passes",
+          "cmd": "cd ~/catalog && buf lint"
+        },
+        {
+          "name": "Product has currency = 6 (string) and no gift_wrap",
+          "cmd": "cd ~/catalog && buf build -o -#format=json | jq -r '.file[] | select(.name == \"shop/catalog/v1/catalog.proto\") | .messageType[] | select(.name == \"Product\") | .field[] | \"\\(.name)=\\(.number):\\(.type)\"' | sort | tr '\\n' ' '",
+          "expectOutput": "currency=6:TYPE_STRING name=2:TYPE_STRING price_cents=3:TYPE_INT64 sku=1:TYPE_STRING stock=4:TYPE_INT32",
+          "fail": "Expected sku=1, name=2, price_cents=3 (int64), stock=4, currency=6 (string), and no gift_wrap."
+        },
+        {
+          "name": "5 and \"gift_wrap\" are reserved",
+          "cmd": "cd ~/catalog && buf build -o -#format=json | jq -r '.file[] | select(.name == \"shop/catalog/v1/catalog.proto\") | .messageType[] | select(.name == \"Product\") | [(.reservedRange // [] | map(.start)[]), (.reservedName // [])[]] | map(tostring) | sort | join(\" \")'",
+          "expectOutput": "5 gift_wrap",
+          "fail": "Add `reserved 5;` and `reserved \"gift_wrap\";` inside `message Product`."
+        },
+        {
+          "name": "the fix is committed",
+          "cmd": "cd ~/catalog && test -z \"$(git status --porcelain)\"",
+          "fail": "Commit: `git commit -am \"...\"`."
+        }
+      ],
+      "hints": [
+        "Two kinds of finding: a type change on field 3, and a deleted field whose number and name are not reserved.",
+        "Put `int64 price_cents = 3;` back, add `string currency = 6;`, and add `reserved 5;` plus `reserved \"gift_wrap\";` at the top of `message Product`.",
+        "`sed -i 's|  string price = 3; // \"129.00 EUR\"|  reserved 5;\\n  reserved \"gift_wrap\";\\n  int64 price_cents = 3;\\n  string currency = 6;|' proto/shop/catalog/v1/catalog.proto`"
+      ],
+      "solution": [
+        "cd ~/catalog",
+        "buf breaking --against '.git#branch=main'",
+        "sed -i 's|  string price = 3; // \"129.00 EUR\"|  reserved 5;\\n  reserved \"gift_wrap\";\\n  int64 price_cents = 3;\\n  string currency = 6;|' proto/shop/catalog/v1/catalog.proto",
+        "buf breaking --against '.git#branch=main'",
+        "buf lint",
+        "git commit -qam \"Keep price_cents, add currency, reserve gift_wrap\""
+      ],
+      "explain": "With WIRE_JSON, deleting a field is allowed once its number and name are reserved; under FILE it is breaking even then (generated code loses a property). That difference is why the category you pick in buf.yaml is itself a design decision."
+    }
+  ]
+}

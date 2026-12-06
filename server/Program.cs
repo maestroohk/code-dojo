@@ -174,6 +174,7 @@ app.MapPost("/api/check", async (CheckRequest req) =>
 app.MapPost("/api/pki", (PkiLab.Request req) => Results.Json(PkiLab.Run(req), json));
 
 // LINQ in motion: run a query with every stage tapped, return the order items flowed through it.
+RpcViz.Map(app, runner, json);  // gRPC and GraphQL visuals: protobuf wire format, call timeline, resolver tree (RpcViz.cs)
 app.MapPost("/api/linqviz", async (LinqViz.Request req) => Results.Json(await LinqViz.Run(runner, req), json));
 ArchGraph.Map(app, runner, json);  // architecture topic: dependency graph of C# types by layer, rule violations (ArchViz.cs)
 SqlViz.Map(app, json);  // SQL visuals: rows through a query, EXPLAIN QUERY PLAN before/after (SqlViz.cs)

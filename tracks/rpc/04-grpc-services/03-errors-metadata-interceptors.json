@@ -1,0 +1,498 @@
+{
+  "title": "Rich errors, metadata and interceptors",
+  "summary": "google.rpc.Status with BadRequest details so clients can show which field is wrong, request headers and response trailers (metadata), and interceptors for what every method needs: authentication, request ids, logging.",
+  "minutes": 26,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "When a code and a message are not enough",
+      "body": [
+        "`INVALID_ARGUMENT: invalid order` tells the app *that* the request was wrong, not *which fields*. The standard",
+        "answer is the **rich error model**: a `google.rpc.Status` (code, message and a list of typed details) that",
+        "grpc-dotnet sends in the binary trailer `grpc-status-details-bin`, next to the plain `grpc-status`.",
+        "",
+        "The detail types live in `google/rpc/error_details.proto` (package `Google.Api.CommonProtos`, namespace `Google.Rpc`):",
+        "",
+        "| Detail | Tells the client |",
+        "|---|---|",
+        "| `BadRequest` | which fields are invalid and why (`field_violations`) |",
+        "| `ErrorInfo` | a machine-readable `reason` (`\"STOCK_EXHAUSTED\"`), a `domain` and metadata |",
+        "| `RetryInfo` | how long to wait before retrying (`retry_delay`) |",
+        "| `QuotaFailure`, `PreconditionFailure` | which quota or which precondition |",
+        "| `LocalizedMessage`, `Help` | a message for the user, a link to docs |",
+        "",
+        "In .NET the package **Grpc.StatusProto** adds the helpers:",
+        "",
+        "```csharp fragment",
+        "using Google.Rpc;                                  // Status, Code, BadRequest, ErrorInfo ...",
+        "using Google.Protobuf.WellKnownTypes;              // Any",
+        "",
+        "throw new Google.Rpc.Status",
+        "{",
+        "    Code = (int)Code.InvalidArgument,",
+        "    Message = \"the order is invalid\",",
+        "    Details = { Any.Pack(new BadRequest { FieldViolations = {",
+        "        new BadRequest.Types.FieldViolation { Field = \"lines[0].quantity\", Description = \"must be at least 1\" } } }) },",
+        "}.ToRpcException();",
+        "",
+        "// client side",
+        "catch (RpcException e) when (e.GetRpcStatus()?.GetDetail<BadRequest>() is { } bad)",
+        "{",
+        "    foreach (var v in bad.FieldViolations) form.ShowError(v.Field, v.Description);",
+        "}",
+        "```",
+        "",
+        "Both sides need the same detail types, so it works across languages: Go, Java and Python clients read the same trailer."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Why does `Google.Rpc.Status` carry `Code = (int)Code.InvalidArgument` and also become an `RpcException` with `StatusCode.InvalidArgument`?",
+      "options": [
+        "The plain `grpc-status` trailer is what every client, proxy and retry policy reads; the rich status in `grpc-status-details-bin` is an extra that only clients that understand it decode. Both must agree",
+        "The integer code is for logging only",
+        "It is sent twice in case one is lost",
+        "Clients must choose which one to read in the service config"
+      ],
+      "answer": 0,
+      "explain": "`ToRpcException()` sets both from the same `Google.Rpc.Status`, so they cannot disagree. A client that knows nothing about rich errors still sees a correct INVALID_ARGUMENT."
+    },
+    {
+      "type": "code",
+      "framework": "web+grpc",
+      "title": "Tell the app exactly which fields are wrong",
+      "prompt": [
+        "Implement `PlaceOrder` of this service (compiled for you):",
+        "",
+        "```protobuf",
+        "service OrderService { rpc PlaceOrder(PlaceOrderRequest) returns (PlaceOrderResponse); }",
+        "message OrderLine { string sku = 1; int32 quantity = 2; }",
+        "message PlaceOrderRequest { string customer_id = 1; repeated OrderLine lines = 2; }",
+        "message PlaceOrderResponse { string order_id = 1; }",
+        "```",
+        "",
+        "Validate the request and collect **every** problem, in this order:",
+        "",
+        "- `customer_id` empty → field `customer_id`, description `is required`;",
+        "- no lines → field `lines`, `at least one line is required`;",
+        "- for each line *i* (from 0): empty SKU → `lines[i].sku`, `is required`; quantity below 1 → `lines[i].quantity`,",
+        "  `must be at least 1`.",
+        "",
+        "If there are problems, end the call with `INVALID_ARGUMENT`, message `the order is invalid`, and **one** `BadRequest`",
+        "detail holding all the violations. Otherwise answer `order_id` = `\"o-1001\"`.",
+        "",
+        "`using Google.Rpc;` gives you `Status`, `Code` and `BadRequest`; it clashes with `Grpc.Core.Status`, so write",
+        "`Google.Rpc.Status` in full (or alias it)."
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.orders.v1;",
+        "option csharp_namespace = \"Shop.Orders.V1\";",
+        "service OrderService { rpc PlaceOrder(PlaceOrderRequest) returns (PlaceOrderResponse); }",
+        "message OrderLine { string sku = 1; int32 quantity = 2; }",
+        "message PlaceOrderRequest { string customer_id = 1; repeated OrderLine lines = 2; }",
+        "message PlaceOrderResponse { string order_id = 1; }"
+      ],
+      "starter": [
+        "using Google.Protobuf.WellKnownTypes;",
+        "using Google.Rpc;",
+        "using Shop.Orders.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "var app = builder.Build();",
+        "app.MapGrpcService<OrderApi>();",
+        "app.Run();",
+        "",
+        "public class OrderApi : OrderService.OrderServiceBase",
+        "{",
+        "    public override Task<PlaceOrderResponse> PlaceOrder(PlaceOrderRequest request, ServerCallContext context)",
+        "    {",
+        "        if (request.CustomerId.Length == 0)",
+        "            throw new RpcException(new Grpc.Core.Status(StatusCode.InvalidArgument, \"customer_id is required\"));",
+        "        return Task.FromResult(new PlaceOrderResponse { OrderId = \"o-1001\" });",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Google.Protobuf.WellKnownTypes;",
+        "using Google.Rpc;",
+        "using Shop.Orders.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "var app = builder.Build();",
+        "app.MapGrpcService<OrderApi>();",
+        "app.Run();",
+        "",
+        "public class OrderApi : OrderService.OrderServiceBase",
+        "{",
+        "    public override Task<PlaceOrderResponse> PlaceOrder(PlaceOrderRequest request, ServerCallContext context)",
+        "    {",
+        "        var bad = new BadRequest();",
+        "        void Violation(string field, string description) =>",
+        "            bad.FieldViolations.Add(new BadRequest.Types.FieldViolation { Field = field, Description = description });",
+        "",
+        "        if (request.CustomerId.Length == 0) Violation(\"customer_id\", \"is required\");",
+        "        if (request.Lines.Count == 0) Violation(\"lines\", \"at least one line is required\");",
+        "        for (var i = 0; i < request.Lines.Count; i++)",
+        "        {",
+        "            if (request.Lines[i].Sku.Length == 0) Violation($\"lines[{i}].sku\", \"is required\");",
+        "            if (request.Lines[i].Quantity < 1) Violation($\"lines[{i}].quantity\", \"must be at least 1\");",
+        "        }",
+        "        if (bad.FieldViolations.Count > 0)",
+        "            throw new Google.Rpc.Status",
+        "            {",
+        "                Code = (int)Code.InvalidArgument,",
+        "                Message = \"the order is invalid\",",
+        "                Details = { Any.Pack(bad) },",
+        "            }.ToRpcException();",
+        "        return Task.FromResult(new PlaceOrderResponse { OrderId = \"o-1001\" });",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "Collect into one `new BadRequest()`: `bad.FieldViolations.Add(new BadRequest.Types.FieldViolation { Field = ..., Description = ... })`.",
+        "`throw new Google.Rpc.Status { Code = (int)Code.InvalidArgument, Message = \"the order is invalid\", Details = { Any.Pack(bad) } }.ToRpcException();`"
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        using var channel = DojoGrpc.Channel(http);",
+        "        var c = new OrderService.OrderServiceClient(channel);",
+        "        var ok = await c.PlaceOrderAsync(new PlaceOrderRequest { CustomerId = \"c-77\", Lines = { new OrderLine { Sku = \"KB-101\", Quantity = 1 } } }, deadline: DateTime.UtcNow.AddSeconds(5));",
+        "        Dojo.Eq(\"a valid order is placed\", \"o-1001\", ok.OrderId);",
+        "        var e = await DojoGrpc.Fails(async () => await c.PlaceOrderAsync(new PlaceOrderRequest",
+        "            { Lines = { new OrderLine { Sku = \"KB-101\", Quantity = 0 }, new OrderLine { Sku = \"\", Quantity = 2 } } }, deadline: DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Eq(\"an invalid order ends with INVALID_ARGUMENT\", StatusCode.InvalidArgument, e?.StatusCode ?? StatusCode.OK);",
+        "        var status = e?.GetRpcStatus();",
+        "        Dojo.Check(\"the trailers carry a google.rpc.Status\", status is not null, \"No grpc-status-details-bin trailer: throw a Google.Rpc.Status with .ToRpcException().\");",
+        "        Dojo.Eq(\"its message\", \"the order is invalid\", status?.Message);",
+        "        var bad = status?.GetDetail<BadRequest>();",
+        "        Dojo.Eq(\"one BadRequest with every violation, in order\",",
+        "            new List<string> { \"customer_id: is required\", \"lines[0].quantity: must be at least 1\", \"lines[1].sku: is required\" },",
+        "            bad?.FieldViolations.Select(v => $\"{v.Field}: {v.Description}\").ToList() ?? new List<string>());",
+        "        var empty = await DojoGrpc.Fails(async () => await c.PlaceOrderAsync(new PlaceOrderRequest { CustomerId = \"c-1\" }, deadline: DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Eq(\"no lines\", \"lines\", empty?.GetRpcStatus()?.GetDetail<BadRequest>()?.FieldViolations.FirstOrDefault()?.Field);",
+        "    }",
+        "}"
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Metadata: headers and trailers",
+      "body": [
+        "gRPC **metadata** is HTTP/2 headers with rules: keys are lower case ASCII, keys ending in `-bin` carry binary",
+        "values (base64 on the wire), and names starting with `grpc-` are reserved.",
+        "",
+        "```csharp fragment",
+        "// client: request headers in, response headers and trailers out",
+        "using var call = client.GetStockAsync(request, new Metadata { { \"x-request-id\", \"r-42\" }, { \"authorization\", \"Bearer \" + token } });",
+        "var headers = await call.ResponseHeadersAsync;          // sent before the first message",
+        "var reply = await call.ResponseAsync;",
+        "var trailers = call.GetTrailers();                      // sent after the last message",
+        "",
+        "// server",
+        "var id = context.RequestHeaders.GetValue(\"x-request-id\");",
+        "await context.WriteResponseHeadersAsync(new Metadata { { \"x-served-by\", \"inv-2\" } });   // optional, before writing",
+        "context.ResponseTrailers.Add(\"x-request-id\", id ?? \"\");",
+        "```",
+        "",
+        "Typical metadata: auth tokens, request and correlation ids, tenant ids, W3C `traceparent` (OpenTelemetry adds it for",
+        "you), and server timing. Never put business data in metadata: it is not in the contract and proxies may drop it."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Where does it belong: in the request message (the contract) or in metadata?",
+      "buckets": [
+        "In the message",
+        "In metadata"
+      ],
+      "items": [
+        [
+          "the SKU to look up",
+          0
+        ],
+        [
+          "a bearer token",
+          1
+        ],
+        [
+          "`traceparent` for distributed tracing",
+          1
+        ],
+        [
+          "the quantity to reserve",
+          0
+        ],
+        [
+          "an idempotency key for a payment",
+          0
+        ],
+        [
+          "`x-request-id` for log correlation",
+          1
+        ]
+      ],
+      "explain": "Rule of thumb: if the server's *business logic* needs it, it is in the message. An idempotency key changes what the operation does, so it belongs in the contract (Google's AIP-155 puts `request_id` in the request)."
+    },
+    {
+      "type": "learn",
+      "title": "Interceptors: once, for every method",
+      "body": [
+        "An **interceptor** wraps every call, like ASP.NET Core middleware but with typed access to the gRPC request and",
+        "context. Override the handler for the kind of call you care about:",
+        "",
+        "```csharp fragment",
+        "using Grpc.Core.Interceptors;",
+        "",
+        "public class RequestIdInterceptor(ILogger<RequestIdInterceptor> log) : Interceptor",
+        "{",
+        "    public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(",
+        "        TRequest request, ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)",
+        "    {",
+        "        var id = context.RequestHeaders.GetValue(\"x-request-id\") ?? Guid.NewGuid().ToString(\"N\");",
+        "        context.ResponseTrailers.Add(\"x-request-id\", id);",
+        "        using var scope = log.BeginScope(\"request {RequestId}\", id);",
+        "        return await continuation(request, context);       // call the next interceptor or the method",
+        "    }",
+        "    // ServerStreamingServerHandler, ClientStreamingServerHandler, DuplexStreamingServerHandler: same idea",
+        "}",
+        "",
+        "builder.Services.AddGrpc(o => o.Interceptors.Add<RequestIdInterceptor>());   // global, in order",
+        "```",
+        "",
+        "Clients have interceptors too (`AsyncUnaryCall` overrides, added with `channel.Intercept(...)` or",
+        "`.AddInterceptor<T>()` on the client factory): the place for adding auth headers or client-side logging."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the interceptor that rejects calls without an API key.",
+      "code": [
+        "public class ApiKeyInterceptor : __1__",
+        "{",
+        "    public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(",
+        "        TRequest request, ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)",
+        "    {",
+        "        if (context.__2__.GetValue(\"x-api-key\") is null)",
+        "            throw new RpcException(new Status(StatusCode.__3__, \"x-api-key is required\"));",
+        "        return await __4__(request, context);",
+        "    }",
+        "}"
+      ],
+      "blanks": [
+        "Interceptor",
+        "RequestHeaders",
+        "Unauthenticated",
+        "continuation"
+      ],
+      "bank": [
+        "IMiddleware",
+        "ResponseTrailers",
+        "PermissionDenied",
+        "next",
+        "base.UnaryServerHandler"
+      ],
+      "explain": "UNAUTHENTICATED means \"I do not know who you are\"; PERMISSION_DENIED means \"I know who you are and you may not\"."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: grpc-dotnet",
+      "body": "The settings and APIs you reach for on a real gRPC service, beyond the happy path.",
+      "toolkit": [
+        {
+          "cmd": "builder.Services.AddGrpc(o => { o.Interceptors.Add<T>(); o.MaxReceiveMessageSize = 8 * 1024 * 1024; o.EnableDetailedErrors = env.IsDevelopment(); });",
+          "what": "Register gRPC with global interceptors and limits.",
+          "flags": [
+            [
+              "MaxReceiveMessageSize",
+              "default 4 MB; a bigger message fails with RESOURCE_EXHAUSTED"
+            ],
+            [
+              "EnableDetailedErrors",
+              "puts exception messages in the status detail: development only"
+            ],
+            [
+              "ResponseCompressionAlgorithm",
+              "\"gzip\" to compress replies"
+            ]
+          ],
+          "example": "builder.Services.AddGrpc(o => o.Interceptors.Add<ExceptionInterceptor>()).AddServiceOptions<CatalogApi>(o => o.MaxReceiveMessageSize = 16 * 1024 * 1024);",
+          "when": "every gRPC service; per-service options with AddServiceOptions<T>",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "builder.Services.AddGrpcClient<CatalogService.CatalogServiceClient>(o => o.Address = new(\"https://catalog.example.com\"))",
+          "what": "A typed client from IHttpClientFactory (Grpc.Net.ClientFactory): one channel, pooled handlers, DI.",
+          "flags": [
+            [
+              ".AddInterceptor<T>()",
+              "a client interceptor"
+            ],
+            [
+              ".EnableCallContextPropagation()",
+              "pass the incoming deadline and cancellation on to outgoing calls"
+            ],
+            [
+              ".ConfigureChannel(o => ...)",
+              "service config, retries, credentials"
+            ]
+          ],
+          "example": "builder.Services.AddGrpcClient<InventoryService.InventoryServiceClient>(o => o.Address = new(\"https://inventory.example.com\")).EnableCallContextPropagation();",
+          "when": "a service that calls another gRPC service",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "context.RequestHeaders.GetValue(\"x-request-id\")",
+          "what": "Read metadata on the server; `ResponseTrailers.Add`, `WriteResponseHeadersAsync` to answer with some.",
+          "flags": [
+            [
+              "GetValue",
+              "string value (null if missing)"
+            ],
+            [
+              "GetValueBytes",
+              "for -bin keys"
+            ],
+            [
+              "context.GetHttpContext()",
+              "the ASP.NET Core HttpContext: User, connection info"
+            ]
+          ],
+          "example": "var user = context.GetHttpContext().User.Identity?.Name;",
+          "when": "auth, correlation ids, tenant routing",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "catch (RpcException e) when (e.StatusCode == StatusCode.Unavailable)",
+          "what": "Handle a failed call by its status; `e.Trailers` and `e.GetRpcStatus()` for details.",
+          "flags": [
+            [
+              "e.Status.Detail",
+              "the message"
+            ],
+            [
+              "e.Trailers",
+              "response trailers of the failed call"
+            ],
+            [
+              "e.GetRpcStatus()",
+              "the rich google.rpc.Status (Grpc.StatusProto)"
+            ]
+          ],
+          "example": "catch (RpcException e) when (e.GetRpcStatus()?.GetDetail<RetryInfo>() is { } retry) { await Task.Delay(retry.RetryDelay.ToTimeSpan()); }",
+          "when": "every client call that can fail (all of them)",
+          "lang": "csharp"
+        }
+      ]
+    },
+    {
+      "type": "code",
+      "framework": "web+grpc",
+      "title": "An interceptor for keys and request ids",
+      "prompt": [
+        "The inventory service from the first lesson is given (a slim version). Add **one** server interceptor, registered",
+        "globally, that for every unary call:",
+        "",
+        "1. rejects the call with `UNAUTHENTICATED` (\"missing or invalid x-api-key\") unless the request metadata has",
+        "   `x-api-key: dojo-key`;",
+        "2. takes `x-request-id` from the request metadata, or makes one up (`Guid.NewGuid().ToString(\"N\")`) when it is",
+        "   missing, and returns it in the **response trailers** as `x-request-id`, on success and on failure alike;",
+        "3. calls the method.",
+        "",
+        "`using Grpc.Core.Interceptors;` gives you `Interceptor`."
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.inventory.v1;",
+        "option csharp_namespace = \"Shop.Inventory.V1\";",
+        "service InventoryService { rpc GetStock(GetStockRequest) returns (GetStockResponse); }",
+        "message GetStockRequest { string sku = 1; }",
+        "message GetStockResponse { string sku = 1; int32 available = 2; }"
+      ],
+      "starter": [
+        "using Grpc.Core.Interceptors;",
+        "using Shop.Inventory.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "var app = builder.Build();",
+        "app.MapGrpcService<InventoryApi>();",
+        "app.Run();",
+        "",
+        "public class InventoryApi : InventoryService.InventoryServiceBase",
+        "{",
+        "    public override Task<GetStockResponse> GetStock(GetStockRequest request, ServerCallContext context) =>",
+        "        request.Sku == \"KB-101\" ? Task.FromResult(new GetStockResponse { Sku = \"KB-101\", Available = 5 })",
+        "            : throw new RpcException(new Status(StatusCode.NotFound, \"unknown sku\"));",
+        "}"
+      ],
+      "solution": [
+        "using Grpc.Core.Interceptors;",
+        "using Shop.Inventory.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc(o => o.Interceptors.Add<GatewayInterceptor>());",
+        "var app = builder.Build();",
+        "app.MapGrpcService<InventoryApi>();",
+        "app.Run();",
+        "",
+        "public class GatewayInterceptor : Interceptor",
+        "{",
+        "    public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(",
+        "        TRequest request, ServerCallContext context, UnaryServerMethod<TRequest, TResponse> continuation)",
+        "    {",
+        "        var id = context.RequestHeaders.GetValue(\"x-request-id\") ?? Guid.NewGuid().ToString(\"N\");",
+        "        context.ResponseTrailers.Add(\"x-request-id\", id);",
+        "        if (context.RequestHeaders.GetValue(\"x-api-key\") != \"dojo-key\")",
+        "            throw new RpcException(new Status(StatusCode.Unauthenticated, \"missing or invalid x-api-key\"));",
+        "        return await continuation(request, context);",
+        "    }",
+        "}",
+        "",
+        "public class InventoryApi : InventoryService.InventoryServiceBase",
+        "{",
+        "    public override Task<GetStockResponse> GetStock(GetStockRequest request, ServerCallContext context) =>",
+        "        request.Sku == \"KB-101\" ? Task.FromResult(new GetStockResponse { Sku = \"KB-101\", Available = 5 })",
+        "            : throw new RpcException(new Status(StatusCode.NotFound, \"unknown sku\"));",
+        "}"
+      ],
+      "hints": [
+        "Derive from `Interceptor` and override `UnaryServerHandler<TRequest, TResponse>`; register it with `AddGrpc(o => o.Interceptors.Add<GatewayInterceptor>())`.",
+        "Add the trailer **before** you check the key or call `continuation`, so it is there on every outcome. Trailers you add are sent even when an RpcException ends the call."
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        using var channel = DojoGrpc.Channel(http);",
+        "        var c = new InventoryService.InventoryServiceClient(channel);",
+        "        var keyed = new Metadata { { \"x-api-key\", \"dojo-key\" }, { \"x-request-id\", \"r-42\" } };",
+        "        await Dojo.TryAsync(\"a call with the key\", async () =>",
+        "        {",
+        "            using var call = c.GetStockAsync(new GetStockRequest { Sku = \"KB-101\" }, keyed, DateTime.UtcNow.AddSeconds(5));",
+        "            Dojo.Eq(\"answers\", 5, (await call.ResponseAsync).Available);",
+        "            Dojo.Eq(\"returns x-request-id in the trailers\", \"r-42\", call.GetTrailers().GetValue(\"x-request-id\"));",
+        "        });",
+        "        var noKey = await DojoGrpc.Fails(async () => await c.GetStockAsync(new GetStockRequest { Sku = \"KB-101\" }, new Metadata { { \"x-request-id\", \"r-43\" } }, DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Eq(\"no key: UNAUTHENTICATED\", StatusCode.Unauthenticated, noKey?.StatusCode ?? StatusCode.OK);",
+        "        Dojo.Eq(\"...and the request id is still in the trailers\", \"r-43\", noKey?.Trailers.GetValue(\"x-request-id\"));",
+        "        var wrongKey = await DojoGrpc.Fails(async () => await c.GetStockAsync(new GetStockRequest { Sku = \"KB-101\" }, new Metadata { { \"x-api-key\", \"guess\" } }, DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Eq(\"a wrong key: UNAUTHENTICATED\", StatusCode.Unauthenticated, wrongKey?.StatusCode ?? StatusCode.OK);",
+        "        Dojo.Check(\"without x-request-id, one is made up\", (wrongKey?.Trailers.GetValue(\"x-request-id\") ?? \"\").Length == 32, \"expected a 32-character id in the trailers\");",
+        "        var missing = await DojoGrpc.Fails(async () => await c.GetStockAsync(new GetStockRequest { Sku = \"NOPE\" }, keyed, DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Eq(\"the method's own errors still come through\", StatusCode.NotFound, missing?.StatusCode ?? StatusCode.OK);",
+        "    }",
+        "}"
+      ]
+    }
+  ]
+}

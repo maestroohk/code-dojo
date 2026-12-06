@@ -1,0 +1,260 @@
+{
+  "title": "Debugging from symptoms",
+  "summary": "The error messages gRPC and GraphQL teams see every week, what each one really means, and the tools that find the cause: logging categories, traces, grpcurl, Postman and Nitro.",
+  "minutes": 22,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The messages you will meet",
+      "body": [
+        "| You see | It usually means |",
+        "|---|---|",
+        "| `Status(StatusCode=\"Unimplemented\", Detail=\"Bad gRPC response. HTTP status code: 404\")` | nothing at that path answers gRPC at all: no service is mapped on this server, or a proxy routes the path elsewhere |",
+        "| `Status(StatusCode=\"Unimplemented\", Detail=\"Service is unimplemented.\")` | the server maps gRPC services, but not this one: forgotten `MapGrpcService<T>`, or the client's `.proto` has another **package** or service name |",
+        "| `... Detail=\"Method is unimplemented.\"` | the service exists, the method does not: the server runs an older `.proto` |",
+        "| `Bad gRPC response. Response protocol downgraded to HTTP/1.1.` | something in between (a proxy, an endpoint without HTTP/2) answered with HTTP/1.1 |",
+        "| `Bad gRPC response. Invalid content-type value: text/html` | you reached a web page (a load balancer's 404 or 502 page, a login redirect), not a gRPC server |",
+        "| `Request protocol 'HTTP/1.1' is not supported.` (in server logs) | a client called over HTTP/1.1: Kestrel's endpoint or the client needs HTTP/2 |",
+        "| `Status(StatusCode=\"Unknown\", Detail=\"Exception was thrown by handler.\")` | an exception nobody mapped (module 4) |",
+        "| `Status(StatusCode=\"Internal\", Detail=\"Error starting gRPC call. HttpRequestException: ...SSL...\")` | TLS: wrong certificate, `http://` vs `https://`, or a plaintext server |",
+        "| GraphQL `\"Unexpected Execution Error\"` | a resolver threw; production hides the message: read the server logs or turn on `IncludeExceptionDetails` in development |",
+        "| GraphQL `HC0046` / `HC0047` | introspection refused outside Development / the query's cost is over the limit |",
+        "",
+        "In every case, reproduce the call outside the application first (`grpcurl`, `curl`, Postman), so you know whether",
+        "the server or the client is at fault."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each symptom to its most likely cause.",
+      "pairs": [
+        [
+          "`Bad gRPC response. HTTP status code: 404` right after a deploy",
+          "the new server maps no gRPC service (`app.MapGrpcService<T>()` was lost)"
+        ],
+        [
+          "`Invalid content-type value: text/html`",
+          "the call reached a load balancer's error page"
+        ],
+        [
+          "`Response protocol downgraded to HTTP/1.1`",
+          "a proxy in the path does not speak HTTP/2"
+        ],
+        [
+          "`Method is unimplemented.` from one old server instance",
+          "that instance runs a build from before the method existed"
+        ],
+        [
+          "GraphQL `Unexpected Execution Error` in production",
+          "a resolver threw; the message is in the server's logs"
+        ]
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: seeing inside a call",
+      "body": "When the message is not enough, turn up the right logs, look at the trace, or replay the call by hand.",
+      "toolkit": [
+        {
+          "cmd": "Logging__LogLevel__Grpc=Debug dotnet run",
+          "what": "grpc-dotnet logs every call, status, deadline and message size under the `Grpc` category (server and client).",
+          "flags": [
+            [
+              "Logging__LogLevel__Grpc",
+              "Debug or Trace for the gRPC categories only"
+            ],
+            [
+              "Logging__LogLevel__Microsoft.AspNetCore.Hosting",
+              "Information shows protocol (HTTP/2) and status per request"
+            ]
+          ],
+          "example": "Logging__LogLevel__Grpc=Trace Logging__LogLevel__Microsoft.AspNetCore.Hosting=Information dotnet run",
+          "when": "a status or a protocol problem you cannot reproduce with grpcurl"
+        },
+        {
+          "cmd": "grpcurl -plaintext -v -H 'x-request-id: r-1' -d @ localhost:5000 shop.v1.OrderService/PlaceOrder < order.json",
+          "what": "Replay the exact request, with metadata, and see response headers and trailers.",
+          "flags": [
+            [
+              "-v",
+              "print headers and trailers"
+            ],
+            [
+              "-d @",
+              "read the request (or a stream of them) from stdin"
+            ],
+            [
+              "-format-error",
+              "print a failed status as JSON (with details)"
+            ]
+          ],
+          "example": "grpcurl -plaintext -v -format-error -d '{}' localhost:5000 shop.v1.OrderService/PlaceOrder",
+          "when": "deciding whether the server or the client is wrong"
+        },
+        {
+          "cmd": "builder.Services.AddGraphQLServer().ModifyRequestOptions(o => o.IncludeExceptionDetails = builder.Environment.IsDevelopment())",
+          "what": "Show resolver exception messages and stack traces in GraphQL errors, in development only.",
+          "flags": [
+            [
+              "IncludeExceptionDetails",
+              "message and stack trace in the error's extensions"
+            ],
+            [
+              "AddDiagnosticEventListener<T>()",
+              "hook into parsing, validation and every resolver for logging"
+            ]
+          ],
+          "example": "builder.Services.AddOpenTelemetry().WithTracing(t => t.AddHotChocolateInstrumentation().AddAspNetCoreInstrumentation());",
+          "when": "an \"Unexpected Execution Error\" in development",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "builder.Services.AddOpenTelemetry().WithTracing(t => t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation())",
+          "what": "Server spans for every gRPC call (with `rpc.system`, `rpc.service`, `rpc.method`, `rpc.grpc.status_code`) and client spans for outgoing calls; the observability topic covers the rest.",
+          "flags": [
+            [
+              "AddAspNetCoreInstrumentation",
+              "the server side of gRPC and GraphQL requests"
+            ],
+            [
+              "AddHttpClientInstrumentation",
+              "outgoing calls, including GrpcChannel's"
+            ]
+          ],
+          "example": "builder.Services.AddOpenTelemetry().WithTracing(t => t.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddOtlpExporter());",
+          "when": "a call is slow or fails somewhere in a chain of services",
+          "lang": "csharp"
+        }
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Clients behind the new company proxy get `Bad gRPC response. Response protocol downgraded to HTTP/1.1.` Direct calls from the same machine to the service work. Where do you look?",
+      "options": [
+        "The proxy: it must speak HTTP/2 end to end (or be bypassed); gRPC cannot work over a hop that downgrades to HTTP/1.1. gRPC-Web is the alternative when it cannot",
+        "The service's code",
+        "The .proto file",
+        "The client's deadline"
+      ],
+      "answer": 0,
+      "explain": "Direct calls working rules out the service. Proxies, API gateways and some corporate firewalls downgrade to HTTP/1.1; gRPC needs HTTP/2 framing and trailers on every hop."
+    },
+    {
+      "type": "code",
+      "framework": "web+grpc",
+      "mode": "fix",
+      "title": "\"Bad gRPC response. HTTP status code: 404\" after the refactoring",
+      "prompt": [
+        "After a refactoring, the orders service answers every call with:",
+        "",
+        "```text",
+        "Grpc.Core.RpcException: Status(StatusCode=\"Unimplemented\", Detail=\"Bad gRPC response. HTTP status code: 404\")",
+        "```",
+        "",
+        "and `PlaceOrder`, which used to answer `INVALID_ARGUMENT` for an empty cart, now answers `UNKNOWN`. Find both",
+        "regressions in `Program.cs` and fix them. (The `.proto` and the clients did not change.)"
+      ],
+      "proto": [
+        "syntax = \"proto3\";",
+        "package shop.orders.v1;",
+        "option csharp_namespace = \"Shop.Orders.V1\";",
+        "service OrderService {",
+        "  rpc GetOrder(GetOrderRequest) returns (Order);",
+        "  rpc PlaceOrder(PlaceOrderRequest) returns (Order);",
+        "}",
+        "message GetOrderRequest { int64 id = 1; }",
+        "message PlaceOrderRequest { repeated string skus = 1; }",
+        "message Order { int64 id = 1; repeated string skus = 2; }"
+      ],
+      "starter": [
+        "using Shop.Orders.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "builder.Services.AddSingleton<OrderStore>();",
+        "var app = builder.Build();",
+        "app.MapGet(\"/\", () => \"orders service\");",
+        "app.Run();",
+        "",
+        "public class OrderApi(OrderStore store) : OrderService.OrderServiceBase",
+        "{",
+        "    public override Task<Order> GetOrder(GetOrderRequest request, ServerCallContext context) =>",
+        "        Task.FromResult(store.Find(request.Id) ?? throw new RpcException(new Status(StatusCode.NotFound, $\"no order {request.Id}\")));",
+        "",
+        "    public override Task<Order> PlaceOrder(PlaceOrderRequest request, ServerCallContext context)",
+        "    {",
+        "        if (request.Skus.Count == 0) throw new ArgumentException(\"the cart is empty\");",
+        "        return Task.FromResult(store.Add(request.Skus));",
+        "    }",
+        "}",
+        "",
+        "public class OrderStore",
+        "{",
+        "    readonly List<Order> _orders = [];",
+        "    public Order? Find(long id) { lock (_orders) return _orders.FirstOrDefault(o => o.Id == id); }",
+        "    public Order Add(IEnumerable<string> skus)",
+        "    {",
+        "        lock (_orders) { var o = new Order { Id = _orders.Count + 1 }; o.Skus.AddRange(skus); _orders.Add(o); return o; }",
+        "    }",
+        "}"
+      ],
+      "solution": [
+        "using Shop.Orders.V1;",
+        "",
+        "var builder = WebApplication.CreateBuilder(args);",
+        "builder.Services.AddGrpc();",
+        "builder.Services.AddSingleton<OrderStore>();",
+        "var app = builder.Build();",
+        "app.MapGrpcService<OrderApi>();",
+        "app.MapGet(\"/\", () => \"orders service\");",
+        "app.Run();",
+        "",
+        "public class OrderApi(OrderStore store) : OrderService.OrderServiceBase",
+        "{",
+        "    public override Task<Order> GetOrder(GetOrderRequest request, ServerCallContext context) =>",
+        "        Task.FromResult(store.Find(request.Id) ?? throw new RpcException(new Status(StatusCode.NotFound, $\"no order {request.Id}\")));",
+        "",
+        "    public override Task<Order> PlaceOrder(PlaceOrderRequest request, ServerCallContext context)",
+        "    {",
+        "        if (request.Skus.Count == 0) throw new RpcException(new Status(StatusCode.InvalidArgument, \"the cart is empty\"));",
+        "        return Task.FromResult(store.Add(request.Skus));",
+        "    }",
+        "}",
+        "",
+        "public class OrderStore",
+        "{",
+        "    readonly List<Order> _orders = [];",
+        "    public Order? Find(long id) { lock (_orders) return _orders.FirstOrDefault(o => o.Id == id); }",
+        "    public Order Add(IEnumerable<string> skus)",
+        "    {",
+        "        lock (_orders) { var o = new Order { Id = _orders.Count + 1 }; o.Skus.AddRange(skus); _orders.Add(o); return o; }",
+        "    }",
+        "}"
+      ],
+      "hints": [
+        "A 404 for `/shop.orders.v1.OrderService/PlaceOrder` means no endpoint is mapped for it: which line maps a gRPC service?",
+        "`app.MapGrpcService<OrderApi>();`. And an `ArgumentException` is not an `RpcException`: grpc-dotnet turns it into UNKNOWN."
+      ],
+      "template": [
+        "{{CODE}}",
+        "static class DojoTests",
+        "{",
+        "    public static async Task Run(HttpClient http)",
+        "    {",
+        "        using var channel = DojoGrpc.Channel(http);",
+        "        var c = new OrderService.OrderServiceClient(channel);",
+        "        var placed = await DojoGrpc.Fails(async () => await c.PlaceOrderAsync(new PlaceOrderRequest { Skus = { \"KB-101\" } }, deadline: DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Check(\"PlaceOrder is implemented again\", placed is null, placed?.Status.ToString() ?? \"\");",
+        "        var empty = await DojoGrpc.Fails(async () => await c.PlaceOrderAsync(new PlaceOrderRequest(), deadline: DateTime.UtcNow.AddSeconds(5)));",
+        "        Dojo.Eq(\"an empty cart: INVALID_ARGUMENT, as before\", StatusCode.InvalidArgument, empty?.StatusCode ?? StatusCode.OK);",
+        "        var o = await c.GetOrderAsync(new GetOrderRequest { Id = 1 }, deadline: DateTime.UtcNow.AddSeconds(5));",
+        "        Dojo.Eq(\"GetOrder finds order 1\", new List<string> { \"KB-101\" }, o.Skus.ToList());",
+        "        var home = await http.GetAsync(\"/\");",
+        "        Dojo.Eq(\"the plain HTTP endpoint still works\", \"orders service\", await DojoWeb.Text(home));",
+        "    }",
+        "}"
+      ]
+    }
+  ]
+}

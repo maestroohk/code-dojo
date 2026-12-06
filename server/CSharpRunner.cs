@@ -11,10 +11,12 @@ public record Mark(string Name, bool Pass, string Detail);
 public record RunOutput(string Stdout, string Stderr, int ExitCode, bool TimedOut, bool Truncated, long Ms, List<Mark> Marks);
 
 /// <summary>A compiled learner program sitting in its own temp folder. Dispose deletes it.</summary>
-public sealed class Compiled(string dir, string dll, bool web = false, bool efCore = false, bool xunit = false, bool otel = false, bool anthropic = false) : IDisposable
+public sealed class Compiled(string dir, string dll, bool web = false, bool efCore = false, bool xunit = false, bool otel = false, bool anthropic = false, bool rpc = false) : IDisposable
 {
     /// <summary>Uses the Anthropic SDK (framework "anthropic"): larger CPU budget, and its calls to the fake API are captured (CSharpRunner.Ai.cs).</summary>
     public bool Anthropic => anthropic;
+    /// <summary>Uses gRPC or Hot Chocolate (CSharpRunner.Rpc.cs): a large library to JIT, so the larger CPU budget.</summary>
+    public bool Rpc => rpc;
     /// <summary>Uses the OpenTelemetry SDK (framework "otel"): larger CPU budget, and its telemetry is captured (CSharpRunner.Otel.cs).</summary>
     public bool Otel => otel;
     public string Dir => dir;
@@ -106,6 +108,7 @@ public sealed partial class CSharpRunner
             try { all.AddRange(_ef.Value.Refs); } catch { }      // no EF assemblies next to the server: intelligence still works for everything else
             try { all.AddRange(_tests.Value.Refs); } catch { }   // the same for the test libraries
             try { all.AddRange(_otel.Value.Refs); } catch { }    // and OpenTelemetry
+            try { all.AddRange(_rpc.Value.Refs); } catch { }     // and gRPC / Hot Chocolate
             return all;
         });
     }
@@ -429,7 +432,7 @@ public sealed partial class CSharpRunner
     /// <param name="xunit">Reference xUnit v3, NSubstitute, FakeTimeProvider and TestHost, and give the program xUnit's entry point
     /// (framework "xunit"): running it runs every test in it (RunTests, ReadXunit). Top-level statements still win as the entry point.</param>
     public (Compiled? Program, List<Diag> Diagnostics) Compile(string code, string? template = null, bool web = false, bool live = false, bool efCore = false,
-        IEnumerable<(string Path, string Text)>? extra = null, bool xunit = false, bool otel = false, bool anthropic = false)
+        IEnumerable<(string Path, string Text)>? extra = null, bool xunit = false, bool otel = false, bool anthropic = false, string? rpc = null)
     {
         var tree = CSharpSyntaxTree.ParseText(BuildSource(code, template), Parse, path: "Source.cs", encoding: Encoding.UTF8);
         web |= live;
@@ -468,6 +471,15 @@ public sealed partial class CSharpRunner
             refs = (refs == _refs ? _webRefs : refs).Concat(aiLib.Refs);
             trees = web && !xunit ? [.. trees, aiLib.Support, aiLib.WebSupport] : web ? [.. trees, aiLib.Support] : [.. trees, aiLib.Support, aiLib.ConsoleSupport];
         }
+        RpcLib? rpcLib = null;
+        if (HasRpc(rpc) && !live)
+        {
+            rpcLib = _rpc.Value;
+            refs = (refs == _refs ? _webRefs : refs).Concat(rpcLib.Refs);
+            trees = [.. trees, rpcLib.Support];
+            if (HasGrpc(rpc)) trees = [.. trees, rpcLib.Grpc];
+            if (HasGraphQL(rpc)) trees = [.. trees, rpcLib.GraphQL];
+        }
         if (extra is not null)
             trees = [.. trees, .. extra.Select(e => CSharpSyntaxTree.ParseText(e.Text, Parse, path: e.Path, encoding: Encoding.UTF8))];
         var comp = CSharpCompilation.Create("Exercise", trees, refs,
@@ -502,13 +514,13 @@ public sealed partial class CSharpRunner
             try { Directory.Delete(dir, true); } catch { }
             return (null, diags);
         }
-        File.WriteAllText(Path.Combine(dir, "Exercise.runtimeconfig.json"),
-            tests is not null ? TestRuntimeConfig(tests, efCore ? _ef.Value.Dir : null, otelLib?.Dir, aiLib?.Dir)
+        var runtimeConfig = tests is not null ? TestRuntimeConfig(tests, efCore ? _ef.Value.Dir : null, otelLib?.Dir, aiLib?.Dir)
             : aiLib is not null ? AiRuntimeConfig(aiLib.Dir, efCore ? _ef.Value.Dir : null)
             : otelLib is not null ? OtelRuntimeConfig(otelLib, efCore ? _ef.Value.Dir : null)
-            : efCore ? _ef.Value.RuntimeConfig : web ? _webRuntimeConfig : _runtimeConfig);
+            : efCore ? _ef.Value.RuntimeConfig : web ? _webRuntimeConfig : _runtimeConfig;
+        File.WriteAllText(Path.Combine(dir, "Exercise.runtimeconfig.json"), rpcLib is null ? runtimeConfig : WithRpcDir(runtimeConfig, rpcLib.Dir));
         // A test assembly is not a web server: its tests host the app themselves (TestServer), so no port is handed out.
-        return (new Compiled(dir, dll, web && tests is null, efCore, tests is not null, otelLib is not null, aiLib is not null), diags);
+        return (new Compiled(dir, dll, web && tests is null, efCore, tests is not null, otelLib is not null, aiLib is not null, rpcLib is not null), diags);
     }
 
     string TestRuntimeConfig(TestLib tests, string? efDir, string? otelDir = null, string? aiDir = null)
@@ -608,7 +620,7 @@ public sealed partial class CSharpRunner
     public async Task<RunOutput> Run(Compiled program, string? stdin, int wallMs = WallLimitMs, int cpuMs = CpuLimitMs)
     {
         // xUnit's runner JITs a fair amount before the first test, like EF Core: the same larger CPU budget.
-        if ((program.EfCore || program.Xunit || program.Otel || program.Anthropic) && cpuMs == CpuLimitMs) cpuMs = EfCpuLimitMs;
+        if ((program.EfCore || program.Xunit || program.Otel || program.Anthropic || program.Rpc) && cpuMs == CpuLimitMs) cpuMs = EfCpuLimitMs;
         await Gate.WaitAsync();
         try
         {
@@ -907,7 +919,11 @@ public sealed partial class CSharpRunner
                     Environment.Exit(0);
                 }
 
-                using var http = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(5) };
+                // gRPC steps serve HTTP/2 only (DojoGrpc): then the tests speak HTTP/2 too.
+                var h2 = Environment.GetEnvironmentVariable("Kestrel__EndpointDefaults__Protocols") == "Http2";
+                using var http = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(5),
+                    DefaultRequestVersion = h2 ? HttpVersion.Version20 : HttpVersion.Version11,
+                    DefaultVersionPolicy = h2 ? HttpVersionPolicy.RequestVersionExact : HttpVersionPolicy.RequestVersionOrLower };
                 var tests = System.Reflection.Assembly.GetEntryAssembly()?.GetType("DojoTests")?.GetMethod("Run",
                     System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
                 try

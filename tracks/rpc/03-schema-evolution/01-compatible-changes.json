@@ -1,0 +1,239 @@
+{
+  "title": "Compatible changes",
+  "summary": "Old clients and new servers (and the other way round) must keep understanding each other: what is safe, what only looks safe, reserved, and unknown fields that survive a proxy.",
+  "minutes": 20,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Two directions of compatibility",
+      "body": [
+        "You never deploy every client and server at the same moment. During a rollout (and for months, with mobile apps",
+        "and partners) old and new versions of a schema talk to each other in **both** directions:",
+        "",
+        "- **Backward compatible**: new code reads data written by old code (a new server, an old client's request).",
+        "- **Forward compatible**: old code reads data written by new code (an old client, a new server's reply; an old",
+        "  consumer, a new producer's event).",
+        "",
+        "Protobuf is designed for both, *if* you follow its rules:",
+        "",
+        "1. A field's **number and type are forever**. Never change them, never reuse a number.",
+        "2. **Adding** a field is safe: old readers skip it (and keep it as an *unknown field*); new readers see the default",
+        "   when old writers leave it out.",
+        "3. **Removing** a field is safe on the wire only if you `reserve` its number and name, so nobody reuses them.",
+        "4. Old readers must cope with **defaults** for new fields, and with **enum numbers they do not know** (they read the",
+        "   number; in C# the property holds an undefined enum value)."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The orders service (server) is upgraded to schema v2, which adds `string coupon = 7;` to `Order`. The mobile app still has v1. Which direction of compatibility does the app reading v2 replies need?",
+      "options": ["Forward compatibility: old code reading data written with the newer schema", "Backward compatibility", "Neither: the server translates", "Both, and it is impossible"],
+      "answer": 0,
+      "explain": "The app (old) reads what the server (new) wrote: forward. It works because a v1 parser skips field 7 by its wire type."
+    },
+    {
+      "type": "learn",
+      "title": "See it: a v1 reader gets v2 bytes",
+      "body": [
+        "The message is written with v2 (it has `coupon = 7` and `channel` renamed from `source`). The lower panel reads the",
+        "very same bytes with v1. Field 7 is unknown there: v1 skips it by its wire type (LEN: read the length, jump) and",
+        "keeps the bytes. Field 3 is still understood, under its old name. Try giving v2 a field number that v1 uses with",
+        "another type, and see what the old reader makes of it."
+      ],
+      "rpcviz": {
+        "kind": "wire",
+        "type": "Order",
+        "openProto": true,
+        "proto": [
+          "syntax = \"proto3\";",
+          "package shop.v1;",
+          "// v2",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2;",
+          "  string channel = 3;      // renamed from source",
+          "  string coupon = 7;       // new in v2",
+          "}"
+        ],
+        "json": { "id": 1042, "totalCents": 12900, "channel": "app", "coupon": "SPRING" },
+        "readAs": {
+          "label": "v1 of the schema (an old client)",
+          "type": "Order",
+          "proto": [
+            "syntax = \"proto3\";",
+            "package shop.v1;",
+            "// v1",
+            "message Order {",
+            "  int64 id = 1;",
+            "  int64 total_cents = 2;",
+            "  string source = 3;",
+            "}"
+          ]
+        }
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "A pull request changes `orders.proto`. Which changes keep old and new peers working on the wire?",
+      "buckets": ["Safe on the wire", "Breaks peers"],
+      "items": [
+        ["Add `string coupon = 7;`", 0],
+        ["Remove field 5 and add `reserved 5; reserved \"gift_note\";`", 0],
+        ["Change `int32 quantity = 2;` to `string quantity = 2;`", 1],
+        ["Renumber `string sku = 1;` to `string sku = 10;`", 1],
+        ["Delete field 5 and later add `bool express = 5;`", 1],
+        ["Add a value `ORDER_STATUS_REFUNDED = 4;` to the enum", 0],
+        ["Move an existing field `string note = 6;` into a new `oneof`", 1],
+        ["Rename `string source = 3;` to `string channel = 3;`", 0]
+      ],
+      "explain": "Renaming is safe for **binary** peers but breaks the JSON mapping and source code, so treat it as breaking for public APIs. Adding an enum value is safe on the wire, but old code must handle a number it has no name for. Moving a field into a oneof changes what setting a sibling does (it clears it), so readers can lose data."
+    },
+    {
+      "type": "learn",
+      "title": "reserved: tombstones for numbers and names",
+      "body": [
+        "When you delete a field, leave a tombstone so nobody reuses the number (old clients would read the new field as",
+        "the old one, with the old type and meaning) or the name (JSON clients would):",
+        "",
+        "```protobuf",
+        "message Order {",
+        "  reserved 5, 9 to 11;            // numbers that must never come back",
+        "  reserved \"gift_note\", \"legacy_ref\";   // and their names (string literals, in proto3)",
+        "  int64 id = 1;",
+        "  ...",
+        "}",
+        "```",
+        "",
+        "protoc **refuses** to compile a field that uses a reserved number or name, so the mistake is caught at build time",
+        "instead of in production. Enums take `reserved` too.",
+        "",
+        "Before you delete a field, also ask: is it still *read* anywhere? A consumer that relied on it now gets the",
+        "default (0, `\"\"`, `null`) without any error. Deprecate first (`[deprecated = true]`), remove later."
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "`gift_note` (field 5) is being removed. Make sure neither its number nor its name can come back.",
+      "code": [
+        "message Order {",
+        "  __1__ 5;",
+        "  __1__ __2__;",
+        "  int64 id = 1;",
+        "  int64 total_cents = 2;",
+        "  string channel = 3;",
+        "}"
+      ],
+      "blanks": ["reserved", "\"gift_note\""],
+      "bank": ["deprecated", "gift_note", "removed", "5 to max"],
+      "explain": "In proto3 reserved names are string literals. `5 to max` would reserve every number from 5 up, which blocks future fields."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A gateway service uses **v1** of `Order`. It reads each order, sets `total_cents` after a currency conversion, and writes it on to the next service, which uses **v2** (with `coupon = 7`). Does the coupon survive the gateway?",
+      "options": [
+        "Yes: Google.Protobuf keeps fields it does not know as unknown fields and writes them back when it serializes the message",
+        "No: v1 drops every field it does not know",
+        "Only if the gateway uses JSON",
+        "Only if the coupon is reserved in v1"
+      ],
+      "answer": 0,
+      "explain": "Since protobuf 3.5, all official runtimes preserve unknown fields through parse and serialize. It stops working the moment the gateway copies data into its own new message (or goes through JSON, which has no names for unknown fields). The next exercise proves it."
+    },
+    {
+      "type": "code",
+      "framework": "grpc",
+      "title": "Prove the coupon survives a v1 gateway",
+      "prompt": [
+        "Both versions of the schema are compiled into your program, in different C# namespaces:",
+        "",
+        "```protobuf",
+        "// orders_v1.proto  (namespace Shop.V1)            // orders_v2.proto  (namespace Shop.V2)",
+        "message Order {                                     message Order {",
+        "  int64 id = 1;                                      int64 id = 1;",
+        "  int64 total_cents = 2;                             int64 total_cents = 2;",
+        "  string source = 3;                                 string channel = 3;",
+        "}                                                    string coupon = 7;",
+        "                                                   }",
+        "```",
+        "",
+        "The gateway only has v1. Write `byte[] Convert(byte[] v2Bytes, decimal rate)`: parse the bytes as a **v1** order,",
+        "multiply `total_cents` by `rate` (round to whole cents, away from zero), and return the bytes of that same message.",
+        "",
+        "Then write `byte[] ConvertBroken(byte[] v2Bytes, decimal rate)`, the version a teammate wrote: it builds a **new**",
+        "v1 `Order` and copies the three fields it knows. The tests show what that loses."
+      ],
+      "proto": {
+        "orders_v1.proto": [
+          "syntax = \"proto3\";",
+          "package shop.v1;",
+          "option csharp_namespace = \"Shop.V1\";",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2;",
+          "  string source = 3;",
+          "}"
+        ],
+        "orders_v2.proto": [
+          "syntax = \"proto3\";",
+          "package shop.v2;",
+          "option csharp_namespace = \"Shop.V2\";",
+          "message Order {",
+          "  int64 id = 1;",
+          "  int64 total_cents = 2;",
+          "  string channel = 3;",
+          "  string coupon = 7;",
+          "}"
+        ]
+      },
+      "starter": [
+        "using V1 = Shop.V1;",
+        "",
+        "byte[] Convert(byte[] v2Bytes, decimal rate)",
+        "{",
+        "    return v2Bytes;",
+        "}",
+        "",
+        "byte[] ConvertBroken(byte[] v2Bytes, decimal rate)",
+        "{",
+        "    return v2Bytes;",
+        "}"
+      ],
+      "solution": [
+        "using V1 = Shop.V1;",
+        "",
+        "byte[] Convert(byte[] v2Bytes, decimal rate)",
+        "{",
+        "    var order = V1.Order.Parser.ParseFrom(v2Bytes);",
+        "    order.TotalCents = (long)Math.Round(order.TotalCents * rate, MidpointRounding.AwayFromZero);",
+        "    return order.ToByteArray();",
+        "}",
+        "",
+        "byte[] ConvertBroken(byte[] v2Bytes, decimal rate)",
+        "{",
+        "    var old = V1.Order.Parser.ParseFrom(v2Bytes);",
+        "    var copy = new V1.Order { Id = old.Id, Source = old.Source,",
+        "        TotalCents = (long)Math.Round(old.TotalCents * rate, MidpointRounding.AwayFromZero) };",
+        "    return copy.ToByteArray();",
+        "}"
+      ],
+      "hints": [
+        "`V1.Order.Parser.ParseFrom(v2Bytes)`, change `TotalCents`, then `ToByteArray()` on that same object.",
+        "`(long)Math.Round(order.TotalCents * rate, MidpointRounding.AwayFromZero)`. For the broken one, `new V1.Order { Id = ..., Source = ..., TotalCents = ... }`."
+      ],
+      "template": [
+        "{{CODE}}",
+        "var dojoIn = new Shop.V2.Order { Id = 1042, TotalCents = 12900, Channel = \"app\", Coupon = \"SPRING\" }.ToByteArray();",
+        "var dojoOut = Shop.V2.Order.Parser.ParseFrom(Convert(dojoIn, 1.1m));",
+        "Dojo.Eq(\"the total is converted (12900 x 1.1)\", 14190L, dojoOut.TotalCents);",
+        "Dojo.Eq(\"the v2 coupon survives the v1 gateway\", \"SPRING\", dojoOut.Coupon);",
+        "Dojo.Eq(\"the renamed field still arrives (number 3)\", \"app\", dojoOut.Channel);",
+        "var dojoBad = Shop.V2.Order.Parser.ParseFrom(ConvertBroken(dojoIn, 1.1m));",
+        "Dojo.Eq(\"ConvertBroken converts the total too\", 14190L, dojoBad.TotalCents);",
+        "Dojo.Eq(\"...but copying into a new message drops the coupon\", \"\", dojoBad.Coupon);",
+        "Dojo.Eq(\"rounding: 999 x 1.5 = 1498.5 -> 1499\", 1499L, Shop.V2.Order.Parser.ParseFrom(Convert(new Shop.V2.Order { TotalCents = 999 }.ToByteArray(), 1.5m)).TotalCents);"
+      ],
+      "explain": "This is the most common way unknown-field preservation is lost in real systems: mapping into a new object (a DTO, a new message, a JSON round trip). Gateways, proxies and consumers that forward messages should modify the parsed message in place, or update their schema first."
+    }
+  ]
+}
