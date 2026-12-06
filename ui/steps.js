@@ -25,6 +25,7 @@ import { tfPlan } from './tfplan.js';
 import { archVisuals } from './archviz.js';
 import { azViz } from './azviz.js';
 import { sqlVisuals, withSqlVisuals, sqlPlanButton } from './sqlviz.js';
+import { problemExtras } from './interview.js';   // interview problems: timed practice link, reference + trace after solving
 
 export const DRAG_TYPES = new Set(['order', 'blanks', 'match', 'sort']);
 
@@ -765,6 +766,7 @@ function code(step, ctx) {
           : 'No starter, no hints, no autocomplete, no solution to reveal. Same tests as before. Write what you remember.')),
       timer) : null;
   const promptEl = prompt(step);
+  const extra = step.problem && !cold ? problemExtras(step) : null;
   const toolsEl = h('div.code-tools', !step.template && runBtn, step.setup && dataBtn, step.setup && step.plan && sqlPlanButton(step, () => editor.value, panel), resetBtn, status, h('span.spacer'), h('span.muted.small', 'Ctrl + Enter to check · Ctrl + Shift + F: large view'));
   const el = h(`div.code-step${cold ? '.cold' : ''}`,
     coldBanner,
@@ -776,7 +778,8 @@ function code(step, ctx) {
     promptEl,
     editor.el,
     toolsEl,
-    panel);
+    panel,
+    extra?.el);
 
   return {
     el,
@@ -790,7 +793,7 @@ function code(step, ctx) {
         passed = r.passed;
         const ms = Date.now() - started;
         const late = cold && overTime(ms, step.timeLimit);
-        if (r.passed) { passedMs = ms; tick(); if (interval) clearInterval(interval); ctx.onPassed?.(editor.value, { cold, ms, inTime: !late }); editor.popIn(); }
+        if (r.passed) { extra?.solved(); passedMs = ms; tick(); if (interval) clearInterval(interval); ctx.onPassed?.(editor.value, { cold, ms, inTime: !late }); editor.popIn(); }
         const failed = r.tests.filter(t => !t.pass).length;
         return {
           correct: r.passed, overTime: r.passed && late,
