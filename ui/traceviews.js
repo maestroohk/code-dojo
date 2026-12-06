@@ -6,6 +6,7 @@
 //   "stack": "st"                       a stack drawn upright, top first (Stack<T>, or a List<T> used as one)
 //   "queue": "q"                        a queue or deque, front on the left (Queue<T>, LinkedList<T>, List<T>)
 //   "table": "dp", "cell": ["i", "j"], "labels": ["a", "b"]   a DP table filling in; labels: strings along the sides
+//   "cols": "abc..."                    literal column headers instead (a trie's next[node, letter] table)
 //   "heap": "pq", "arity": 2            a heap array drawn as a tree (PriorityQueue is 4-ary, found automatically)
 //   "forest": "parent"                  a union-find parent array drawn as trees
 //   "chains": ["prev", "curr"]          linked lists whose ToString() is "1 -> 2 -> 3"
@@ -93,7 +94,8 @@ function tableView(view, step, prev) {
     return chars && chars.length + 1 === len ? ['∅', ...chars] : null;
   };
   const rl = view.labels ? label(view.labels[0], v.rows.length) : null;
-  const cl = view.labels ? label(view.labels[1], v.rows[0]?.length || 0) : null;
+  // "cols": literal column headers (a trie's letters), else labels from a string variable (a DP table), else indexes
+  const cl = view.cols ? [...view.cols] : view.labels ? label(view.labels[1], v.rows[0]?.length || 0) : null;
   const head = h('tr', h('th'), (v.rows[0] || []).map((_, j) => h(`th${j === cj ? '.on' : ''}`, cl ? cl[j] : j)));
   const body = v.rows.map((row, i) => h('tr', h(`th${i === ci ? '.on' : ''}`, rl ? rl[i] : i),
     row.map((c, j) => h(`td${i === ci && j === cj ? '.cur' : ''}${before?.[i]?.[j] !== undefined && before[i][j] !== c ? '.changed' : ''}`, strip(c)))));

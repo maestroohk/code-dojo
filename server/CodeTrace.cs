@@ -95,6 +95,7 @@ public static class CodeTrace
                             // A jagged array or a list of lists: also send it as rows, for tables.
                             if (list.Count > 0 && list.All(x => x is not string && x is System.Collections.ICollection))
                                 rows = list.Take(20).Select(x => ((System.Collections.IEnumerable)x!).Cast<object?>().Take(30).Select(Dojo.Show).ToArray()).ToArray();
+                            if (rows is not null) items = null;   // a table: the rows carry it (and the trace output stays small)
                             kind = generic switch
                             {
                                 "Stack`1" => "stack", "Queue`1" => "queue", "LinkedList`1" => "deque",

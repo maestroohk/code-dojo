@@ -71,7 +71,9 @@ export function codeTrace(spec, { editable = false } = {}) {
         h('span.ct-name', v.n),
         v.items
           ? h('span.ct-boxes', v.items.length ? v.items.map((it, k) => h(`span.ct-box${prevItems[k] !== undefined && prevItems[k] !== it ? '.changed' : ''}`, h('span.ct-idx', k), it)) : h('span.muted', 'empty'))
-          : h('span.ct-val', v.t));
+          : v.rows   // a 2D array or a jagged one: one row of boxes per row
+            ? h('span.ct-rows', v.rows.map((row, r) => h('span.ct-boxes', h('span.ct-idx.ct-ridx', r), row.map((it, k) => h('span.ct-box', h('span.ct-idx', k), it)))))
+            : h('span.ct-val', v.t));
     }) : [h('span.muted.small', 'No variables yet.')]));
 
     views?.paint(data.steps, at);
