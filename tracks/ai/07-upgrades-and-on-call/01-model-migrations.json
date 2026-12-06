@@ -1,0 +1,260 @@
+{
+  "title": "Migrating to a new model",
+  "summary": "What breaks when you change the model id, how to rewrite old requests for current models, and how to roll the new model out to a slice of users with a switch to send everyone back.",
+  "minutes": 16,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "What breaks when you change one string",
+      "body": [
+        "Changing `model` from an older Claude to `claude-opus-5-5` is one line and several breaking changes:",
+        "",
+        "| Old request | On Claude Opus 5.5 | Do instead |",
+        "|---|---|---|",
+        "| `temperature`, `top_p`, `top_k` | 400 | remove; steer with the prompt and effort |",
+        "| `thinking: {type: \"enabled\", budget_tokens}` | 400 | remove `thinking` (adaptive is always on); set `output_config.effort` |",
+        "| `thinking: {type: \"disabled\"}` | 400 | remove it; effort `low` for speed |",
+        "| a trailing `assistant` message (prefill) | 400 | structured outputs (`output_config.format`) |",
+        "| `tool_choice` `any` or `tool` | 400 | `auto`, ask for the tool in the prompt, `strict: true` |",
+        "| editing earlier turns that have thinking blocks | 400 or lost reasoning | keep history append-only; redact before the first send |",
+        "",
+        "And changes that do not error: Claude Haiku 5.5 counts about **30% more tokens** for the same text than Haiku 4.5",
+        "(budgets and costs move); prompts tuned for one model may need retuning; the cache minimum differs by model.",
+        "",
+        "The process seniors follow: **pin** exact model ids in configuration; run the **eval set** on the new model (accuracy,",
+        "cost, latency); fix the request; roll out to a **few percent** of users with a **kill switch**; watch error, refusal,",
+        "`max_tokens` and cost dashboards; then widen."
+      ],
+      "toolkit": [
+        {
+          "cmd": "\"Claude:Model\": \"claude-opus-5-5\"",
+          "what": "The model id lives in configuration, per feature, so an upgrade or a rollback is a config change.",
+          "flags": [
+            [
+              "pin exact ids",
+              "never \"latest\" in production"
+            ],
+            [
+              "per feature",
+              "triage on Haiku, the assistant on Opus"
+            ]
+          ],
+          "example": "var model = cfg[$\"Claude:{feature}:Model\"] ?? \"claude-opus-5-5\";",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "GET /v1/models/{id}",
+          "what": "Read a model's context window, max output and supported features at run time.",
+          "flags": [
+            [
+              "max_input_tokens",
+              "the context window"
+            ],
+            [
+              "capabilities",
+              "effort levels, structured outputs, thinking types"
+            ]
+          ],
+          "example": "var one = await client.Models.Retrieve(\"claude-opus-5-5\");",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "SHA256(userId) % 100 < canaryPercent",
+          "what": "A stable canary: the same user always gets the same model during a rollout.",
+          "flags": [
+            [
+              "stable",
+              "no flip-flopping answers in one conversation"
+            ],
+            [
+              "kill switch",
+              "one config flag sends everyone back"
+            ]
+          ],
+          "example": "BitConverter.ToUInt32(SHA256.HashData(Encoding.UTF8.GetBytes(userId)), 0) % 100",
+          "lang": "csharp"
+        }
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the old parameter to its replacement on Claude Opus 5.5.",
+      "pairs": [
+        [
+          "`temperature: 0.2`",
+          "Remove it"
+        ],
+        [
+          "`budget_tokens: 8000`",
+          "`output_config.effort`"
+        ],
+        [
+          "Prefill `{` as the assistant",
+          "`output_config.format` with a JSON schema"
+        ],
+        [
+          "`tool_choice: any`",
+          "`tool_choice: auto` plus the prompt"
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Migrate an old request",
+      "prompt": [
+        "A dozen services build raw request bodies for an old model. Write `static JsonObject Migrate(JsonObject old, string newModel)`",
+        "that returns a **copy** fit for current models:",
+        "",
+        "- set `model` to `newModel`; remove `temperature`, `top_p` and `top_k`;",
+        "- `thinking` `enabled` with `budget_tokens`: remove `thinking` and set `output_config.effort` from the budget: under",
+        "  4,000 `low`, under 16,000 `medium`, otherwise `high`; `thinking` `disabled`: remove it, effort `low`. Never overwrite",
+        "  an effort that is already set (keep other `output_config` fields);",
+        "- a trailing `assistant` message (prefill): remove it;",
+        "- `tool_choice` `any` or `tool`: replace with `{\"type\": \"auto\"}`.",
+        "",
+        "The tests send the migrated bodies to the fake API, which rejects exactly what the real one rejects."
+      ],
+      "starter": [
+        "static JsonObject Migrate(JsonObject old, string newModel)",
+        "{",
+        "    var r = (JsonObject)old.DeepClone();",
+        "    r[\"model\"] = newModel;",
+        "    // TODO",
+        "    return r;",
+        "}"
+      ],
+      "solution": [
+        "static JsonObject Migrate(JsonObject old, string newModel)",
+        "{",
+        "    var r = (JsonObject)old.DeepClone();",
+        "    r[\"model\"] = newModel;",
+        "    foreach (var p in new[] { \"temperature\", \"top_p\", \"top_k\" }) r.Remove(p);",
+        "    string? effort = null;",
+        "    if (r[\"thinking\"] is JsonObject thinking)",
+        "    {",
+        "        var type = (string?)thinking[\"type\"];",
+        "        if (type == \"enabled\")",
+        "        {",
+        "            var budget = (int?)thinking[\"budget_tokens\"] ?? 0;",
+        "            effort = budget < 4000 ? \"low\" : budget < 16000 ? \"medium\" : \"high\";",
+        "        }",
+        "        else if (type == \"disabled\") effort = \"low\";",
+        "        r.Remove(\"thinking\");",
+        "    }",
+        "    if (effort is not null)",
+        "    {",
+        "        var config = r[\"output_config\"] as JsonObject ?? new JsonObject();",
+        "        config[\"effort\"] ??= effort;",
+        "        r[\"output_config\"] = config;",
+        "    }",
+        "    if (r[\"messages\"] is JsonArray messages && messages.Count > 0 && (string?)messages[^1]?[\"role\"] == \"assistant\")",
+        "        messages.RemoveAt(messages.Count - 1);",
+        "    if ((string?)r[\"tool_choice\"]?[\"type\"] is \"any\" or \"tool\")",
+        "        r[\"tool_choice\"] = new JsonObject { [\"type\"] = \"auto\" };",
+        "    return r;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "async Task<int> Send(JsonObject body)",
+        "{",
+        "    var fake = new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"ok\")));",
+        "    using var req = new HttpRequestMessage(HttpMethod.Post, \"https://api.anthropic.com/v1/messages\") { Content = new StringContent(body.ToJsonString(), Encoding.UTF8, \"application/json\") };",
+        "    req.Headers.Add(\"x-api-key\", \"test-key-123\");",
+        "    req.Headers.Add(\"anthropic-version\", \"2026-10-21\");",
+        "    var res = await fake.Http().SendAsync(req);",
+        "    if ((int)res.StatusCode != 200) Console.WriteLine(await res.Content.ReadAsStringAsync());",
+        "    return (int)res.StatusCode;",
+        "}",
+        "JsonObject J(string s) => JsonNode.Parse(s)!.AsObject();",
+        "var chat = J(\"\"\"{\"model\":\"claude-opus-4-5\",\"max_tokens\":1024,\"temperature\":0.3,\"top_p\":0.9,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}\"\"\");",
+        "var reasoning = J(\"\"\"{\"model\":\"claude-opus-4-5\",\"max_tokens\":20000,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":10000},\"messages\":[{\"role\":\"user\",\"content\":\"Plan the migration\"}]}\"\"\");",
+        "var extract = J(\"\"\"{\"model\":\"claude-opus-4-5\",\"max_tokens\":512,\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"medium\"},\"messages\":[{\"role\":\"user\",\"content\":\"Extract the date\"},{\"role\":\"assistant\",\"content\":\"{\"}]}\"\"\");",
+        "var tools = J(\"\"\"{\"model\":\"claude-opus-4-5\",\"max_tokens\":512,\"tool_choice\":{\"type\":\"tool\",\"name\":\"lookup\"},\"tools\":[{\"name\":\"lookup\",\"description\":\"Look up an order\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}}],\"messages\":[{\"role\":\"user\",\"content\":\"Where is A-1?\"}]}\"\"\");",
+        "foreach (var (name, body) in new[] { (\"chat\", chat), (\"reasoning\", reasoning), (\"extract\", extract), (\"tools\", tools) })",
+        "    Dojo.Eq($\"the {name} request is accepted after migration\", 200, await Send(Migrate(body, \"claude-opus-5-5\")));",
+        "Dojo.Eq(\"the input is not changed\", 0.3, (double?)chat[\"temperature\"] ?? 0);",
+        "Dojo.Eq(\"budget 10,000 becomes effort medium\", \"medium\", (string?)Migrate(reasoning, \"claude-opus-5-5\")[\"output_config\"]?[\"effort\"]);",
+        "Dojo.Eq(\"budget 2,000 becomes effort low\", \"low\", (string?)Migrate(J(\"\"\"{\"model\":\"x\",\"max_tokens\":5000,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2000},\"messages\":[]}\"\"\"), \"claude-opus-5-5\")[\"output_config\"]?[\"effort\"]);",
+        "Dojo.Eq(\"budget 32,000 becomes effort high\", \"high\", (string?)Migrate(J(\"\"\"{\"model\":\"x\",\"max_tokens\":64000,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":32000},\"messages\":[]}\"\"\"), \"claude-opus-5-5\")[\"output_config\"]?[\"effort\"]);",
+        "Dojo.Eq(\"an effort already set is kept\", \"medium\", (string?)Migrate(extract, \"claude-opus-5-5\")[\"output_config\"]?[\"effort\"]);",
+        "Dojo.Eq(\"the prefill is removed\", 1, (Migrate(extract, \"claude-opus-5-5\")[\"messages\"] as JsonArray)?.Count ?? -1);",
+        "Dojo.Eq(\"tool_choice becomes auto\", \"auto\", (string?)Migrate(tools, \"claude-opus-5-5\")[\"tool_choice\"]?[\"type\"]);"
+      ],
+      "hints": [
+        "`foreach (var p in new[] { \"temperature\", \"top_p\", \"top_k\" }) r.Remove(p);`",
+        "Read `thinking` as a `JsonObject`; compute the effort; `r.Remove(\"thinking\")`; then `config[\"effort\"] ??= effort;`.",
+        "`messages.RemoveAt(messages.Count - 1)` when the last role is `assistant`; `r[\"tool_choice\"] = new JsonObject { [\"type\"] = \"auto\" }`."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The eval says the new model is as accurate, 30% cheaper and a bit slower. What is the next step?",
+      "options": [
+        "Roll it out to a few percent of users behind a config switch and watch errors, refusals, max_tokens rate and cost",
+        "Switch everyone at once: the eval passed",
+        "Wait for a perfect eval score",
+        "Switch only the system prompt"
+      ],
+      "answer": 0,
+      "explain": "Evals catch quality regressions you thought of; a canary catches the rest (latency at peak, new refusal patterns, a client that parses text strictly). Keep the rollback one flag away."
+    },
+    {
+      "type": "code",
+      "title": "A stable canary with a kill switch",
+      "prompt": [
+        "Write `static string ModelFor(IConfiguration cfg, string userId)`:",
+        "",
+        "- `Claude:Model` is the current model, `Claude:Candidate` the new one, `Claude:CandidatePercent` (0 to 100) the rollout;",
+        "- a user is in the canary when the first 4 bytes of `SHA256(UTF-8 userId)` as a `uint` (`BitConverter.ToUInt32(hash, 0)`)",
+        "  modulo 100 is below the percent: the same user always gets the same model;",
+        "- `Claude:Rollback` `true` sends **everyone** to the current model;",
+        "- no candidate configured, or an unreadable percent: the current model."
+      ],
+      "starter": [
+        "static string ModelFor(IConfiguration cfg, string userId)",
+        "{",
+        "    return cfg[\"Claude:Model\"]!;",
+        "}"
+      ],
+      "solution": [
+        "static string ModelFor(IConfiguration cfg, string userId)",
+        "{",
+        "    var current = cfg[\"Claude:Model\"] ?? throw new InvalidOperationException(\"Claude:Model is not configured\");",
+        "    var candidate = cfg[\"Claude:Candidate\"];",
+        "    if (string.IsNullOrEmpty(candidate) || cfg[\"Claude:Rollback\"] == \"true\") return current;",
+        "    if (!int.TryParse(cfg[\"Claude:CandidatePercent\"], out var percent)) return current;",
+        "    var hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(userId));",
+        "    return BitConverter.ToUInt32(hash, 0) % 100 < percent ? candidate : current;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "IConfiguration C(params (string, string?)[] kv) => new ConfigurationBuilder().AddInMemoryCollection(kv.Select(x => new KeyValuePair<string, string?>(x.Item1, x.Item2))).Build();",
+        "var users = Enumerable.Range(0, 2000).Select(i => \"user-\" + i).ToList();",
+        "var ten = C((\"Claude:Model\", \"claude-sonnet-5-5\"), (\"Claude:Candidate\", \"claude-opus-5-5\"), (\"Claude:CandidatePercent\", \"10\"));",
+        "var share = users.Count(u => ModelFor(ten, u) == \"claude-opus-5-5\") / 2000.0;",
+        "Dojo.Check(\"about 10% get the candidate\", share is > 0.07 and < 0.13, $\"{share:P1}\");",
+        "Dojo.Check(\"the same user always gets the same model\", users.All(u => ModelFor(ten, u) == ModelFor(ten, u)), \"\");",
+        "Dojo.Eq(\"0%: nobody\", 0, users.Count(u => ModelFor(C((\"Claude:Model\", \"a\"), (\"Claude:Candidate\", \"b\"), (\"Claude:CandidatePercent\", \"0\")), u) == \"b\"));",
+        "Dojo.Eq(\"100%: everybody\", 2000, users.Count(u => ModelFor(C((\"Claude:Model\", \"a\"), (\"Claude:Candidate\", \"b\"), (\"Claude:CandidatePercent\", \"100\")), u) == \"b\"));",
+        "Dojo.Eq(\"rollback: everybody on the current model\", 0, users.Count(u => ModelFor(C((\"Claude:Model\", \"a\"), (\"Claude:Candidate\", \"b\"), (\"Claude:CandidatePercent\", \"100\"), (\"Claude:Rollback\", \"true\")), u) == \"b\"));",
+        "Dojo.Eq(\"no candidate: current\", \"a\", ModelFor(C((\"Claude:Model\", \"a\")), \"user-1\"));",
+        "Dojo.Eq(\"an unreadable percent: current\", \"a\", ModelFor(C((\"Claude:Model\", \"a\"), (\"Claude:Candidate\", \"b\"), (\"Claude:CandidatePercent\", \"ten\")), \"user-1\"));",
+        "var expected = BitConverter.ToUInt32(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(\"user-7\")), 0) % 100 < 50 ? \"b\" : \"a\";",
+        "Dojo.Eq(\"the bucket is SHA-256 based\", expected, ModelFor(C((\"Claude:Model\", \"a\"), (\"Claude:Candidate\", \"b\"), (\"Claude:CandidatePercent\", \"50\")), \"user-7\"));"
+      ],
+      "hints": [
+        "Check rollback and a missing candidate first; `int.TryParse` the percent.",
+        "`BitConverter.ToUInt32(SHA256.HashData(Encoding.UTF8.GetBytes(userId)), 0) % 100 < percent`"
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "Five request features that are a 400 on Claude Opus 5.5 but worked on older models?",
+      "back": "temperature/top_p/top_k, thinking with budget_tokens, thinking disabled, assistant prefill, tool_choice any/tool."
+    }
+  ]
+}

@@ -1,0 +1,196 @@
+{
+  "title": "Boss: upgrade day",
+  "summary": "The new model is ready. Decide go or no-go from the shadow run, fix the history bug that breaks thinking blocks, and prove the migrated request works end to end.",
+  "minutes": 30,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The ticket",
+      "body": [
+        "> **AI-77** Move the support assistant to `claude-opus-5-5`.",
+        "> - Shadow run: the eval set (200 real tickets) through the old and the new model; results attached.",
+        "> - Staging shows `400 invalid_request_error: Invalid signature in thinking block … bound to a different conversation`",
+        ">   on long chats. The privacy filter \"cleans up\" emails in **earlier** messages before every call.",
+        "> - Then: canary 5%.",
+        "",
+        "Three pieces of work: the go/no-go report from the shadow run, an append-only history that redacts once, and the",
+        "migrated request proven against the API's rules."
+      ]
+    },
+    {
+      "type": "code",
+      "title": "The go/no-go report",
+      "prompt": [
+        "`record Run(string Case, string Expected, string OldAnswer, string NewAnswer, decimal OldCost, decimal NewCost)` is",
+        "declared. Write `static List<string> UpgradeReport(IReadOnlyList<Run> runs)` returning four lines:",
+        "",
+        "1. `accuracy 95% -> 96%` (old and new, `P0`);",
+        "2. `cost -30%` (the change of the total, formatted `+0%;-0%;0%`);",
+        "3. `regressions: case-12, case-40` (cases the old model got right and the new one wrong, in order) or `regressions: none`;",
+        "4. `GO` when the new accuracy is at least the old minus one point **and** regressions are at most 2% of the runs",
+        "   (integer division: `runs.Count / 50`), otherwise `NO-GO`.",
+        "",
+        "No runs: the single line `no runs`."
+      ],
+      "starter": [
+        "static List<string> UpgradeReport(IReadOnlyList<Run> runs)",
+        "{",
+        "    return [];",
+        "}"
+      ],
+      "solution": [
+        "static List<string> UpgradeReport(IReadOnlyList<Run> runs)",
+        "{",
+        "    if (runs.Count == 0) return [\"no runs\"];",
+        "    double oldAcc = runs.Count(r => r.OldAnswer == r.Expected) / (double)runs.Count;",
+        "    double newAcc = runs.Count(r => r.NewAnswer == r.Expected) / (double)runs.Count;",
+        "    var oldCost = runs.Sum(r => r.OldCost);",
+        "    var newCost = runs.Sum(r => r.NewCost);",
+        "    var change = oldCost == 0 ? 0 : (newCost - oldCost) / oldCost;",
+        "    var regressions = runs.Where(r => r.OldAnswer == r.Expected && r.NewAnswer != r.Expected).Select(r => r.Case).ToList();",
+        "    var lines = new List<string>",
+        "    {",
+        "        $\"accuracy {oldAcc:P0} -> {newAcc:P0}\",",
+        "        $\"cost {change:+0%;-0%;0%}\",",
+        "        $\"regressions: {(regressions.Count == 0 ? \"none\" : string.Join(\", \", regressions))}\",",
+        "        newAcc >= oldAcc - 0.01 && regressions.Count <= runs.Count / 50 ? \"GO\" : \"NO-GO\",",
+        "    };",
+        "    return lines;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var runs = new List<Run>();",
+        "for (var i = 1; i <= 100; i++)",
+        "{",
+        "    var oldOk = i % 20 != 0;            // old: 95 right",
+        "    var newOk = i % 25 != 0;            // new: 96 right",
+        "    runs.Add(new($\"case-{i}\", \"x\", oldOk ? \"x\" : \"y\", newOk ? \"x\" : \"y\", 0.010m, 0.007m));",
+        "}",
+        "Dojo.Eq(\"the report\", new List<string> { \"accuracy 95% -> 96%\", \"cost -30%\", \"regressions: case-25, case-50, case-75\", \"NO-GO\" }, UpgradeReport(runs));",
+        "var better = runs.Select(r => r with { NewAnswer = r.Expected }).ToList();",
+        "Dojo.Eq(\"no regressions: GO\", new List<string> { \"accuracy 95% -> 100%\", \"cost -30%\", \"regressions: none\", \"GO\" }, UpgradeReport(better));",
+        "Dojo.Eq(\"no runs\", new List<string> { \"no runs\" }, UpgradeReport([]));",
+        "",
+        "record Run(string Case, string Expected, string OldAnswer, string NewAnswer, decimal OldCost, decimal NewCost);"
+      ],
+      "hints": [
+        "Accuracy: `runs.Count(r => r.NewAnswer == r.Expected) / (double)runs.Count`.",
+        "`$\"cost {change:+0%;-0%;0%}\"` with `change = (newCost - oldCost) / oldCost`."
+      ],
+      "explain": "Better on average, cheaper, and still NO-GO: three tickets the old model handled now fail. Read them before deciding; a better average can hide a new failure mode."
+    },
+    {
+      "type": "code",
+      "title": "Redact once, never edit history",
+      "prompt": [
+        "The privacy filter rewrote earlier user messages on every call, which changes turns that thinking blocks are bound to",
+        "(and breaks the prompt cache). Write `static List<MessageParam> AddUserTurn(List<MessageParam> history, string text)`",
+        "that **redacts the new text only** (emails become `[email]`) and returns a **new** list: the old messages, unchanged,",
+        "then the new user turn. The tests run a conversation through the fake API and compare the bytes of earlier turns."
+      ],
+      "starter": [
+        "static List<MessageParam> AddUserTurn(List<MessageParam> history, string text)",
+        "{",
+        "    // The privacy filter redacts the whole history again just before each call (see ChatService.SendAsync).",
+        "    history.Add(new UserMessageParam { Content = text });",
+        "    return history;",
+        "}"
+      ],
+      "solution": [
+        "static List<MessageParam> AddUserTurn(List<MessageParam> history, string text)",
+        "{",
+        "    var clean = System.Text.RegularExpressions.Regex.Replace(text, @\"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\", \"[email]\");",
+        "    return [.. history, new UserMessageParam { Content = clean }];",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var fake = new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Thinking(), FakeClaude.Text(\"Sure.\"))).Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"Done.\")));",
+        "var client = fake.Client();",
+        "var p = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 512, Messages = [] };",
+        "var history = AddUserTurn([], \"Please update my email to dana@example.com\");",
+        "var m = await client.Messages.Create(p with { Messages = history });",
+        "history = [.. history, new AssistantMessageParam { Content = new List<ContentBlockParam> { new ThinkingBlockParam { Thinking = \"\", Signature = \"sig_fake\" }, new TextBlockParam { Text = \"Sure.\" } } }];",
+        "var before = fake.Calls[0].Body[\"messages\"]?.ToJsonString();",
+        "var next = AddUserTurn(history, \"And my backup is ops@example.org\");",
+        "await client.Messages.Create(p with { Messages = next });",
+        "var after = fake.Calls[1].Body[\"messages\"] as JsonArray ?? [];",
+        "Dojo.Eq(\"the first turn was redacted when it was sent\", \"Please update my email to [email]\", FakeClaude.TextOf(fake.Calls[0].Body[\"messages\"]?[0]?[\"content\"]));",
+        "Dojo.Eq(\"earlier turns are byte-identical on the next call\", before?.TrimEnd(']'), \"[\" + string.Join(\",\", after.Take(1).Select(x => x?.ToJsonString())));",
+        "Dojo.Eq(\"the new turn is redacted\", \"And my backup is [email]\", FakeClaude.TextOf(after.LastOrDefault()?[\"content\"]));",
+        "Dojo.Eq(\"three messages\", 3, after.Count);",
+        "Dojo.Check(\"a new list (the old one is unchanged)\", history.Count == 2 && next.Count == 3, $\"{history.Count} and {next.Count}\");"
+      ],
+      "hints": [
+        "Do not touch the old messages: `return [.. history, new UserMessageParam { Content = Redact(text) }];`."
+      ],
+      "mode": "fix"
+    },
+    {
+      "type": "code",
+      "title": "The migrated request, end to end",
+      "prompt": [
+        "Finish the upgrade: `static async Task<string> AskSupport(AnthropicClient client, string model, string question)` sends",
+        "the support assistant's request **as migrated**: the given model, `MaxTokens` 1024, effort `medium`, the tool",
+        "`get_order_status` (strict, one required string `order_id`, as in module 4) with `ToolChoiceAuto`, a system prompt that",
+        "says `Use the get_order_status tool to answer questions about orders.`, and the question. Return the text, or",
+        "`Sorry, I can't help with that request.` on a refusal."
+      ],
+      "starter": [
+        "static async Task<string> AskSupport(AnthropicClient client, string model, string question)",
+        "{",
+        "    var m = await client.Messages.Create(new MessageCreateParams",
+        "    {",
+        "        Model = model,",
+        "        MaxTokens = 1024,",
+        "        Thinking = new ThinkingConfigDisabled(),",
+        "        ToolChoice = new ToolChoiceAny(),",
+        "        Messages = [new UserMessageParam { Content = question }],",
+        "    });",
+        "    return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "}"
+      ],
+      "solution": [
+        "static async Task<string> AskSupport(AnthropicClient client, string model, string question)",
+        "{",
+        "    var schema = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(\"\"\"",
+        "        {\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\",\"description\":\"The order id, like A-1042\"}},\"required\":[\"order_id\"],\"additionalProperties\":false}",
+        "        \"\"\")!;",
+        "    var m = await client.Messages.Create(new MessageCreateParams",
+        "    {",
+        "        Model = model,",
+        "        MaxTokens = 1024,",
+        "        OutputConfig = new OutputConfig { Effort = Effort.Medium },",
+        "        System = \"You help customers of an online shop. Use the get_order_status tool to answer questions about orders.\",",
+        "        Tools = [new Tool { Name = \"get_order_status\", Description = \"Look up the shipping status of one order by its id. Use it whenever the user asks where an order is.\", InputSchema = InputSchema.FromRawUnchecked(schema), Strict = true }],",
+        "        ToolChoice = new ToolChoiceAuto(),",
+        "        Messages = [new UserMessageParam { Content = question }],",
+        "    });",
+        "    if (m.StopReason == \"refusal\") return \"Sorry, I can't help with that request.\";",
+        "    return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var fake = new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Thinking(), FakeClaude.Text(\"Your order shipped.\"))).Reply(FakeClaude.Refusal());",
+        "string? a = null;",
+        "await Dojo.TryAsync(\"the API accepts the migrated request\", async () => a = await AskSupport(fake.Client(), \"claude-opus-5-5\", \"Where is A-1042?\"));",
+        "Dojo.Eq(\"the answer\", \"Your order shipped.\", a);",
+        "var b = fake.Calls[0].Body;",
+        "Dojo.Check(\"no thinking parameter\", b[\"thinking\"] is null, \"thinking: \" + b[\"thinking\"]);",
+        "Dojo.Eq(\"effort medium\", \"medium\", (string?)b[\"output_config\"]?[\"effort\"]);",
+        "Dojo.Eq(\"tool_choice auto\", \"auto\", (string?)b[\"tool_choice\"]?[\"type\"]);",
+        "Dojo.Check(\"a strict get_order_status tool\", (string?)b[\"tools\"]?[0]?[\"name\"] == \"get_order_status\" && (bool?)b[\"tools\"]?[0]?[\"strict\"] == true, b[\"tools\"]?.ToJsonString() ?? \"no tools\");",
+        "Dojo.Check(\"the prompt asks for the tool\", FakeClaude.SystemOf(b).Contains(\"Use the get_order_status tool to answer questions about orders.\"), FakeClaude.SystemOf(b));",
+        "Dojo.Eq(\"refusal: the polite message\", \"Sorry, I can't help with that request.\", await AskSupport(fake.Client(), \"claude-opus-5-5\", \"...\"));"
+      ],
+      "hints": [
+        "Remove `Thinking`; add `OutputConfig = new OutputConfig { Effort = Effort.Medium }`; `ToolChoice = new ToolChoiceAuto()`.",
+        "The tool: `new Tool { Name = \"get_order_status\", Description = ..., InputSchema = InputSchema.FromRawUnchecked(schema), Strict = true }` with `additionalProperties: false` in the schema."
+      ],
+      "mode": "fix"
+    }
+  ]
+}

@@ -1,0 +1,211 @@
+{
+  "title": "When to retrieve, and how to chunk",
+  "summary": "RAG answers from documents too big for the prompt: retrieve a few relevant chunks and put them in front of the model. Know when it is the wrong tool, and chunk so each piece still makes sense on its own.",
+  "minutes": 12,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Retrieval-augmented generation, and when not to use it",
+      "body": [
+        "**RAG**: for each question, **retrieve** the few passages of your documents most likely to hold the answer, put them in",
+        "the prompt, and ask the model to answer **from them**, citing which. It lets an assistant answer from a wiki of",
+        "thousands of pages it has never seen, and lets a reader check the answer.",
+        "",
+        "It is the wrong tool more often than people think:",
+        "- **The documents fit in the prompt.** A 60-page handbook is about 40K tokens; Claude Opus 5.5 reads 1M. Put all of it",
+        "  in the system prompt with a cache breakpoint: no retrieval misses, and caching makes it cheap.",
+        "- **The answer is in a database.** \"How many orders did A-1042's customer place?\" is a query: give the model a tool",
+        "  that runs it (module 4), not chunks of an export.",
+        "- **The question needs everything at once** (\"summarise all incidents this quarter\"): retrieval returns a sample.",
+        "- **The source changes by the minute.** Look it up live with a tool.",
+        "",
+        "When you do retrieve, **chunking** decides what the model sees: pieces small enough to be specific, big enough to make",
+        "sense alone, with their heading and source attached."
+      ],
+      "toolkit": [
+        {
+          "cmd": "BM25(q, d) = Σ idf(t) · f(t,d)·(k1+1) / (f(t,d) + k1·(1 − b + b·|d|/avgdl))",
+          "what": "The lexical ranking behind Lucene, Elasticsearch and OpenSearch.",
+          "flags": [
+            [
+              "k1 = 1.2",
+              "how fast repeated terms stop adding score"
+            ],
+            [
+              "b = 0.75",
+              "how much long documents are penalised"
+            ],
+            [
+              "idf = ln(1 + (N − n + 0.5)/(n + 0.5))",
+              "rare terms count more"
+            ]
+          ],
+          "example": "score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avgLen));",
+          "lang": "csharp"
+        },
+        {
+          "cmd": "<document index=\"1\" source=\"handbook/leave.md#carry-over\">…</document>",
+          "what": "Numbered, sourced documents in the user turn; the question after them.",
+          "flags": [
+            [
+              "index",
+              "what the answer cites as [1]"
+            ],
+            [
+              "source",
+              "where a reader can check it"
+            ],
+            [
+              "escape",
+              "the text cannot close the tag"
+            ]
+          ],
+          "example": "Answer only from the documents. Cite like [1]. If they do not contain the answer, say you don't know.",
+          "lang": "text"
+        },
+        {
+          "cmd": "Regex.Matches(answer, @\"\\[(\\d+)\\]\")",
+          "what": "Pull the citations out of an answer and check each one exists.",
+          "flags": [
+            [
+              "[n] > count",
+              "a made-up source: reject or flag"
+            ],
+            [
+              "no citation",
+              "an unsupported answer"
+            ]
+          ],
+          "example": "var cited = Regex.Matches(answer, @\"\\[(\\d+)\\]\").Select(m => int.Parse(m.Groups[1].Value)).Distinct().ToList();",
+          "lang": "csharp"
+        }
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Retrieval (RAG), the whole thing in the prompt, or a tool?",
+      "buckets": [
+        "RAG over chunks",
+        "All of it in the cached prompt",
+        "A tool that queries live data"
+      ],
+      "items": [
+        [
+          "Answer from a 20,000-page engineering wiki",
+          0
+        ],
+        [
+          "Answer from a 40-page HR handbook",
+          1
+        ],
+        [
+          "\"Where is my order A-1042?\"",
+          2
+        ],
+        [
+          "Search five years of support tickets for similar issues",
+          0
+        ],
+        [
+          "Explain one 30-page contract the user uploaded",
+          1
+        ],
+        [
+          "\"How many seats does our plan have left?\"",
+          2
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Chunk a Markdown page",
+      "prompt": [
+        "Write `static List<Chunk> ChunkMarkdown(string docId, string markdown, int maxChars)`",
+        "(`record Chunk(string DocId, string Heading, string Text)` is declared for you):",
+        "",
+        "- blocks are separated by a blank line;",
+        "- a block that starts with `#` is a heading: it ends the current chunk and becomes the `Heading` of the next ones",
+        "  (without the `#`s);",
+        "- other blocks (paragraphs) are packed into the current chunk, joined by a blank line, as long as the chunk stays at",
+        "  most `maxChars`; when the next paragraph would not fit, start a new chunk (same heading). A paragraph longer than",
+        "  `maxChars` becomes a chunk on its own: never split mid-paragraph;",
+        "- texts are trimmed; no empty chunks."
+      ],
+      "starter": [
+        "static List<Chunk> ChunkMarkdown(string docId, string markdown, int maxChars)",
+        "{",
+        "    var chunks = new List<Chunk>();",
+        "    // TODO",
+        "    return chunks;",
+        "}"
+      ],
+      "solution": [
+        "static List<Chunk> ChunkMarkdown(string docId, string markdown, int maxChars)",
+        "{",
+        "    var chunks = new List<Chunk>();",
+        "    var heading = \"\";",
+        "    var current = new StringBuilder();",
+        "    void Flush()",
+        "    {",
+        "        if (current.Length > 0) chunks.Add(new Chunk(docId, heading, current.ToString().Trim()));",
+        "        current.Clear();",
+        "    }",
+        "    foreach (var block in markdown.Replace(\"\\r\\n\", \"\\n\").Split(\"\\n\\n\", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))",
+        "    {",
+        "        if (block.StartsWith('#'))",
+        "        {",
+        "            Flush();",
+        "            heading = block.TrimStart('#').Trim();",
+        "            continue;",
+        "        }",
+        "        if (current.Length > 0 && current.Length + 2 + block.Length > maxChars) Flush();",
+        "        if (current.Length > 0) current.Append(\"\\n\\n\");",
+        "        current.Append(block);",
+        "    }",
+        "    Flush();",
+        "    return chunks;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var page = \"# Annual leave\\n\\nNew starters get 25 days.\\n\\nLeave is prorated in the first year.\\n\\n## Carry-over\\n\\nUp to 5 days carry over to the next year.\\n\\nThey expire on 31 March of the following year.\\n\\n\" + new string('x', 120);",
+        "var chunks = ChunkMarkdown(\"handbook/leave.md\", page, 70);",
+        "string Show(Chunk c) => $\"{c.Heading}|{c.Text.Replace(\"\\n\\n\", \" / \")}\";",
+        "Dojo.Eq(\"one chunk per fitting group, with its heading\", new List<string>",
+        "{",
+        "    \"Annual leave|New starters get 25 days. / Leave is prorated in the first year.\",",
+        "    \"Carry-over|Up to 5 days carry over to the next year.\",",
+        "    \"Carry-over|They expire on 31 March of the following year.\",",
+        "    \"Carry-over|\" + new string('x', 120),",
+        "}, chunks.Select(Show).ToList());",
+        "Dojo.Check(\"every chunk keeps its document id\", chunks.All(c => c.DocId == \"handbook/leave.md\"), \"\");",
+        "Dojo.Eq(\"Windows line endings work too\", 1, ChunkMarkdown(\"a\", \"# T\\r\\n\\r\\nOne.\\r\\n\\r\\nTwo.\", 100).Count);",
+        "",
+        "record Chunk(string DocId, string Heading, string Text);"
+      ],
+      "hints": [
+        "Split on `\"\\\\n\\\\n\"` (after replacing `\\\\r\\\\n`), with `RemoveEmptyEntries | TrimEntries`.",
+        "Keep a `StringBuilder` for the current chunk and a local `Flush()` that adds it when it is not empty."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Why keep the heading (and the document id) with every chunk?",
+      "options": [
+        "A paragraph like \"They expire on 31 March\" means nothing without \"Carry-over\"; and the source is what the answer cites",
+        "It makes chunks shorter",
+        "BM25 needs headings",
+        "The API requires it"
+      ],
+      "answer": 0,
+      "explain": "Retrieved text is read out of context. Headings restore the context; ids make answers checkable."
+    }
+  ],
+  "cards": [
+    {
+      "front": "When is RAG the wrong tool?",
+      "back": "When the documents fit in a cached prompt, when the answer is in a database (use a tool), when the question needs all the data, or when it changes by the minute."
+    }
+  ]
+}

@@ -9,6 +9,8 @@ public record CheckResult(bool Passed, bool Compiled, List<Diag> Diagnostics, Li
 {
     /// <summary>What an OpenTelemetry web step captured (spans and logs, CSharpRunner.Otel.cs), for the waterfall on the page.</summary>
     public JsonNode? Telemetry { get; init; }
+    /// <summary>What an Anthropic step sent to the fake API and got back (CSharpRunner.Ai.cs), for the request inspector on the page.</summary>
+    public JsonNode? Ai { get; init; }
 }
 
 /// <summary>
@@ -40,9 +42,10 @@ public sealed class Checker(CSharpRunner runner)
         var files = wrapped is { } w ? [.. extra ?? [], w] : extra;
         // The learner writes the tests: they run against the real code and against planted bugs (XunitCheck.cs).
         if (step["xunit"] is JsonObject spec && spec["target"] is not null)
-            return await XunitCheck.LearnerTests(runner, spec, code, results, files, web, efCore);
+            return await XunitCheck.LearnerTests(runner, spec, code, results, files, web, efCore, CSharpRunner.HasAnthropic((string?)step["framework"]));
         var otel = CSharpRunner.HasOtel((string?)step["framework"]);
-        var (program, diags) = runner.Compile(wrapped is null ? code : "", (string?)step["template"], web, efCore: efCore, extra: files, xunit: xunit, otel: otel);
+        var anthropic = CSharpRunner.HasAnthropic((string?)step["framework"]);
+        var (program, diags) = runner.Compile(wrapped is null ? code : "", (string?)step["template"], web, efCore: efCore, extra: files, xunit: xunit, otel: otel, anthropic: anthropic);
         if (program is null)
             return new(false, false, diags, results, "", "", false, 0);
 
@@ -98,7 +101,7 @@ public sealed class Checker(CSharpRunner runner)
                     }
                 }
             }
-            return new(results.Count > 0 && results.All(r => r.Pass), true, diags, results, stdout, stderr, timedOut, ms) { Telemetry = program.Otel ? ReadTelemetry(program) : null };
+            return new(results.Count > 0 && results.All(r => r.Pass), true, diags, results, stdout, stderr, timedOut, ms) { Telemetry = program.Otel ? ReadTelemetry(program) : null, Ai = program.Anthropic ? ReadDump(program, CSharpRunner.AiDumpFile) : null };
         }
     }
 
@@ -106,9 +109,11 @@ public sealed class Checker(CSharpRunner runner)
         (step[key] as JsonArray ?? []).OfType<JsonObject>()
             .Select(r => ((string?)r["pattern"] ?? "", (string?)r["message"] ?? key));
 
-    static JsonNode? ReadTelemetry(Compiled program)
+    static JsonNode? ReadTelemetry(Compiled program) => ReadDump(program, CSharpRunner.OtelDumpFile);
+
+    static JsonNode? ReadDump(Compiled program, string file)
     {
-        var path = Path.Combine(program.Dir, CSharpRunner.OtelDumpFile);
+        var path = Path.Combine(program.Dir, file);
         try { return File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path)) : null; }
         catch (System.Text.Json.JsonException) { return null; }
     }

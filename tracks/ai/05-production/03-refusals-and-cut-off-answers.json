@@ -1,0 +1,148 @@
+{
+  "title": "Refusals and cut-off answers",
+  "summary": "Handle stop_reason refusal with its category and the server-side fallback, retry a max_tokens answer once with room to finish, and never show half an answer as a whole one.",
+  "minutes": 12,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "When the answer is not an answer",
+      "body": [
+        "**Refusals.** Safety classifiers on current models can stop a response with `stop_reason: \"refusal\"`. The response",
+        "then carries `stop_details` with a `category` (for example `cyber` or `bio`) and an explanation. Show the user a polite",
+        "message, log the category (not the prompt), and **do not retry the same request in a loop**: it will be declined",
+        "again, and a pattern of retries looks like probing.",
+        "",
+        "On the Claude API, Claude Opus 5.5 can **fall back server-side**: with the beta `server-side-fallback-2026-07-01` and",
+        "`fallbacks: \"default\"`, a declined request is answered by the model's default fallback in the same call. This app's",
+        "own tutor does exactly that (`server/Tutor.cs`):",
+        "",
+        "```csharp",
+        "using Anthropic.Models.Beta.Messages;",
+        "",
+        "var message = await client.Beta.Messages.Create(new MessageCreateParams",
+        "{",
+        "    Model = \"claude-opus-5-5\", MaxTokens = 2000, System = system,",
+        "    Messages = [new BetaUserMessageParam { Content = user }],",
+        "    Betas = [\"server-side-fallback-2026-07-01\"],",
+        "    Fallbacks = new Default(),",
+        "});",
+        "```",
+        "",
+        "An account without the beta gets a 400: retry once without it. Claude Haiku 5.5 has no server-side fallback.",
+        "",
+        "**Cut-off answers.** `max_tokens` means the model was still writing. For short answers, retry once with a larger",
+        "cap; for long outputs, stream with a cap that fits the job. If it is still cut off, say so in the UI."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A user's question gets `stop_reason: \"refusal\"`. What should your code do?",
+      "options": [
+        "Show a polite message and log the category; do not resend the same request in a loop",
+        "Retry until it answers",
+        "Retry with a higher effort",
+        "Show the empty content"
+      ],
+      "answer": 0,
+      "explain": "The same input will be declined again. Use the server-side fallback where it is available, and otherwise explain to the user."
+    },
+    {
+      "type": "code",
+      "title": "Answer safely",
+      "prompt": [
+        "Write `static async Task<string> AnswerSafely(AnthropicClient client, MessageCreateParams p, ILogger log)`:",
+        "",
+        "- `max_tokens`: retry **once** with `MaxTokens` doubled (at most 8,192, and only when it was below that);",
+        "- then by stop reason:",
+        "  - `refusal`: log a **warning** `Claude declined a request: {Category}` with `m.StopDetails?.Category`, and return",
+        "    `Sorry, I can't help with that request.`",
+        "  - still `max_tokens`: the text, then a blank line and `(The answer was cut short.)`",
+        "  - `model_context_window_exceeded`: `This conversation is too long. Please start a new one.`",
+        "  - otherwise: the text blocks joined."
+      ],
+      "starter": [
+        "static async Task<string> AnswerSafely(AnthropicClient client, MessageCreateParams p, ILogger log)",
+        "{",
+        "    var m = await client.Messages.Create(p);",
+        "    return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "}"
+      ],
+      "solution": [
+        "static async Task<string> AnswerSafely(AnthropicClient client, MessageCreateParams p, ILogger log)",
+        "{",
+        "    var m = await client.Messages.Create(p);",
+        "    if (m.StopReason == \"max_tokens\" && p.MaxTokens < 8192)",
+        "        m = await client.Messages.Create(p with { MaxTokens = Math.Min(p.MaxTokens * 2, 8192) });",
+        "    string Text() => string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "    switch (m.StopReason?.Raw())",
+        "    {",
+        "        case \"refusal\":",
+        "            log.LogWarning(\"Claude declined a request: {Category}\", m.StopDetails?.Category);",
+        "            return \"Sorry, I can't help with that request.\";",
+        "        case \"max_tokens\":",
+        "            return Text() + \"\\n\\n(The answer was cut short.)\";",
+        "        case \"model_context_window_exceeded\":",
+        "            return \"This conversation is too long. Please start a new one.\";",
+        "        default:",
+        "            return Text();",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var p = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = \"q\" }] };",
+        "var log = new FakeLogger();",
+        "Dojo.Eq(\"end_turn: the answer\", \"Fine.\", await AnswerSafely(new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"Fine.\"))).Client(), p, log));",
+        "var refused = new FakeClaude().Reply(FakeClaude.Refusal(\"cyber\"));",
+        "Dojo.Eq(\"refusal: a polite message\", \"Sorry, I can't help with that request.\", await AnswerSafely(refused.Client(), p, log));",
+        "Dojo.Eq(\"refusal: not retried\", 1, refused.Calls.Count);",
+        "Dojo.Check(\"refusal: a warning with the category\", log.Entries.Any(e => e.Level == LogLevel.Warning && e.Message.Contains(\"cyber\")), log.All());",
+        "var cut = new FakeClaude().Reply(FakeClaude.Message(\"max_tokens\", FakeClaude.Text(\"Half\"))).Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"Whole answer\")));",
+        "Dojo.Eq(\"max_tokens: retried with room to finish\", \"Whole answer\", await AnswerSafely(cut.Client(), p, log));",
+        "Dojo.Eq(\"the retry doubled max_tokens\", 2048, (int?)cut.Calls.LastOrDefault()?.Body[\"max_tokens\"] ?? 0);",
+        "var still = new FakeClaude().Reply(FakeClaude.Message(\"max_tokens\", FakeClaude.Text(\"Half\"))).Reply(FakeClaude.Message(\"max_tokens\", FakeClaude.Text(\"Longer half\")));",
+        "Dojo.Eq(\"still cut off: marked\", \"Longer half\\n\\n(The answer was cut short.)\", await AnswerSafely(still.Client(), p, log));",
+        "var big = new FakeClaude().Reply(FakeClaude.Message(\"max_tokens\", FakeClaude.Text(\"Huge\")));",
+        "Dojo.Eq(\"no retry at the 8,192 cap\", \"Huge\\n\\n(The answer was cut short.)\", await AnswerSafely(big.Client(), p with { MaxTokens = 8192 }, log));",
+        "Dojo.Eq(\"only one call at the cap\", 1, big.Calls.Count);",
+        "Dojo.Eq(\"window full\", \"This conversation is too long. Please start a new one.\", await AnswerSafely(new FakeClaude().Reply(FakeClaude.Message(\"model_context_window_exceeded\", FakeClaude.Text(\"x\"))).Client(), p, log));"
+      ],
+      "hints": [
+        "`if (m.StopReason == \"max_tokens\" && p.MaxTokens < 8192) m = await client.Messages.Create(p with { MaxTokens = Math.Min(p.MaxTokens * 2, 8192) });`",
+        "`switch (m.StopReason?.Raw()) { case \"refusal\": ... }`"
+      ]
+    },
+    {
+      "type": "blanks",
+      "prompt": "Opt in to the server-side fallback for refusals (beta endpoint, Claude Opus 5.5).",
+      "code": [
+        "var message = await client.__1__.Messages.Create(new MessageCreateParams",
+        "{",
+        "    Model = \"claude-opus-5-5\",",
+        "    MaxTokens = 2000,",
+        "    Messages = [new BetaUserMessageParam { Content = question }],",
+        "    Betas = [\"__2__\"],",
+        "    Fallbacks = new __3__(),",
+        "});"
+      ],
+      "blanks": [
+        "Beta",
+        "server-side-fallback-2026-07-01",
+        "Default"
+      ],
+      "bank": [
+        "Fallback",
+        "refusal-retry",
+        "Retry",
+        "Haiku"
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "Where is the category of a refusal?",
+      "back": "In `stop_details` (`m.StopDetails.Category` in C#), alongside an explanation, when `stop_reason` is `refusal`."
+    }
+  ]
+}

@@ -1,0 +1,276 @@
+{
+  "title": "Errors, retries, timeouts and cancellation",
+  "summary": "Catch the SDK's exception types most specific first, let the SDK retry what is worth retrying, bound every call with a timeout, and cancel when the user leaves.",
+  "minutes": 14,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "What can go wrong, and who retries",
+      "body": [
+        "| Status | Exception (`Anthropic.Exceptions`) | Retry? |",
+        "|---|---|---|",
+        "| 400 | `AnthropicBadRequestException` | no: the request is wrong, fix it |",
+        "| 401 / 403 | `AnthropicUnauthorizedException` / `AnthropicForbiddenException` | no: key or permissions |",
+        "| 404 | `AnthropicNotFoundException` | no: usually a wrong model id |",
+        "| 429 | `AnthropicRateLimitException` | yes, after `retry-after`; **except** a spend-cap 429, which fails until the cap resets |",
+        "| 500, 529 | `Anthropic5xxException` (529 is \"overloaded\") | yes, with backoff |",
+        "| network | `AnthropicIOException` | yes |",
+        "",
+        "All API errors derive from `AnthropicApiException` (4xx ones also from `Anthropic4xxException`). **The SDK already",
+        "retries** 429, 5xx and connection errors: `MaxRetries` times (default 2), with exponential backoff, honouring",
+        "`retry-after`. Do not wrap it in a second retry loop: three retries times three retries is nine calls, and a 429 storm.",
+        "",
+        "Catch **most specific first**. C# refuses to compile a `catch (AnthropicApiException)` above a",
+        "`catch (AnthropicRateLimitException)` (CS0160): the second could never run."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Should this be retried (by the SDK, with backoff)?",
+      "buckets": [
+        "Retry",
+        "Do not retry: fix something"
+      ],
+      "items": [
+        [
+          "429 rate_limit_error with retry-after",
+          0
+        ],
+        [
+          "529 overloaded_error",
+          0
+        ],
+        [
+          "500 api_error",
+          0
+        ],
+        [
+          "Connection reset",
+          0
+        ],
+        [
+          "400 invalid_request_error",
+          1
+        ],
+        [
+          "401 authentication_error",
+          1
+        ],
+        [
+          "404 model not found",
+          1
+        ],
+        [
+          "429 spend cap reached",
+          1
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Order the catch blocks",
+      "prompt": [
+        "`SafeAsk` turns API errors into messages for the user, but it does not compile:",
+        "",
+        "```text",
+        "error CS0160: A previous catch clause already catches all exceptions of this or of a super type ('AnthropicApiException')",
+        "```",
+        "",
+        "Reorder the `catch` blocks, most specific first, so each error gets its own message. Keep the messages as they are."
+      ],
+      "starter": [
+        "static async Task<string> SafeAsk(AnthropicClient client, string question)",
+        "{",
+        "    try",
+        "    {",
+        "        var m = await client.Messages.Create(new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = question }] });",
+        "        return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "    }",
+        "    catch (AnthropicApiException e) { return $\"The API refused the request ({(int)e.StatusCode}).\"; }",
+        "    catch (AnthropicBadRequestException e) { return $\"Bad request: {e.ApiMessage}\"; }",
+        "    catch (AnthropicUnauthorizedException) { return \"The API key was rejected. Check the configuration.\"; }",
+        "    catch (AnthropicRateLimitException) { return \"Busy: try again in a minute.\"; }",
+        "    catch (Anthropic5xxException) { return \"Claude is overloaded. Try again soon.\"; }",
+        "    catch (AnthropicIOException) { return \"Could not reach the API.\"; }",
+        "}"
+      ],
+      "solution": [
+        "static async Task<string> SafeAsk(AnthropicClient client, string question)",
+        "{",
+        "    try",
+        "    {",
+        "        var m = await client.Messages.Create(new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = question }] });",
+        "        return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "    }",
+        "    catch (AnthropicBadRequestException e) { return $\"Bad request: {e.ApiMessage}\"; }",
+        "    catch (AnthropicUnauthorizedException) { return \"The API key was rejected. Check the configuration.\"; }",
+        "    catch (AnthropicRateLimitException) { return \"Busy: try again in a minute.\"; }",
+        "    catch (Anthropic5xxException) { return \"Claude is overloaded. Try again soon.\"; }",
+        "    catch (AnthropicApiException e) { return $\"The API refused the request ({(int)e.StatusCode}).\"; }",
+        "    catch (AnthropicIOException) { return \"Could not reach the API.\"; }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "async Task<string> With(int status, string type, string message) =>",
+        "    await SafeAsk(new FakeClaude().Reply(FakeClaude.Error(type, message), status).Client(), \"q\");",
+        "Dojo.Eq(\"200: the answer\", \"Hello\", await SafeAsk(new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"Hello\"))).Client(), \"q\"));",
+        "Dojo.Eq(\"400: the API's message\", \"Bad request: messages: text content blocks must be non-empty\", await With(400, \"invalid_request_error\", \"messages: text content blocks must be non-empty\"));",
+        "Dojo.Eq(\"401: check the configuration\", \"The API key was rejected. Check the configuration.\", await With(401, \"authentication_error\", \"invalid x-api-key\"));",
+        "Dojo.Eq(\"429: busy\", \"Busy: try again in a minute.\", await With(429, \"rate_limit_error\", \"Number of request tokens has exceeded your per-minute rate limit\"));",
+        "Dojo.Eq(\"529: overloaded\", \"Claude is overloaded. Try again soon.\", await With(529, \"overloaded_error\", \"Overloaded\"));",
+        "Dojo.Eq(\"404: the generic message\", \"The API refused the request (404).\", await With(404, \"not_found_error\", \"model: claude-opus-9\"));"
+      ],
+      "hints": [
+        "Move `catch (AnthropicApiException e)` down: it is the base class of all the API errors above it.",
+        "It goes after `Anthropic5xxException`; `AnthropicIOException` is not an API error and can stay last."
+      ],
+      "mode": "fix"
+    },
+    {
+      "type": "mcq",
+      "prompt": "The API answers `429` with `retry-after: 20`. What does the SDK do with `MaxRetries = 2`?",
+      "options": [
+        "Waits about 20 seconds, retries, and throws `AnthropicRateLimitException` if it is still limited after two retries",
+        "Throws at once: 429 is a client error",
+        "Retries immediately, as fast as possible",
+        "Switches to a smaller model"
+      ],
+      "answer": 0,
+      "explain": "429 is retryable and the SDK honours `retry-after`. Your code still needs a plan for the exception when retries run out."
+    },
+    {
+      "type": "code",
+      "title": "A client that rides out an overload",
+      "prompt": [
+        "At peak times the API returns `529 overloaded_error` for a few seconds. Write",
+        "`static AnthropicClient Resilient(HttpClient http, string key)` with **4 retries** and a **30 second** timeout per attempt,",
+        "and let the SDK do the retrying (no loop of your own).",
+        "",
+        "The tests answer 529, 529, 429 and then 200, and check that a 400 is **not** retried."
+      ],
+      "starter": [
+        "static AnthropicClient Resilient(HttpClient http, string key)",
+        "{",
+        "    return new AnthropicClient { ApiKey = key, HttpClient = http };",
+        "}"
+      ],
+      "solution": [
+        "static AnthropicClient Resilient(HttpClient http, string key)",
+        "{",
+        "    return new AnthropicClient { ApiKey = key, HttpClient = http, MaxRetries = 4, Timeout = TimeSpan.FromSeconds(30) };",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var p = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 64, Messages = [new UserMessageParam { Content = \"hi\" }] };",
+        "var fake = new FakeClaude()",
+        "    .Reply(FakeClaude.Error(\"overloaded_error\", \"Overloaded\"), 529)",
+        "    .Reply(FakeClaude.Error(\"overloaded_error\", \"Overloaded\"), 529)",
+        "    .Reply(FakeClaude.Error(\"rate_limit_error\", \"rate limited\"), 429)",
+        "    .Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"made it\")));",
+        "var client = Resilient(fake.Http(), \"test-key-123\");",
+        "string? text = null;",
+        "await Dojo.TryAsync(\"succeeds after three failures\", async () => { var m = await client.Messages.Create(p); text = string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\")); });",
+        "Dojo.Eq(\"the answer arrives\", \"made it\", text);",
+        "Dojo.Eq(\"four attempts in all\", 4, fake.Calls.Count);",
+        "Dojo.Check(\"30 second timeout\", client.Timeout == TimeSpan.FromSeconds(30), \"Timeout is \" + client.Timeout);",
+        "var bad = new FakeClaude().Reply(FakeClaude.Error(\"invalid_request_error\", \"max_tokens: must be at least 1\"), 400);",
+        "await Dojo.ThrowsAsync<AnthropicBadRequestException>(\"a 400 throws\", () => Resilient(bad.Http(), \"test-key-123\").Messages.Create(p));",
+        "Dojo.Eq(\"a 400 is not retried\", 1, bad.Calls.Count);"
+      ],
+      "hints": [
+        "`MaxRetries = 4, Timeout = TimeSpan.FromSeconds(30)` in the initializer."
+      ],
+      "explain": "The SDK's backoff is exponential with jitter and honours `retry-after`. Four retries cover a short overload; a long one should fail fast and show the user a message, not hang."
+    },
+    {
+      "type": "learn",
+      "title": "Timeouts and cancellation",
+      "body": [
+        "`Timeout` bounds **each attempt**. Your endpoint also needs an overall deadline, and it should stop the call when the",
+        "user goes away: a closed tab must not keep generating (and billing) a 2,000-token answer.",
+        "",
+        "```csharp",
+        "app.MapPost(\"/ask\", async (Question q, AnthropicClient claude, HttpContext http) =>",
+        "{",
+        "    using var cts = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted);",
+        "    cts.CancelAfter(TimeSpan.FromSeconds(20));                 // the whole call, retries included",
+        "    try",
+        "    {",
+        "        var m = await claude.Messages.Create(Params(q), cts.Token);",
+        "        return Results.Ok(Read(m));",
+        "    }",
+        "    catch (OperationCanceledException) when (!http.RequestAborted.IsCancellationRequested)",
+        "    {",
+        "        return Results.Problem(\"Claude took too long. Try a shorter question.\", statusCode: 504);",
+        "    }",
+        "});",
+        "```",
+        "",
+        "Pass the token to every SDK call. A retry loop that ignores cancellation is how a 20-second deadline becomes two minutes."
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Answer within a deadline",
+      "prompt": [
+        "Write `static async Task<string?> AskWithin(AnthropicClient client, string question, TimeSpan budget)`:",
+        "",
+        "- send the question (model `claude-opus-5-5`, `MaxTokens` 1024) with a `CancellationToken` that cancels after `budget`;",
+        "- return the text blocks joined;",
+        "- if the deadline passes, return `null` (catch `OperationCanceledException`) instead of throwing.",
+        "",
+        "The tests use a fake API that never answers."
+      ],
+      "starter": [
+        "static async Task<string?> AskWithin(AnthropicClient client, string question, TimeSpan budget)",
+        "{",
+        "    var m = await client.Messages.Create(new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = question }] });",
+        "    return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "}"
+      ],
+      "solution": [
+        "static async Task<string?> AskWithin(AnthropicClient client, string question, TimeSpan budget)",
+        "{",
+        "    using var cts = new CancellationTokenSource(budget);",
+        "    try",
+        "    {",
+        "        var m = await client.Messages.Create(new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = question }] }, cts.Token);",
+        "        return string.Concat(m.Content.Select(b => b.TryPickText(out var t) ? t.Text : \"\"));",
+        "    }",
+        "    catch (OperationCanceledException)",
+        "    {",
+        "        return null;",
+        "    }",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var ok = new FakeClaude().Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"quick\")));",
+        "Dojo.Eq(\"an answer in time\", \"quick\", await AskWithin(ok.Client(), \"q\", TimeSpan.FromSeconds(5)));",
+        "var hung = new FakeClaude().Hang();",
+        "var sw = System.Diagnostics.Stopwatch.StartNew();",
+        "string? late = \"not returned\";",
+        "await Dojo.TryAsync(\"a hung call does not throw\", async () => late = await AskWithin(hung.Client(), \"q\", TimeSpan.FromMilliseconds(300)));",
+        "Dojo.Eq(\"a hung call gives null\", null, late);",
+        "Dojo.Check(\"it gives up near the deadline\", sw.Elapsed < TimeSpan.FromSeconds(4), $\"took {sw.Elapsed.TotalSeconds:0.0} s\");"
+      ],
+      "hints": [
+        "`using var cts = new CancellationTokenSource(budget);` and pass `cts.Token` as the second argument of `Create`.",
+        "Wrap it in `try` / `catch (OperationCanceledException) { return null; }`."
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "Which errors does the Anthropic SDK retry by itself?",
+      "back": "429, 5xx (including 529 overloaded) and connection errors, `MaxRetries` times (default 2), honouring `retry-after`. Not 400/401/403/404."
+    },
+    {
+      "front": "Why must `catch (AnthropicApiException)` come after `catch (AnthropicRateLimitException)`?",
+      "back": "It is the base class: above, it catches everything and the specific clause can never run (C# error CS0160)."
+    }
+  ]
+}

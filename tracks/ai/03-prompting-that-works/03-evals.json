@@ -1,0 +1,163 @@
+{
+  "title": "Evals: know whether a change helped",
+  "summary": "Build a small labelled set from real tickets, score the classifier on it, and gate prompt, model and effort changes on the numbers instead of on a few hand-picked tries.",
+  "minutes": 12,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Measure, then change",
+      "body": [
+        "\"I tried it on three tickets and it looks better\" is how prompts regress. An **eval** is a test suite for model",
+        "behaviour:",
+        "",
+        "- **A dataset** of real inputs with the answer you want: 50 to 200 tickets, sampled from production (with personal data",
+        "  removed), including the hard and ambiguous ones and every past bug.",
+        "- **A metric**: exact match for a category; for free text, a rubric checked in code (does it mention the order id? is",
+        "  it under 80 words?) or by a model grading against the rubric (\"LLM as judge\", itself checked against human labels).",
+        "- **A baseline**: today's prompt, model and effort, scored.",
+        "- **A gate**: a change ships when it does not lose accuracy beyond noise, and you look at every case that flipped.",
+        "",
+        "Run it before you change the prompt, the model or the effort, and when a model upgrade arrives. Record cost and latency",
+        "next to accuracy: Haiku 5.5 at 96% may beat Opus 5.5 at 97% at a fortieth of the price."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "Put the steps of a prompt change in the order a careful team does them.",
+      "lines": [
+        "Collect and label real examples, including past failures",
+        "Score the current prompt to get a baseline",
+        "Change the prompt (one change at a time)",
+        "Score the new prompt on the same set",
+        "Read every case that changed, then decide"
+      ]
+    },
+    {
+      "type": "code",
+      "title": "An eval harness",
+      "prompt": [
+        "Write `static async Task<EvalReport> Evaluate(IReadOnlyList<EvalCase> cases, Func<string, Task<string>> classify)`.",
+        "The records are declared for you:",
+        "",
+        "```csharp",
+        "record EvalCase(string Input, string Expected);",
+        "record EvalReport(int Total, int Passed, int Errors, double Accuracy, List<string> Failures);",
+        "```",
+        "",
+        "- run `classify` on every input; compare its answer **trimmed and lower-cased** with `Expected`;",
+        "- a wrong answer adds `\"{input}: expected {expected}, got {answer}\"` to `Failures`;",
+        "- an exception does not stop the run: count it in `Errors` and add `\"{input}: error {ExceptionTypeName}\"`;",
+        "- `Accuracy` is passed / total (0 for an empty set)."
+      ],
+      "starter": [
+        "static async Task<EvalReport> Evaluate(IReadOnlyList<EvalCase> cases, Func<string, Task<string>> classify)",
+        "{",
+        "    // TODO",
+        "    return new EvalReport(0, 0, 0, 0, []);",
+        "}"
+      ],
+      "solution": [
+        "static async Task<EvalReport> Evaluate(IReadOnlyList<EvalCase> cases, Func<string, Task<string>> classify)",
+        "{",
+        "    var passed = 0;",
+        "    var failures = new List<string>();",
+        "    var errors = 0;",
+        "    foreach (var c in cases)",
+        "    {",
+        "        string got;",
+        "        try { got = (await classify(c.Input)).Trim().ToLowerInvariant(); }",
+        "        catch (Exception e)",
+        "        {",
+        "            errors++;",
+        "            failures.Add($\"{c.Input}: error {e.GetType().Name}\");",
+        "            continue;",
+        "        }",
+        "        if (got == c.Expected) passed++;",
+        "        else failures.Add($\"{c.Input}: expected {c.Expected}, got {got}\");",
+        "    }",
+        "    return new EvalReport(cases.Count, passed, errors, cases.Count == 0 ? 0 : (double)passed / cases.Count, failures);",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "var labels = new Dictionary<string, string> { [\"Charged twice\"] = \"billing\", [\"Crash on login\"] = \" Bug \", [\"Change my email\"] = \"billing\", [\"Dark mode?\"] = \"other\" };",
+        "Task<string> Fake(string input) => input == \"Timeout\" ? throw new TimeoutException() : Task.FromResult(labels[input]);",
+        "var cases = new List<EvalCase> { new(\"Charged twice\", \"billing\"), new(\"Crash on login\", \"bug\"), new(\"Change my email\", \"account\"), new(\"Dark mode?\", \"other\"), new(\"Timeout\", \"bug\") };",
+        "EvalReport? r = null;",
+        "await Dojo.TryAsync(\"an exception does not stop the run\", async () => r = await Evaluate(cases, Fake));",
+        "Dojo.Eq(\"total\", 5, r?.Total ?? -1);",
+        "Dojo.Eq(\"passed (answers trimmed and lower-cased)\", 3, r?.Passed ?? -1);",
+        "Dojo.Eq(\"errors\", 1, r?.Errors ?? -1);",
+        "Dojo.Eq(\"accuracy\", 0.6, r?.Accuracy ?? -1);",
+        "Dojo.Eq(\"failures name the case\", new List<string> { \"Change my email: expected account, got billing\", \"Timeout: error TimeoutException\" }, r?.Failures ?? []);",
+        "Dojo.Eq(\"empty set: accuracy 0\", 0.0, (await Evaluate([], Fake)).Accuracy);",
+        "",
+        "record EvalCase(string Input, string Expected);",
+        "record EvalReport(int Total, int Passed, int Errors, double Accuracy, List<string> Failures);"
+      ],
+      "hints": [
+        "Loop over the cases; `try { got = (await classify(c.Input)).Trim().ToLowerInvariant(); } catch (Exception e) { ...; continue; }`.",
+        "`cases.Count == 0 ? 0 : (double)passed / cases.Count`"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The new prompt scores 94% against the old 95% on 200 cases. What do you do?",
+      "options": [
+        "Read the cases that flipped; two tickets is within noise, so the decision depends on which ones changed",
+        "Ship it: 1% is nothing",
+        "Reject it: any drop is a regression",
+        "Add the failing cases to the prompt as examples and ship"
+      ],
+      "answer": 0,
+      "explain": "On 200 cases one point is two tickets. Look at what flipped (a P1 outage misfiled matters more than a feature request). And never tune on the eval set itself: keep a held-out part."
+    },
+    {
+      "type": "code",
+      "title": "The release gate",
+      "prompt": [
+        "Write `static bool ShipIt(EvalReport baseline, EvalReport candidate, double maxDrop)`: true when",
+        "",
+        "- both were run on the same number of cases (otherwise the comparison means nothing);",
+        "- the candidate had **no errors**;",
+        "- the candidate's accuracy is at least the baseline's minus `maxDrop`."
+      ],
+      "starter": [
+        "static bool ShipIt(EvalReport baseline, EvalReport candidate, double maxDrop)",
+        "{",
+        "    return candidate.Accuracy >= baseline.Accuracy;",
+        "}"
+      ],
+      "solution": [
+        "static bool ShipIt(EvalReport baseline, EvalReport candidate, double maxDrop)",
+        "{",
+        "    return candidate.Total == baseline.Total",
+        "        && candidate.Errors == 0",
+        "        && candidate.Accuracy >= baseline.Accuracy - maxDrop - 1e-9;",
+        "}"
+      ],
+      "template": [
+        "{{CODE}}",
+        "EvalReport R(int total, int passed, int errors = 0) => new(total, passed, errors, (double)passed / total, []);",
+        "Dojo.Check(\"better: ship\", ShipIt(R(200, 180), R(200, 190), 0.01), \"\");",
+        "Dojo.Check(\"within the allowed drop: ship\", ShipIt(R(200, 190), R(200, 188), 0.01), \"\");",
+        "Dojo.Check(\"a bigger drop: hold\", !ShipIt(R(200, 190), R(200, 180), 0.01), \"\");",
+        "Dojo.Check(\"errors: hold\", !ShipIt(R(200, 180), R(200, 195, errors: 1), 0.01), \"\");",
+        "Dojo.Check(\"different case counts: hold\", !ShipIt(R(200, 180), R(150, 149), 0.01), \"\");",
+        "",
+        "record EvalReport(int Total, int Passed, int Errors, double Accuracy, List<string> Failures);"
+      ],
+      "hints": [
+        "Three conditions joined with `&&`.",
+        "Compare doubles with a tiny tolerance: `>= baseline.Accuracy - maxDrop - 1e-9`."
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "front": "What goes into a good eval set?",
+      "back": "Real, labelled inputs from production (personal data removed), including the hard cases and every past bug; scored with a fixed metric against a baseline."
+    }
+  ]
+}

@@ -24,14 +24,14 @@ public static class XunitCheck
     public const string NoTests = "No test ran. xUnit runs public methods marked [Fact] or [Theory] in public classes (not static, not nested in a static class).";
 
     public static async Task<CheckResult> LearnerTests(CSharpRunner runner, JsonObject spec, string code, List<TestResult> results,
-        IReadOnlyList<(string Path, string Text)>? extra, bool web, bool efCore)
+        IReadOnlyList<(string Path, string Text)>? extra, bool web, bool efCore, bool anthropic = false)
     {
         var target = Builds.Text(spec["target"]) ?? "";
         var file = (string?)spec["file"] is { Length: > 0 } f ? f : "Target.cs";
         List<(string Path, string Text)> Files(string text) => [.. extra ?? [], (file, text)];
         var sw = Stopwatch.StartNew();
 
-        var (program, diags) = runner.Compile(code, null, web, efCore: efCore, extra: Files(target), xunit: true);
+        var (program, diags) = runner.Compile(code, null, web, efCore: efCore, extra: Files(target), xunit: true, anthropic: anthropic);
         if (program is null) return new(false, false, diags, results, "", "", false, sw.ElapsedMilliseconds);
 
         string stdout, stderr;
@@ -69,7 +69,7 @@ public static class XunitCheck
             var row = $"Catches the bug: {name}";
             var (mutated, problem) = PyTest.Mutate(target, mutant);
             if (problem is not null) { results.Add(new(row, false, "The step is broken: " + problem)); report.Add((name, false, "broken mutant")); continue; }
-            var (mp, mdiags) = runner.Compile(code, null, web, efCore: efCore, extra: Files(mutated), xunit: true);
+            var (mp, mdiags) = runner.Compile(code, null, web, efCore: efCore, extra: Files(mutated), xunit: true, anthropic: anthropic);
             if (mp is null)
             {
                 var why = mdiags.FirstOrDefault(d => d.Severity == "error");

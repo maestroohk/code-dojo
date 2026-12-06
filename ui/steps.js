@@ -10,6 +10,7 @@ import { interleaveCard, interleaveDetail } from './interleave.js';
 import { memoryTrace, eventLoop } from './polyviz.js';
 import { testViz } from './testviz.js';
 import { otelViz, otelResult } from './otelviz.js';
+import { aiViz, aiResult } from './aiviz.js';
 /** The language free runs use: the lesson's (a module may run another language than its track, app.js sets it). */
 const runLang = () => document.documentElement.dataset.codeLang || undefined;
 import { sqlGrid } from './sqlgrid.js';
@@ -229,6 +230,7 @@ function learn(step, ctx) {
       step.tfplan && tfPlan(step.tfplan),
       archVisuals(step),
       step.azviz && azViz(step.azviz),
+      step.aiviz && aiViz(step.aiviz),
       sqlVisuals(step)),
     ready: () => true, check: async () => ({ correct: true }), reveal() {}, lock() {},
   };
@@ -648,6 +650,7 @@ function drawRunOutput(panel, r, { stdin } = {}) {
         h('div', h('div.test-name', t.name), !t.pass && t.detail && interleaveDetail(t.detail))))));
   }
   if (r.telemetry) { const ov = otelResult(r.telemetry); if (ov) panel.append(ov); }   // OpenTelemetry steps: the spans and logs the code exported
+  if (r.ai) { const av = aiResult(r.ai); if (av) panel.append(av); }   // Anthropic steps: what the code sent to the fake API
   if (r.timedOut) panel.append(h('div.diag.error', 'Stopped: it ran for too long. Is there a loop that never ends, or is it waiting for something that never happens?'));
   if (stdin) panel.append(h('div.out-section', h('div.out-title', 'Input given'), h('pre.out', stdin)));
   if (r.stdout || !r.tests?.length) {

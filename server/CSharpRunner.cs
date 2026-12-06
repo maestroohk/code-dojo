@@ -11,8 +11,10 @@ public record Mark(string Name, bool Pass, string Detail);
 public record RunOutput(string Stdout, string Stderr, int ExitCode, bool TimedOut, bool Truncated, long Ms, List<Mark> Marks);
 
 /// <summary>A compiled learner program sitting in its own temp folder. Dispose deletes it.</summary>
-public sealed class Compiled(string dir, string dll, bool web = false, bool efCore = false, bool xunit = false, bool otel = false) : IDisposable
+public sealed class Compiled(string dir, string dll, bool web = false, bool efCore = false, bool xunit = false, bool otel = false, bool anthropic = false) : IDisposable
 {
+    /// <summary>Uses the Anthropic SDK (framework "anthropic"): larger CPU budget, and its calls to the fake API are captured (CSharpRunner.Ai.cs).</summary>
+    public bool Anthropic => anthropic;
     /// <summary>Uses the OpenTelemetry SDK (framework "otel"): larger CPU budget, and its telemetry is captured (CSharpRunner.Otel.cs).</summary>
     public bool Otel => otel;
     public string Dir => dir;
@@ -427,7 +429,7 @@ public sealed partial class CSharpRunner
     /// <param name="xunit">Reference xUnit v3, NSubstitute, FakeTimeProvider and TestHost, and give the program xUnit's entry point
     /// (framework "xunit"): running it runs every test in it (RunTests, ReadXunit). Top-level statements still win as the entry point.</param>
     public (Compiled? Program, List<Diag> Diagnostics) Compile(string code, string? template = null, bool web = false, bool live = false, bool efCore = false,
-        IEnumerable<(string Path, string Text)>? extra = null, bool xunit = false, bool otel = false)
+        IEnumerable<(string Path, string Text)>? extra = null, bool xunit = false, bool otel = false, bool anthropic = false)
     {
         var tree = CSharpSyntaxTree.ParseText(BuildSource(code, template), Parse, path: "Source.cs", encoding: Encoding.UTF8);
         web |= live;
@@ -457,6 +459,14 @@ public sealed partial class CSharpRunner
             refs = (refs == _refs ? _webRefs : refs).Concat(otelLib.Refs);
             trees = [.. trees, otelLib.Support];
             if (web) trees = [.. trees, otelLib.WebSupport];
+        }
+        AiLib? aiLib = null;
+        if (anthropic && !live)
+        {
+            aiLib = _ai.Value;
+            // Configuration, logging and IHttpClientFactory come from the ASP.NET Core shared framework, also for console steps.
+            refs = (refs == _refs ? _webRefs : refs).Concat(aiLib.Refs);
+            trees = web && !xunit ? [.. trees, aiLib.Support, aiLib.WebSupport] : web ? [.. trees, aiLib.Support] : [.. trees, aiLib.Support, aiLib.ConsoleSupport];
         }
         if (extra is not null)
             trees = [.. trees, .. extra.Select(e => CSharpSyntaxTree.ParseText(e.Text, Parse, path: e.Path, encoding: Encoding.UTF8))];
@@ -493,16 +503,18 @@ public sealed partial class CSharpRunner
             return (null, diags);
         }
         File.WriteAllText(Path.Combine(dir, "Exercise.runtimeconfig.json"),
-            tests is not null ? TestRuntimeConfig(tests, efCore ? _ef.Value.Dir : null, otelLib?.Dir)
+            tests is not null ? TestRuntimeConfig(tests, efCore ? _ef.Value.Dir : null, otelLib?.Dir, aiLib?.Dir)
+            : aiLib is not null ? AiRuntimeConfig(aiLib.Dir, efCore ? _ef.Value.Dir : null)
             : otelLib is not null ? OtelRuntimeConfig(otelLib, efCore ? _ef.Value.Dir : null)
             : efCore ? _ef.Value.RuntimeConfig : web ? _webRuntimeConfig : _runtimeConfig);
         // A test assembly is not a web server: its tests host the app themselves (TestServer), so no port is handed out.
-        return (new Compiled(dir, dll, web && tests is null, efCore, tests is not null, otelLib is not null), diags);
+        return (new Compiled(dir, dll, web && tests is null, efCore, tests is not null, otelLib is not null, aiLib is not null), diags);
     }
 
-    string TestRuntimeConfig(TestLib tests, string? efDir, string? otelDir = null)
+    string TestRuntimeConfig(TestLib tests, string? efDir, string? otelDir = null, string? aiDir = null)
     {
         var props = new Dictionary<string, object> { ["Dojo.TestLibDir"] = tests.Dir };
+        if (aiDir is not null) props["Dojo.AiDir"] = aiDir;
         if (efDir is not null) props["Dojo.LibDir"] = efDir;
         if (otelDir is not null) props["Dojo.OtelDir"] = otelDir;
         return System.Text.Json.JsonSerializer.Serialize(new
@@ -596,7 +608,7 @@ public sealed partial class CSharpRunner
     public async Task<RunOutput> Run(Compiled program, string? stdin, int wallMs = WallLimitMs, int cpuMs = CpuLimitMs)
     {
         // xUnit's runner JITs a fair amount before the first test, like EF Core: the same larger CPU budget.
-        if ((program.EfCore || program.Xunit || program.Otel) && cpuMs == CpuLimitMs) cpuMs = EfCpuLimitMs;
+        if ((program.EfCore || program.Xunit || program.Otel || program.Anthropic) && cpuMs == CpuLimitMs) cpuMs = EfCpuLimitMs;
         await Gate.WaitAsync();
         try
         {
@@ -643,6 +655,10 @@ public sealed partial class CSharpRunner
         psi.Environment["DOTNET_NOLOGO"] = "1";
         psi.Environment["DOTNET_gcServer"] = "0";
         psi.Environment["DOTNET_TieredPGO"] = "0";
+        // Learner programs never inherit the user's Anthropic credentials, and the SDK's default base URL is a closed port.
+        psi.Environment.Remove("ANTHROPIC_API_KEY");
+        psi.Environment.Remove("ANTHROPIC_AUTH_TOKEN");
+        psi.Environment["ANTHROPIC_BASE_URL"] = BlackholeBaseUrl;
         if (program.Web)
         {
             // A free loopback port for this run only. The test thread compiled into the program

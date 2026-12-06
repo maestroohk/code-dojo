@@ -1,0 +1,256 @@
+{
+  "title": "A person in the loop",
+  "summary": "Tools that read can run on their own; tools that change something (send, pay, delete) wait for a person's yes, are idempotent, and are scoped to the current user.",
+  "minutes": 12,
+  "kind": "lesson",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Reads run, writes wait",
+      "body": [
+        "Split tools by what they can do:",
+        "",
+        "- **Read-only** (look up an order, search the docs): run them when the model asks, scoped to the current user's data.",
+        "- **Side effects** (refund, send an email, cancel, delete, deploy): the loop **pauses** and shows a person exactly what",
+        "  will happen (\"Refund 49.90 to the card ending 4242 for A-1042?\"). Run it only on a yes. On a no, answer the call with",
+        "  `IsError = true` and say it was declined, so the model explains instead of retrying.",
+        "",
+        "Three more rules from production:",
+        "- **Your code enforces limits**, not the prompt: the refund tool itself refuses amounts over the order total and",
+        "  orders of other customers.",
+        "- **Idempotency keys** on every side effect (derive one from the `tool_use` id), so a retried request cannot refund twice.",
+        "- **Log every tool call** with its input and who approved it."
+      ],
+      "aiviz": {
+        "kind": "loop",
+        "title": "A refund waits for a person",
+        "model": "claude-opus-5-5",
+        "turns": [
+          {
+            "type": "model",
+            "stop": "tool_use",
+            "usage": {
+              "input": 3100,
+              "output": 140
+            },
+            "text": "Let me look at the order first.",
+            "calls": [
+              {
+                "name": "get_order_status",
+                "input": {
+                  "order_id": "A-1042"
+                }
+              }
+            ]
+          },
+          {
+            "type": "tools",
+            "results": [
+              {
+                "name": "get_order_status",
+                "ms": 35,
+                "output": "{\"status\":\"delivered\",\"total\":49.90,\"damaged_report\":true}"
+              }
+            ],
+            "note": "Read-only: runs without asking."
+          },
+          {
+            "type": "model",
+            "stop": "tool_use",
+            "usage": {
+              "input": 180,
+              "output": 120,
+              "cacheRead": 3100
+            },
+            "text": "The parcel was reported damaged. I'll refund it.",
+            "calls": [
+              {
+                "name": "issue_refund",
+                "input": {
+                  "order_id": "A-1042",
+                  "amount": 49.9
+                }
+              }
+            ]
+          },
+          {
+            "type": "tools",
+            "approval": true,
+            "results": [
+              {
+                "name": "issue_refund",
+                "output": "Waiting for an agent to approve a refund of 49.90 for A-1042"
+              }
+            ],
+            "note": "Side effect: the loop pauses and a person sees exactly what will happen."
+          },
+          {
+            "type": "tools",
+            "results": [
+              {
+                "name": "issue_refund",
+                "ms": 410,
+                "output": "refund R-881 created"
+              }
+            ],
+            "note": "Approved: now it runs, with an idempotency key so a retry cannot refund twice."
+          },
+          {
+            "type": "model",
+            "stop": "end_turn",
+            "usage": {
+              "input": 90,
+              "output": 160,
+              "cacheRead": 3400
+            },
+            "text": "I've refunded 49.90 to your card (reference R-881). It should arrive in 3 to 5 working days."
+          }
+        ],
+        "caption": "Reads run freely; anything that changes the world waits for a yes."
+      }
+    },
+    {
+      "type": "sort",
+      "prompt": "Can it run on its own, or does it need a person's approval?",
+      "buckets": [
+        "Run it",
+        "Ask first"
+      ],
+      "items": [
+        [
+          "get_order_status",
+          0
+        ],
+        [
+          "search_help_articles",
+          0
+        ],
+        [
+          "issue_refund",
+          1
+        ],
+        [
+          "send_email",
+          1
+        ],
+        [
+          "cancel_subscription",
+          1
+        ],
+        [
+          "list_my_invoices",
+          0
+        ]
+      ]
+    },
+    {
+      "type": "code",
+      "title": "Approve before acting",
+      "prompt": [
+        "Write",
+        "",
+        "```csharp",
+        "static async Task<List<ContentBlockParam>> RunWithApproval(Message m,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<string>> run,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<bool>> askHuman)",
+        "```",
+        "",
+        "- `get_order_status` and `search_orders` are read-only: `run` them straight away;",
+        "- **any other tool** (an allow-list, not a block-list: a new tool is safe by default) first calls `askHuman(name, input)`;",
+        "  on `true` run it; on `false` do **not** run it and answer with `IsError = true` and the content",
+        "  `The user declined this action. Do not try it again; tell the user what you would have done.`",
+        "- one result per `tool_use`, in order."
+      ],
+      "starter": [
+        "static async Task<List<ContentBlockParam>> RunWithApproval(Message m,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<string>> run,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<bool>> askHuman)",
+        "{",
+        "    var results = new List<ContentBlockParam>();",
+        "    foreach (var block in m.Content)",
+        "        if (block.TryPickToolUse(out var tu))",
+        "            results.Add(new ToolResultBlockParam { ToolUseID = tu.ID, Content = await run(tu.Name, tu.Input) });",
+        "    return results;",
+        "}"
+      ],
+      "solution": [
+        "static async Task<List<ContentBlockParam>> RunWithApproval(Message m,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<string>> run,",
+        "    Func<string, IReadOnlyDictionary<string, JsonElement>, Task<bool>> askHuman)",
+        "{",
+        "    string[] readOnly = [\"get_order_status\", \"search_orders\"];",
+        "    var results = new List<ContentBlockParam>();",
+        "    foreach (var block in m.Content)",
+        "    {",
+        "        if (!block.TryPickToolUse(out var tu)) continue;",
+        "        if (!readOnly.Contains(tu.Name) && !await askHuman(tu.Name, tu.Input))",
+        "        {",
+        "            results.Add(new ToolResultBlockParam { ToolUseID = tu.ID, Content = \"The user declined this action. Do not try it again; tell the user what you would have done.\", IsError = true });",
+        "            continue;",
+        "        }",
+        "        results.Add(new ToolResultBlockParam { ToolUseID = tu.ID, Content = await run(tu.Name, tu.Input) });",
+        "    }",
+        "    return results;",
+        "}"
+      ],
+      "template": [
+        "static List<ContentBlockParam> Echo(Message m)",
+        "{",
+        "    List<ContentBlockParam> echo = [];",
+        "    foreach (var b in m.Content)",
+        "    {",
+        "        if (b.TryPickThinking(out var th)) echo.Add(new ThinkingBlockParam { Thinking = th.Thinking, Signature = th.Signature });",
+        "        else if (b.TryPickText(out var tx)) echo.Add(new TextBlockParam { Text = tx.Text });",
+        "        else if (b.TryPickToolUse(out var tu)) echo.Add(new ToolUseBlockParam { ID = tu.ID, Name = tu.Name, Input = tu.Input });",
+        "    }",
+        "    return echo;",
+        "}",
+        "",
+        "    {{CODE}}",
+        "    var fake = new FakeClaude()",
+        "        .Reply(FakeClaude.Message(\"tool_use\",",
+        "            FakeClaude.ToolUse(\"toolu_01\", \"get_order_status\", new { order_id = \"A-1042\" }),",
+        "            FakeClaude.ToolUse(\"toolu_02\", \"issue_refund\", new { order_id = \"A-1042\", amount = 49.90 }),",
+        "            FakeClaude.ToolUse(\"toolu_03\", \"send_email\", new { to = \"customer\", body = \"...\" })))",
+        "        .Reply(FakeClaude.Message(\"end_turn\", FakeClaude.Text(\"ok\")));",
+        "    var client = fake.Client();",
+        "    var request = new MessageCreateParams { Model = \"claude-opus-5-5\", MaxTokens = 1024, Messages = [new UserMessageParam { Content = \"My parcel arrived broken\" }] };",
+        "    var m = await client.Messages.Create(request);",
+        "    var ran = new List<string>();",
+        "    var asked = new List<string>();",
+        "    Task<string> Run(string name, IReadOnlyDictionary<string, JsonElement> input) { ran.Add(name); return Task.FromResult(name + \" done\"); }",
+        "    Task<bool> Ask(string name, IReadOnlyDictionary<string, JsonElement> input) { asked.Add(name + \" \" + JsonSerializer.Serialize(input)); return Task.FromResult(name == \"issue_refund\"); }",
+        "    var results = await RunWithApproval(m, Run, Ask);",
+        "    Dojo.Eq(\"the person was asked about both side effects, with the input\", new List<string> { \"issue_refund {\\\"order_id\\\":\\\"A-1042\\\",\\\"amount\\\":49.9}\", \"send_email {\\\"to\\\":\\\"customer\\\",\\\"body\\\":\\\"...\\\"}\" }, asked);",
+        "    Dojo.Eq(\"the read ran without asking; the approved refund ran; the declined email did not\", new List<string> { \"get_order_status\", \"issue_refund\" }, ran);",
+        "    await client.Messages.Create(request with { Messages = [.. request.Messages, new AssistantMessageParam { Content = Echo(m) }, new UserMessageParam { Content = results }] });",
+        "    var r = fake.Last!.Body[\"messages\"]?[2]?[\"content\"] as JsonArray ?? [];",
+        "    Dojo.Check(\"the API accepted the results\", fake.Last!.Status == 200, fake.Last!.Response);",
+        "    Dojo.Eq(\"the declined call is an error result\", true, (bool?)(r.Count > 2 ? r[2]?[\"is_error\"] : null) ?? false);",
+        "    Dojo.Eq(\"with the decline message\", \"The user declined this action. Do not try it again; tell the user what you would have done.\", r.Count > 2 ? FakeClaude.TextOf(r[2]?[\"content\"]) : \"\");"
+      ],
+      "hints": [
+        "Keep an allow-list `string[] readOnly = [\"get_order_status\", \"search_orders\"];`.",
+        "`if (!readOnly.Contains(tu.Name) && !await askHuman(tu.Name, tu.Input)) { results.Add(... IsError = true ...); continue; }`"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The refund tool is behind an approval. What else must the tool itself check?",
+      "options": [
+        "That the order belongs to the signed-in customer and the amount is at most what they paid",
+        "Nothing: the person approved it",
+        "That the model was confident",
+        "That the prompt said it is allowed"
+      ],
+      "answer": 0,
+      "explain": "Approval catches mistakes a person can see. Permission and limit checks in the tool catch the rest, including injected instructions the reviewer missed."
+    }
+  ],
+  "cards": [
+    {
+      "front": "Allow-list or block-list for tools that may run without approval?",
+      "back": "Allow-list: only known read-only tools run unasked, so a newly added tool is safe by default."
+    }
+  ]
+}
