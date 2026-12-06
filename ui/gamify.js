@@ -205,7 +205,7 @@ export function init(allTracks) {
   quests.today();
   const recap = habits.weeklyRecap();
   if (recap) setTimeout(() => toastLine(recap.tier.icon, `Last week: ${recap.tier.name}`,
-    `${recap.xp.toLocaleString()} XP${recap.record ? ', a new personal best!' : recap.before ? ` (your best is ${recap.before.toLocaleString()})` : ''}. A new week starts now.`, 'gold', 8000), 900);
+    `${recap.xp.toLocaleString()} XP${recap.record ? ', a new personal best' : recap.before ? ` (your best is ${recap.before.toLocaleString()})` : ''}. A new week starts now.`, 'gold', 8000), 900);
   applyTheme();
   game.on(onEvent);
   game.save();

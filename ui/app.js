@@ -277,7 +277,16 @@ function lessonByKey(key) {
   const track = tracks.find(x => x.id === t), module = track?.modules.find(x => x.id === m), lesson = module?.lessons.find(x => x.id === l);
   return lesson && { track, module, lesson };
 }
-const currentTrack = () => tracks.find(t => t.id === sessionStorage.getItem('track')) || tracks[0];
+// The topic to continue: the one picked in this tab, else the one you last finished a lesson in, else the first
+// topic in course order (not the server's alphabetical list, where a new topic could jump to the front).
+const currentTrack = () => {
+  const picked = tracks.find(t => t.id === sessionStorage.getItem('track'));
+  if (picked) return picked;
+  const done = Object.entries(game.state.lessons || {}).filter(([, l]) => l && l.completedAt)
+    .sort(([, a], [, b]) => String(b.completedAt).localeCompare(String(a.completedAt)));
+  const last = done.length ? tracks.find(t => t.id === done[0][0].split('/')[0]) : null;
+  return last || [...tracks].sort((a, b) => (a.order ?? 99) - (b.order ?? 99) || a.title.localeCompare(b.title))[0];
+};
 
 /** The learning center: every topic and lab on one page. */
 function home() {
