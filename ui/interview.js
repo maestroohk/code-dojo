@@ -17,7 +17,8 @@ import { codeTrace } from './codetrace.js';
 import { clock } from './pacing.js';
 
 export const MOCK_MINUTES = 45;
-const COMPLEXITIES = ['O(1)', 'O(log n)', 'O(n)', 'O(n log n)', 'O(n + m)', 'O(n · k)', 'O(n²)', 'O(2ⁿ)', 'O(n!)', 'other'];
+// Common answers; references like O(h), O(k) or O(V + E) are there too. A space that names another variable is judged by the learner.
+const COMPLEXITIES = ['O(1)', 'O(log n)', 'O(k)', 'O(h)', 'O(n)', 'O(n + m)', 'O(V + E)', 'O(n log k)', 'O(n log n)', 'O(n · k)', 'O(n·m)', 'O(n²)', 'O(2ⁿ)', 'O(n!)', 'other'];
 
 /** "O(n log n)" and "O(n log(n))" are the same claim: compare loosely. */
 export const sameBigO = (a, b) => {
@@ -293,7 +294,7 @@ async function rubric(page, katas, metas, m, ms, timeUp) {
     mark(r.passed, r.checks[1] ? `**Correctness:** ${r.checks[0]} of ${r.checks[1]} hidden checks passed on your last run.` : '**Correctness:** never ran the checks.'),
     mark(r.perf === null ? null : r.perf && r.passed, r.perf === null ? '**Performance:** not reached.' : r.perf ? '**Performance:** the large input finished in time.' : '**Performance:** too slow on the large input. Look for a loop inside a loop.'),
     mark(r.edge[1] ? r.edge[0] === r.edge[1] : null, r.edge[1] ? `**Edge cases:** ${r.edge[0]} of ${r.edge[1]} edge-case checks passed.` : '**Edge cases:** not reached.'),
-    mark(r.timeOk && r.spaceOk, `**Complexity:** you said time ${r.time || '?'}, space ${r.space || '?'}; the reference is time ${r.ref.time || '?'}, space ${r.ref.space || '?'}.${r.timeOk && r.spaceOk ? '' : ' If yours differs, can you say why in one sentence?'}`),
+    mark(r.timeOk, `**Complexity:** you said time ${r.time || '?'}, space ${r.space || '?'}; the reference is time ${r.ref.time || '?'}, space ${r.ref.space || '?'}.${r.timeOk && r.spaceOk ? '' : r.timeOk ? ' The space is written differently: is yours the same bound, or worse?' : ' If yours differs, can you say why in one sentence?'}`),
     mark(r.approach, r.approach ? '**Approach first:** you wrote your plan before coding.' : '**Approach first:** no plan was written before coding.'),
     mark(r.runs > 0 && r.runs <= 3, `**Testing:** ${r.runs} run${r.runs === 1 ? '' : 's'} of the hidden checks${r.runs > 3 ? ': guessing against the tests. Trace your code by hand with a small case first.' : '.'}`),
     r.hints > 0 && mark(false, `**Hints:** ${r.hints} used. Fine in an interview if you ask early and say what you are stuck on.`),
@@ -312,12 +313,12 @@ async function rubric(page, katas, metas, m, ms, timeUp) {
     const solvedAll = rows.filter(r => r.passed).length;
     if (solvedAll) game.addXp(20 * solvedAll, 'practice');
     game.save(true);
-    location.hash = '#/katas/mock';
+    mockView(page);   // the hash is already #/katas/mock, so re-render here
   } }, 'Save to my history');
   const discardBtn = h('button.btn.ghost', { type: 'button', onclick: async () => {
     if (!(await ask('Discard this mock interview without saving it?', { ok: 'Discard', danger: true }))) return;
     for (const k of katas) delete game.state.drafts[`mock:${k.id}`];
-    delete s.mockActive; game.save(true); location.hash = '#/katas/mock';
+    delete s.mockActive; game.save(true); mockView(page);   // the hash is already #/katas/mock, so re-render here
   } }, 'Discard');
 
   page('practice',
