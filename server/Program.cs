@@ -201,7 +201,8 @@ app.MapPost("/api/apps/{id}/send", async (string id, AppHost.SendRequest req) =>
 app.MapPost("/api/outline", (RunRequest req) => Results.Json(CodeOutline.Read(req.Code ?? ""), json));
 // Live network labs: Docker-based networking and security labs with an in-page terminal (NetLabs.cs).
 var netlabs = NetLabs.Map(app, root, stateDir);
-ProgressSync.Map(app, stateDir, netlabs);
+// Learner profiles: each has its own progress, welcome answers and sync folder (Profiles.cs).
+ProgressSync.Map(app, Profiles.Map(app, stateDir, netlabs));
 // Learning paths: role routes across topics, stored as content/paths/*.json (Paths.cs).
 Paths.Map(app, root, netlabs);
 // Terminal steps: a real shell in a throwaway container per lesson step, checked by real commands (TermSteps.cs).

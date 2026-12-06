@@ -5,7 +5,7 @@
 //
 // Nothing here replaces a record: imports and syncs merge (union of lessons, best stars, newest drafts...), and the
 // server keeps a backup of what it had before every change in .state/backups.
-import { h, api } from './util.js';
+import { h, api, profileHeaders } from './util.js';
 import * as game from './game.js';
 
 const when = iso => {
@@ -18,7 +18,7 @@ const when = iso => {
 };
 
 async function post(path, body, method = 'POST') {
-  const res = await fetch('/api/' + path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  const res = await fetch('/api/' + path, { method, headers: { 'Content-Type': 'application/json', ...profileHeaders() }, body: JSON.stringify(body ?? {}) });
   if (!res.ok) throw new Error(`${path}: ${res.status}`);
   return res.json();
 }

@@ -432,14 +432,13 @@ public sealed class ProgressSync : IDisposable
 
     // ------------------------------------------------------------ endpoints
 
-    public static ProgressSync Map(WebApplication app, string stateDir, NetLabs? netlabs)
+    public static void Map(WebApplication app, Profiles profiles)
     {
-        var sync = new ProgressSync(stateDir, netlabs);
-        app.Lifetime.ApplicationStopping.Register(sync.Dispose);
         var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
         app.MapGet("/api/progress", (HttpContext ctx) =>
         {
+            var sync = profiles.For(ctx);
             lock (sync._lock)
             {
                 ctx.Response.Headers[RevHeader] = $"{sync._revBase}.{sync._counter}";
@@ -449,6 +448,7 @@ public sealed class ProgressSync : IDisposable
 
         app.MapPut("/api/progress", async (HttpContext ctx) =>
         {
+            var sync = profiles.For(ctx);
             JsonNode? node;
             try { node = await JsonNode.ParseAsync(ctx.Request.Body); }   // reject anything that is not JSON
             catch (JsonException) { return Results.BadRequest("not JSON"); }
@@ -460,13 +460,15 @@ public sealed class ProgressSync : IDisposable
         });
 
         // The welcome profile (docs/CURRICULUM.md 3.8) as its own file, so it survives a progress reset and can be edited by hand.
-        app.MapGet("/api/profile", () =>
+        app.MapGet("/api/profile", (HttpContext ctx) =>
         {
+            var sync = profiles.For(ctx);
             lock (sync._lock)
                 return Results.Text(File.Exists(sync._profileFile) ? File.ReadAllText(sync._profileFile) : "null", "application/json");
         });
         app.MapPut("/api/profile", async (HttpRequest req) =>
         {
+            var sync = profiles.For(req.HttpContext);
             using var doc = await JsonDocument.ParseAsync(req.Body);
             if (doc.RootElement.ValueKind is not (JsonValueKind.Object or JsonValueKind.Null)) return Results.BadRequest("a profile is a JSON object");
             var text = JsonSerializer.Serialize(doc.RootElement, Indented);
@@ -477,6 +479,7 @@ public sealed class ProgressSync : IDisposable
 
         app.MapGet("/api/sync/export", (HttpContext ctx) =>
         {
+            var sync = profiles.For(ctx);
             var bundle = sync.Bundle();
             ctx.Response.Headers.ContentDisposition = $"attachment; filename=\"code-dojo-progress-{DateTime.Now:yyyy-MM-dd}.json\"";
             return Results.Text(bundle.ToJsonString(Indented), "application/json");
@@ -487,6 +490,7 @@ public sealed class ProgressSync : IDisposable
 
         app.MapPost("/api/sync/preview", async (HttpRequest req) =>
         {
+            var sync = profiles.For(req.HttpContext);
             var (bundle, error) = Incoming(await ReadJson(req));
             if (bundle is null) return Results.Json(new { ok = false, error }, json);
             return Results.Text(new JsonObject { ["ok"] = true, ["summary"] = sync.Preview(bundle), ["machine"] = bundle["machine"]?.DeepClone(), ["exportedAt"] = bundle["exportedAt"]?.DeepClone() }.ToJsonString(), "application/json");
@@ -494,6 +498,7 @@ public sealed class ProgressSync : IDisposable
 
         app.MapPost("/api/sync/import", async (HttpRequest req) =>
         {
+            var sync = profiles.For(req.HttpContext);
             var (bundle, error) = Incoming(await ReadJson(req));
             if (bundle is null) return Results.Json(new { ok = false, error }, json);
             var (summary, backup, progress) = sync.Apply(bundle, "import");
@@ -501,10 +506,11 @@ public sealed class ProgressSync : IDisposable
             return Results.Text(new JsonObject { ["ok"] = true, ["summary"] = summary, ["backup"] = backup, ["rev"] = sync.Rev, ["state"] = progress }.ToJsonString(), "application/json");
         });
 
-        app.MapGet("/api/sync/status", () => Results.Text(sync.Status().ToJsonString(), "application/json"));
+        app.MapGet("/api/sync/status", (HttpContext ctx) => Results.Text(profiles.For(ctx).Status().ToJsonString(), "application/json"));
 
         app.MapPut("/api/sync/config", async (HttpRequest req) =>
         {
+            var sync = profiles.For(req.HttpContext);
             if (await ReadJson(req) is not JsonObject body) return Results.Json(new { ok = false, error = "Send { \"folder\": path or \"\", \"machine\": name }." }, json);
             if (sync.Configure(body?["folder"]?.ToString(), body?["machine"]?.ToString()) is { } error) return Results.Json(new { ok = false, error }, json);
             JsonObject? summary = null;
@@ -513,8 +519,9 @@ public sealed class ProgressSync : IDisposable
             return Results.Text(new JsonObject { ["ok"] = true, ["summary"] = summary, ["status"] = sync.Status() }.ToJsonString(), "application/json");
         });
 
-        app.MapPost("/api/sync/now", async () =>
+        app.MapPost("/api/sync/now", async (HttpContext ctx) =>
         {
+            var sync = profiles.For(ctx);
             try
             {
                 var summary = await sync.SyncNow();
@@ -523,15 +530,14 @@ public sealed class ProgressSync : IDisposable
             catch (Exception e) { return Results.Json(new { ok = false, error = e.Message }, json); }
         });
 
-        app.MapPost("/api/sync/git/{action}", async (string action) =>
+        app.MapPost("/api/sync/git/{action}", async (string action, HttpContext ctx) =>
         {
+            var sync = profiles.For(ctx);
             if (action is not ("pull" or "push")) return Results.NotFound();
             var (ok, log) = action == "pull" ? await sync.GitPull() : await sync.GitPush();
             sync._lastError = ok ? null : $"git {action} failed";
             return Results.Text(new JsonObject { ["ok"] = ok, ["log"] = log, ["status"] = sync.Status() }.ToJsonString(), "application/json");
         });
-
-        return sync;
     }
 
     static async Task<JsonNode?> ReadJson(HttpRequest req)

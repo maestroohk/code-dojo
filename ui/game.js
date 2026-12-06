@@ -1,6 +1,6 @@
 // Progress and game rules: XP, levels, daily streak, stars, achievements, spaced review.
 // State lives in .state/progress.json on this machine (via the local server).
-import { api } from './util.js';
+import { api, profileHeaders } from './util.js';
 import * as pacing from './pacing.js';
 
 const DEFAULTS = () => ({
@@ -64,14 +64,14 @@ export function replaceState(saved, newRev) {
 
 /** Re-read progress.json (after another machine's record was merged in on the server). */
 export async function reload() {
-  const res = await fetch('/api/progress');
+  const res = await fetch('/api/progress', { headers: profileHeaders() });
   if (!res.ok) return false;
   replaceState(await res.json(), res.headers.get('X-Dojo-Rev'));
   return true;
 }
 
 export async function load() {
-  const saved = await fetch('/api/progress').then(r => { rev = r.headers.get('X-Dojo-Rev'); return r.ok ? r.json() : {}; }).catch(() => ({}));
+  const saved = await fetch('/api/progress', { headers: profileHeaders() }).then(r => { rev = r.headers.get('X-Dojo-Rev'); return r.ok ? r.json() : {}; }).catch(() => ({}));
   state = withDefaults(saved);
   // The welcome profile also lives in .state/profile.json (GET/PUT /api/profile); state.profile is its cache.
   const file = await api('profile').catch(() => null);
@@ -105,7 +105,7 @@ export function save(now) {
   saveTimer = null;
   const put = () => {
     saveTimer = null;
-    const p = fetch('/api/progress', { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(rev ? { 'X-Dojo-Rev': rev } : {}) }, body: JSON.stringify(state) })
+    const p = fetch('/api/progress', { method: 'PUT', headers: { 'Content-Type': 'application/json', ...profileHeaders(), ...(rev ? { 'X-Dojo-Rev': rev } : {}) }, body: JSON.stringify(state) })
       .then(async res => {
         if (!res.ok) throw new Error(`progress: ${res.status}`);
         const newRev = res.headers.get('X-Dojo-Rev');
@@ -120,6 +120,12 @@ export function save(now) {
   };
   if (now) return put();
   saveTimer = setTimeout(put, 400);
+}
+
+/** Write any pending save now and wait for it (before switching profile). */
+export async function flush() {
+  if (saveTimer) save(true);
+  while (saving) await saving.catch(() => { });
 }
 
 export function reset() { state = DEFAULTS(); return save(true); }

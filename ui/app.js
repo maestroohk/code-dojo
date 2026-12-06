@@ -40,6 +40,7 @@ import { syncPanel, startWatcher } from './sync.js';
 import * as flashcards from './flashcards.js';
 import * as katas from './katas.js';
 import { tutorSetting } from './explain.js';
+import * as profiles from './profiles.js';               // learner profiles and sign-in
 
 const app = document.getElementById('app');
 let tracks = [];
@@ -101,6 +102,7 @@ function header(active) {
         ['#/playground', 'Playground', 'playground'], ['#/glossary', 'Glossary', 'glossary'], ['#/notes', 'Notes', 'notes'],
         ['#/features', "What's in the dojo", 'features'], ['#/profile', 'Profile', 'profile']])),
     searchButton(),
+    profiles.profileChip(),
     h('div.stats',
       h(`div.stat.streak${days > 0 && game.state.days[game.dayKey()] ? '.lit' : ''}`, { title: `${days}-day streak${gamify.freezes() ? ` · ${gamify.freezes()} streak freeze${gamify.freezes() === 1 ? '' : 's'}` : ''}` },
         h('span', '🔥'), h('b', days), gamify.freezes() > 0 && h('span.stat-freeze', '❄'.repeat(gamify.freezes()))),
@@ -1291,6 +1293,7 @@ function profile() {
       h('div.card', h('b.card-num', s.stats.codePassed), h('span.muted', 'code exercises passed')),
       h('div.card', h('b.card-num', answered ? `${Math.round((s.stats.correct / answered) * 100)}%` : '–'), h('span.muted', 'answers correct')),
       h('div.card', h('b.card-num', s.stats.bestCombo), h('span.muted', 'best combo'))),
+    profiles.profilesPanel(profile),
     gamify.profilePanels(profile),
     certificatesPanel(tracks),
     syncPanel(profile),
@@ -1317,7 +1320,7 @@ function profile() {
       setting('Free roam', 'Unlock every lesson. By default the first lesson of each module is open and the rest unlock in order.', toggle('freeRoam')),
       setting('Sound effects', 'Short tones for right and wrong answers.', toggle('sound')),
       tutorSetting(),
-      setting('Reset progress', 'Erase XP, stars, streak and drafts on this machine.', h('button.btn.danger', {
+      setting('Reset progress', `Erase XP, stars, streak and drafts for ${profiles.current()?.name || 'this profile'}.`, h('button.btn.danger', {
         type: 'button',
         onclick: async () => { if (await ask('Erase all progress? This cannot be undone.', { ok: 'Erase everything', danger: true })) { await game.reset(); profile(); } },
       }, 'Reset'))));
@@ -1379,6 +1382,13 @@ async function boot() {
   const stage = (pct, text) => window.dojoBoot?.(pct, text);
   const started = Date.now();
   try {
+    stage(25, 'Checking who is learning…');
+    if (await profiles.loadProfiles()) {
+      // This browser is on a profile with a password and is not signed in: ask before loading any progress.
+      document.getElementById('boot')?.remove();
+      profiles.whoScreen(app, { reason: `${profiles.current().name} has a password. Sign in, or pick another profile.` });
+      return;
+    }
     stage(35, 'Loading your topics…');
     const topics = api('tracks').then(t => { stage(70, 'Loading your progress…'); return t; });
     [tracks] = await Promise.all([topics, game.load()]);

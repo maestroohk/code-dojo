@@ -63,10 +63,16 @@ export const shuffle = arr => {
 /** Compare text the way a person would: ignore trailing spaces and blank lines at the end. */
 export const tidy = s => String(s ?? '').replace(/\r\n/g, '\n').split('\n').map(l => l.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
 
+// The learner profile this page loaded (profiles.js). Sent with every request, so a tab left open on one
+// learner keeps reading and saving that learner even after another tab switches profile.
+let profileId = null;
+export const setProfileId = id => { profileId = id || null; };
+export const profileHeaders = () => (profileId ? { 'X-Dojo-Profile': profileId } : {});
+
 export async function api(path, body, method) {
-  const res = await fetch('/api/' + path, body === undefined ? {} : {
+  const res = await fetch('/api/' + path, body === undefined ? { headers: profileHeaders() } : {
     method: method || 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...profileHeaders() },
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`${path}: ${res.status}`);
