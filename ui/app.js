@@ -396,6 +396,8 @@ function linqLab(lab) {
   pick(LINQ_PRESETS[0]);
 }
 
+const WIDE_LABS = new Set(['pki', 'netbuild', 'archbuild', 'composebuild', 'kubebuild', 'pipebuild', 'msgbuild', 'azurebuild', 'sysdesign']);
+
 function labsView(id, sub) {
   if (!id) {
     return page('labs',
@@ -407,6 +409,9 @@ function labsView(id, sub) {
   }
   const lab = LABS.find(l => l.id === id);
   if (!lab) return notFound();
+  // The drag-and-drop boards shrink to fit a phone but are hard to drive there: say so (shown on small screens only).
+  if (WIDE_LABS.has(id)) queueMicrotask(() => document.querySelector('main.page > .track-head')?.after(
+    h('p.wide-note', 'This lab is built for a wider screen: it works best on a laptop or a tablet held sideways.')));
   if (id === 'linq') return linqLab(lab);
   if (id === 'code') return codeLab(lab);
   if (id === 'regex') {
