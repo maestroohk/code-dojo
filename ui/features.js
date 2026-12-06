@@ -42,6 +42,7 @@ const FEATURES = [
     { name: 'Search everything (Ctrl+K)', status: 'done', note: 'Every topic, lesson step, toolkit command, lab, challenge and live-lab task, plus a 340-term glossary (#/glossary). Ranked with typo tolerance, grouped, keyboard-driven; locked lessons say what unlocks them.' },
     { name: 'Notes and highlights', status: 'done', link: '#/notes', note: 'A notes panel on every step and highlights on learn cards, saved with your progress, searchable, exportable to Markdown.' },
     { name: 'Profiles and sign-in', status: 'done', link: '#/profile', note: 'Everyone on the machine gets their own profile: progress, streak, notes, settings and sync folder. A "Who\x27s learning?" screen, a profile switcher in the header, and an optional password per profile (PBKDF2, 30-day sign-in, a pause after repeated misses). Removed profiles are set aside, not deleted.' },
+    { name: 'Phones and tablets', status: 'done', link: '#/', note: 'Every page works at phone (375px) and tablet (768px) widths with no sideways scrolling: lessons, quizzes, code and SQL steps, practice, search and notes. The drag-and-drop builder labs say plainly that they work best on a laptop or a tablet held sideways.' },
     { name: 'Progress sync between machines', status: 'done', link: '#/profile', note: 'Export and import with a preview, or a sync folder (OneDrive, Dropbox or a private Git repo with pull and push buttons). Merges never lose work: union of lessons, best stars, a streak from both machines, newest drafts, and a backup before every change.' },
     { name: 'Learning paths', status: 'done', link: '#/paths', note: 'Backend developer (.NET), DevOps / platform engineer, data analyst, full-stack (TypeScript + .NET) and security-minded engineer: ordered stages with a why and a milestone each, drawn as a route with hours left and a next-up button.' },
     { name: 'Completion certificates', status: 'done', note: 'A printable record per topic and per path: modules and stars, gates, cold rebuilds, builds, projects, labs and boss fights, with a SHA-256 of the evidence you can download and check.' },
@@ -126,7 +127,6 @@ const IDEAS = [
   { kind: 'Feature', name: 'Portfolio export to GitHub', why: 'Push your projects and builds to your own repository with a generated README and screenshots, so your work is something you can show.' },
   { kind: 'Feature', name: 'Skill radar and gap report', why: 'A chart of strength per area from stars, cold rebuilds and lab passes, with the three modules that would raise your weakest area the most.' },
   { kind: 'Feature', name: 'Review my solution', why: 'After you pass, an optional reviewer (offline rules, or Claude with your API key) comments on naming, edge cases and idioms, like a senior on a PR.' },
-  { kind: 'Feature', name: 'Reading mode for phones', why: 'Learn cards and toolkits laid out for a small screen, so you can revise on the commute and do the hands-on parts at the desk.' },
 ];
 
 const LABEL = { done: 'Done', partial: 'Partly done', building: 'Being built', planned: 'Planned', blocked: 'Blocked here' };
