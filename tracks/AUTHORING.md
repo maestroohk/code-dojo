@@ -92,6 +92,16 @@ The learner can play it, step it with ← →, and scrub backwards.
 Top-level statements; local functions and types after them are fine. Keep it small: tracing stops after
 800 steps. Deterministic, like all code.
 
+An optional `"view"` draws the algorithm's shape above the code from the traced variables (`ui/traceviews.js`):
+`"array"` + `"pointers"` + `"window"` (index markers and an inclusive range on an array or string), `"arrays"` (several),
+`"stack"`, `"queue"` (Queue, LinkedList as a deque, or a List), `"table"` + `"cell"` + `"labels"`/`"cols"` (a 2D or jagged
+array filling in, e.g. a DP table), `"heap"` (a PriorityQueue drawn as its 4-ary heap), `"forest"` (a union-find parent
+array), `"chains"` (linked lists whose `ToString()` is `1 -> 2 -> 3`) and `"calls"` + `"args"` (the recursion tree of a
+local function). `dojo validate` fails a view that names a variable the trace never shows.
+```json
+"trace": { "code": ["..."], "view": { "array": "nums", "pointers": ["lo", "hi"], "calls": "Backtrack", "args": ["start", "path"] } }
+```
+
 **`"pytrace"` / `"tstrace"` — Code in motion for Python and TypeScript.** Steps through a program with every frame's
 names on the left and the objects they point to on the right, joined by arrows: two names for one list share one box,
 so aliasing, mutation, mutable defaults, closures (`captured`) and generators (`yields`) are visible. Python is traced
@@ -1055,6 +1065,21 @@ that the hidden tests must reject. File names start with the language (`cs-`, `p
 `dojo validate katas` (or `katas/<id>`) proves each one: the reference passes, the starter fails, every `wrong`
 answer fails, and it warns below 3 check rows. The learner never receives the solution, template, tests or wrong
 answers; checks run on the server.
+
+### Interview problems: code steps with `"problem"`
+
+`tracks/interview` is written as ordinary lessons whose problem steps carry a `"problem"` object (format at the top of
+`server/Interview.cs`): `id`, `summary`, `difficulty`, `minutes` (10-45), `pattern`, `complexity` (`time`, `space`, `why`),
+`naive` (a correct but too slow solution), `wrong` (plausible bugs) and `trace` (`call` + the solution + `types`, with a
+`view`). Each one is also a kata, `iv-<id>`, under the **Interview** filter of the Katas page (timer, personal best,
+history, retries), and the mock interview (`#/katas/mock`) picks two of them. After solving, the step shows the reference
+solution, its complexity and its trace.
+
+Performance tests use `Dojo.Fast("label", 1500, () => F(big))`: it runs the call on its own thread with a large stack, adds
+a row "Performance: label", and ends the run as soon as the time is up. Put it after the correctness rows, and put any
+other check that a slow solution cannot finish **after** it. `dojo validate` proves that the reference passes, the
+starter fails, the naive solution fails on a Performance row (and passes the rest, or it warns), every wrong answer
+fails, and the trace runs. Name edge-case rows "Edge case: ..." (the mock interview rubric counts them).
 
 ### Explain this error: `content/errors/*.json`
 
