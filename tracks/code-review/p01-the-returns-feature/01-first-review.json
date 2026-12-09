@@ -1,0 +1,542 @@
+{
+  "title": "Stage 1: the first review",
+  "summary": "A five-file feature lands in your queue. Decide where to start, review all of it, and write the summary comment.",
+  "minutes": 30,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The brief",
+      "body": [
+        "Tomás has opened pull request **#601: Customers can request a return**. You are the reviewer. It is the largest change in this track: five files, about 190 added lines, and a little of everything you have practised.",
+        "",
+        "What the ticket (PRC-510) asks for:",
+        "",
+        "- A customer can request a return for **their own** order, **once**, if it was **delivered** no more than **30 days** ago (day 30 still counts).",
+        "- The refund is the order's total. Parcelo books a return label with the carrier and gives the customer the tracking number.",
+        "- A customer can list their returns and look one up.",
+        "",
+        "Nobody reviews five files in one pass from top to bottom. Use what you know:",
+        "",
+        "1. **Description and ticket** first, so you know what \"right\" means.",
+        "2. **The data** (the migration): what is stored, with what types and constraints.",
+        "3. **The core logic** (the service): this is where the rules live.",
+        "4. **The entry points** (the controller): who can call what, with which input.",
+        "5. **The callers** (the web client).",
+        "6. **The tests** last, now that you know what they should have covered.",
+        "",
+        "Take your time. A review of this size is 20 to 30 minutes of real work."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "Put the files of this pull request in the order you would read them.",
+      "lines": [
+        "The description and the ticket",
+        "`db/migrations/0052_returns.sql`: what is stored",
+        "`ReturnService.cs`: the rules",
+        "`ReturnsController.cs`: who can call it, with what input",
+        "`requestReturn.ts`: how the web app calls it",
+        "`ReturnServiceTests.cs`: what is proven, and what is not"
+      ],
+      "explain": "Data, then logic, then the edges, then the proof. Reading the tests last lets you compare them with the list of risky cases you built up on the way. (Some reviewers read the tests first to learn the intent; that works too when the tests are good.)"
+    },
+    {
+      "type": "review",
+      "id": "returns-feature",
+      "title": "Review: customers can request a return",
+      "prompt": "Review all five files. The ticket's rules: the customer's **own** order, **delivered**, at most **30 days** ago (day 30 counts), **one** return per order, refund = the order's total. Leave your comments, then your verdict.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 601,
+        "title": "Customers can request a return",
+        "author": "Tomás Ferreira",
+        "branch": "feature/returns",
+        "base": "main",
+        "ticket": "PRC-510 Customers can request a return within 30 days",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          },
+          {
+            "name": "migration-dry-run",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Adds returns.",
+          "",
+          "- `POST /returns` requests a return for an order. Allowed for 30 days after delivery, once per order. Books a return label with the carrier and stores the tracking number.",
+          "- `GET /returns/{id}` and `GET /returns` (the caller's own, newest first).",
+          "- New `returns` table.",
+          "- The web app's order page calls it from a \"Return this order\" button.",
+          "",
+          "The refund amount is the order total, sent by the web app.",
+          "",
+          "Tested by hand against the carrier sandbox, plus unit tests for the service."
+        ]
+      },
+      "files": [
+        {
+          "path": "db/migrations/0052_returns.sql",
+          "status": "added",
+          "lang": "sql",
+          "diff": [
+            "@@ -0,0 +1,18 @@",
+            "+-- 0052: returns",
+            "+BEGIN;",
+            "+",
+            "+CREATE TABLE returns (",
+            "+    id              uuid PRIMARY KEY,",
+            "+    order_id        uuid NOT NULL REFERENCES orders (id),",
+            "+    customer_id     uuid NOT NULL REFERENCES customers (id),",
+            "+    reason          text NOT NULL,",
+            "+    refund_amount   real NOT NULL,",
+            "+    tracking_number text,",
+            "+    status          text NOT NULL,",
+            "+    requested_at    timestamptz NOT NULL",
+            "+);",
+            "+",
+            "+CREATE INDEX ix_returns_customer",
+            "+    ON returns (customer_id, requested_at DESC);",
+            "+",
+            "+COMMIT;"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,56 @@",
+            "+namespace Parcelo.Orders.Returns;",
+            "+",
+            "+public sealed class ReturnService",
+            "+{",
+            "+    public const int WindowDays = 30;",
+            "+",
+            "+    private readonly OrdersDb _db;",
+            "+    private readonly ICarrierClient _carrier;",
+            "+    private readonly TimeProvider _clock;",
+            "+",
+            "+    public ReturnService(OrdersDb db, ICarrierClient carrier, TimeProvider clock)",
+            "+    {",
+            "+        _db = db;",
+            "+        _carrier = carrier;",
+            "+        _clock = clock;",
+            "+    }",
+            "+",
+            "+    public async Task<Return?> RequestAsync(Guid customerId, Guid orderId, string reason, decimal refundAmount, CancellationToken ct)",
+            "+    {",
+            "+        var order = await _db.Orders",
+            "+            .SingleOrDefaultAsync(o => o.Id == orderId && o.CustomerId == customerId, ct);",
+            "+        if (order is null)",
+            "+            return null;",
+            "+",
+            "+        var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);",
+            "+        var daysSinceDelivery = today.DayNumber - order.DeliveredOn!.Value.DayNumber;",
+            "+        if (daysSinceDelivery > WindowDays)",
+            "+            return null;",
+            "+",
+            "+        if (await _db.Returns.AnyAsync(r => r.OrderId == orderId, ct))",
+            "+            return null;",
+            "+",
+            "+        var ret = new Return",
+            "+        {",
+            "+            Id = Guid.NewGuid(),",
+            "+            OrderId = order.Id,",
+            "+            CustomerId = customerId,",
+            "+            Reason = reason,",
+            "+            RefundAmount = refundAmount,",
+            "+            RequestedAt = _clock.GetUtcNow(),",
+            "+            Status = ReturnStatus.LabelSent,",
+            "+        };",
+            "+",
+            "+        try",
+            "+        {",
+            "+            ret.TrackingNumber = await _carrier.BookReturnAsync(order.Reference, ct);",
+            "+        }",
+            "+        catch (Exception)",
+            "+        {",
+            "+        }",
+            "+",
+            "+        _db.Returns.Add(ret);",
+            "+        await _db.SaveChangesAsync(ct);",
+            "+        return ret;",
+            "+    }",
+            "+}"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,48 @@",
+            "+namespace Parcelo.Orders.Api;",
+            "+",
+            "+[ApiController]",
+            "+[Authorize]",
+            "+[Route(\"returns\")]",
+            "+public sealed class ReturnsController : ControllerBase",
+            "+{",
+            "+    private readonly ReturnService _returns;",
+            "+    private readonly OrdersDb _db;",
+            "+    private readonly ICurrentUser _currentUser;",
+            "+",
+            "+    public ReturnsController(ReturnService returns, OrdersDb db, ICurrentUser currentUser)",
+            "+    {",
+            "+        _returns = returns;",
+            "+        _db = db;",
+            "+        _currentUser = currentUser;",
+            "+    }",
+            "+",
+            "+    [HttpPost]",
+            "+    public async Task<IActionResult> Create(RequestReturn request, CancellationToken ct)",
+            "+    {",
+            "+        var result = await _returns.RequestAsync(_currentUser.Id, request.OrderId, request.Reason, request.RefundAmount, ct);",
+            "+        return result is null",
+            "+            ? Problem(title: \"This order cannot be returned\", statusCode: 409)",
+            "+            : CreatedAtAction(nameof(Get), new { id = result.Id }, ReturnResponse.From(result));",
+            "+    }",
+            "+",
+            "+    [HttpGet(\"{id:guid}\")]",
+            "+    public async Task<IActionResult> Get(Guid id, CancellationToken ct)",
+            "+    {",
+            "+        var ret = await _db.Returns.FindAsync([id], ct);",
+            "+        return ret is null ? NotFound() : Ok(ReturnResponse.From(ret));",
+            "+    }",
+            "+",
+            "+    [HttpGet]",
+            "+    public async Task<IActionResult> Mine(CancellationToken ct)",
+            "+    {",
+            "+        var rows = await _db.Returns",
+            "+            .AsNoTracking()",
+            "+            .Where(r => r.CustomerId == _currentUser.Id)",
+            "+            .OrderByDescending(r => r.RequestedAt)",
+            "+            .Take(50)",
+            "+            .ToListAsync(ct);",
+            "+        return Ok(rows.Select(ReturnResponse.From));",
+            "+    }",
+            "+}",
+            "+",
+            "+public sealed record RequestReturn(Guid OrderId, string Reason, decimal RefundAmount);"
+          ]
+        },
+        {
+          "path": "web/src/returns/requestReturn.ts",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,13 @@",
+            "+import { apiBase } from \"../config\";",
+            "+import { authHeaders } from \"../auth/session\";",
+            "+",
+            "+export async function requestReturn(orderId: string, reason: string, orderTotal: number): Promise<string> {",
+            "+  const res = await fetch(`${apiBase}/returns`, {",
+            "+    method: \"POST\",",
+            "+    headers: { \"Content-Type\": \"application/json\", ...authHeaders() },",
+            "+    body: JSON.stringify({ orderId, reason, refundAmount: orderTotal }),",
+            "+  });",
+            "+",
+            "+  const body = await res.json();",
+            "+  return `Return requested. Your label number is ${body.trackingNumber}.`;",
+            "+}"
+          ]
+        },
+        {
+          "path": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,44 @@",
+            "+namespace Parcelo.Orders.Tests;",
+            "+",
+            "+public class ReturnServiceTests : IClassFixture<OrdersDbFixture>",
+            "+{",
+            "+    private static readonly DateOnly Today = new(2026, 11, 20);",
+            "+    private readonly OrdersDbFixture _fx;",
+            "+",
+            "+    public ReturnServiceTests(OrdersDbFixture fx) => _fx = fx;",
+            "+",
+            "+    [Fact]",
+            "+    public async Task Recently_delivered_order_can_be_returned()",
+            "+    {",
+            "+        var service = _fx.CreateReturnService(Today, carrierTracking: \"RET-77\");",
+            "+        var orderId = await _fx.AddOrderAsync(_fx.CustomerId, deliveredOn: new DateOnly(2026, 11, 10));",
+            "+",
+            "+        var ret = await service.RequestAsync(_fx.CustomerId, orderId, \"Too small\", 40m, TestContext.Current.CancellationToken);",
+            "+",
+            "+        Assert.NotNull(ret);",
+            "+        Assert.Equal(\"RET-77\", ret.TrackingNumber);",
+            "+        Assert.Equal(ReturnStatus.LabelSent, ret.Status);",
+            "+    }",
+            "+",
+            "+    [Fact]",
+            "+    public async Task Order_delivered_months_ago_cannot_be_returned()",
+            "+    {",
+            "+        var service = _fx.CreateReturnService(Today, carrierTracking: \"RET-78\");",
+            "+        var orderId = await _fx.AddOrderAsync(_fx.CustomerId, deliveredOn: new DateOnly(2026, 6, 1));",
+            "+",
+            "+        var ret = await service.RequestAsync(_fx.CustomerId, orderId, \"Too small\", 40m, TestContext.Current.CancellationToken);",
+            "+",
+            "+        Assert.Null(ret);",
+            "+    }",
+            "+",
+            "+    [Fact]",
+            "+    public async Task Someone_elses_order_cannot_be_returned()",
+            "+    {",
+            "+        var service = _fx.CreateReturnService(Today, carrierTracking: \"RET-79\");",
+            "+        var orderId = await _fx.AddOrderAsync(_fx.OtherCustomerId, deliveredOn: new DateOnly(2026, 11, 10));",
+            "+",
+            "+        var ret = await service.RequestAsync(_fx.CustomerId, orderId, \"Too small\", 40m, TestContext.Current.CancellationToken);",
+            "+",
+            "+        Assert.Null(ret);",
+            "+    }",
+            "+}"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "refund-from-client",
+          "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "match": "var result = await _returns.RequestAsync(_currentUser.Id, request.OrderId, request.Reason, request.RefundAmount, ct);",
+          "category": "security",
+          "accept": [
+            "bug",
+            "design"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+              "match": "public sealed record RequestReturn(Guid OrderId, string Reason, decimal RefundAmount);"
+            },
+            {
+              "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+              "match": "RefundAmount = refundAmount,"
+            },
+            {
+              "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+              "match": "public async Task<Return?> RequestAsync(Guid customerId, Guid orderId, string reason, decimal refundAmount, CancellationToken ct)"
+            },
+            {
+              "file": "web/src/returns/requestReturn.ts",
+              "match": "body: JSON.stringify({ orderId, reason, refundAmount: orderTotal }),"
+            }
+          ],
+          "title": "The customer chooses their own refund amount",
+          "why": [
+            "`RefundAmount` comes from the request body and is stored as sent. The web app sends the order total, but nothing stops anyone from posting `\"refundAmount\": 99999` with a tool of their own. The server must never trust a client for a value it already knows.",
+            "",
+            "Remove the field from the request. The service has the order loaded: the refund is `order.Total`."
+          ]
+        },
+        {
+          "id": "get-any-return",
+          "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "match": "var ret = await _db.Returns.FindAsync([id], ct);",
+          "category": "security",
+          "accept": [
+            "bug"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+              "match": "public async Task<IActionResult> Get(Guid id, CancellationToken ct)"
+            }
+          ],
+          "title": "Any logged-in customer can read any return",
+          "why": "The return is loaded by id alone. `[Authorize]` proves someone is logged in, not that the return is theirs. The response includes the reason, the amount and the tracking number of another customer's return. `Mine`, eight lines down, filters by `_currentUser.Id`; this one must too.",
+          "suggestion": [
+            "        var ret = await _db.Returns",
+            "            .SingleOrDefaultAsync(r => r.Id == id && r.CustomerId == _currentUser.Id, ct);"
+          ]
+        },
+        {
+          "id": "carrier-failure-swallowed",
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "catch (Exception)",
+          "lines": 3,
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+              "match": "ret.TrackingNumber = await _carrier.BookReturnAsync(order.Reference, ct);"
+            },
+            {
+              "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+              "match": "Status = ReturnStatus.LabelSent,"
+            }
+          ],
+          "title": "When the carrier call fails, the return is saved as \"label sent\" with no label",
+          "why": [
+            "The empty `catch` hides every failure of `BookReturnAsync`. The return is then saved with status `LabelSent` and a null tracking number, the customer is told it worked, and because a return now exists for the order they can never try again. Nothing is logged, so support cannot see why.",
+            "",
+            "Decide what a carrier failure means: either fail the request (no return saved, the customer retries) or save it in a `Pending` state that a job retries. Either way, log the exception."
+          ]
+        },
+        {
+          "id": "not-delivered",
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "var daysSinceDelivery = today.DayNumber - order.DeliveredOn!.Value.DayNumber;",
+          "category": "bug",
+          "severity": "should-fix",
+          "title": "An order that has not been delivered crashes with a 500",
+          "why": "`DeliveredOn` is nullable for a reason: orders in transit have none. The `!` silences the compiler, and `.Value` then throws `InvalidOperationException` for any order that is not delivered yet. The ticket says only delivered orders can be returned, and nothing checks the status.",
+          "suggestion": [
+            "        if (order.Status != OrderStatus.Delivered || order.DeliveredOn is null)",
+            "            return null;",
+            "",
+            "        var daysSinceDelivery = today.DayNumber - order.DeliveredOn.Value.DayNumber;"
+          ]
+        },
+        {
+          "id": "double-return-race",
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "if (await _db.Returns.AnyAsync(r => r.OrderId == orderId, ct))",
+          "lines": 2,
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "db/migrations/0052_returns.sql",
+              "match": "order_id        uuid NOT NULL REFERENCES orders (id),"
+            }
+          ],
+          "title": "\"Once per order\" is only checked in code, so a double click creates two returns",
+          "why": [
+            "Check, then act: two requests (a double click, a retry) can both find no existing return and both insert one. That is two carrier bookings and two refunds for one order.",
+            "",
+            "The rule belongs in the database, where it cannot be raced: a `UNIQUE` constraint on `returns.order_id`. The second insert then fails, and the service turns that into the same 409."
+          ]
+        },
+        {
+          "id": "money-as-real",
+          "file": "db/migrations/0052_returns.sql",
+          "match": "refund_amount   real NOT NULL,",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "title": "Money stored as `real`",
+          "why": "`real` is a 4-byte binary floating-point number with about 7 significant digits: 1234.56 does not survive the round trip, and sums drift. Money columns are `numeric` with a fixed scale, which is also what the C# `decimal` maps to.",
+          "suggestion": "    refund_amount   numeric(10,2) NOT NULL,"
+        },
+        {
+          "id": "client-ignores-errors",
+          "file": "web/src/returns/requestReturn.ts",
+          "match": "const body = await res.json();",
+          "lines": 2,
+          "category": "bug",
+          "severity": "should-fix",
+          "title": "The web app reports success whatever the server answered",
+          "why": "`fetch` does not throw for a 409 or a 500. For an order that cannot be returned, the customer reads \"Return requested. Your label number is undefined.\" Check `res.ok` and show the `title` from the ProblemDetails when it is false.",
+          "suggestion": [
+            "  const body = await res.json();",
+            "  if (!res.ok) throw new Error(body.title ?? \"The return could not be requested\");",
+            "  return `Return requested. Your label number is ${body.trackingNumber}.`;"
+          ]
+        },
+        {
+          "id": "test-gaps",
+          "file": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+          "match": "public async Task Order_delivered_months_ago_cannot_be_returned()",
+          "category": "tests",
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+              "match": "public class ReturnServiceTests : IClassFixture<OrdersDbFixture>"
+            },
+            {
+              "file": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+              "match": "var orderId = await _fx.AddOrderAsync(_fx.CustomerId, deliveredOn: new DateOnly(2026, 6, 1));"
+            }
+          ],
+          "title": "The tests miss every risky case",
+          "why": "The three tests are sound, and they are the three easy cases. Not tested: day 30 and day 31 (the \"old order\" test uses one from five months ago, so `>` versus `>=` is unproven), an order that is not delivered, a second request for the same order, and a carrier failure. Each of those is a rule in the ticket or a bug found above."
+        }
+      ],
+      "fine": [
+        {
+          "file": "db/migrations/0052_returns.sql",
+          "match": "CREATE INDEX ix_returns_customer",
+          "lines": 2,
+          "why": "A plain `CREATE INDEX` is fine here. The table is created empty in the same transaction, so there is nothing to lock and nobody writing to it. `CONCURRENTLY` matters for tables that already hold data and traffic. The index also matches the `Mine` query: customer first, newest first."
+        },
+        {
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "if (daysSinceDelivery > WindowDays)",
+          "lines": 2,
+          "why": "Trace the boundary: on day 30, `30 > 30` is false, so the return is allowed; on day 31 it is refused. That is exactly \"day 30 still counts\". The comparison is right; what is missing is a test that says so."
+        },
+        {
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": ".SingleOrDefaultAsync(o => o.Id == orderId && o.CustomerId == customerId, ct);",
+          "why": "Here the ownership check is done properly: the order is loaded together with its owner, and someone else's order looks like one that does not exist."
+        },
+        {
+          "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "match": "return Ok(rows.Select(ReturnResponse.From));",
+          "why": "Mapping to a response type after the query has run is fine: at most 50 rows, already loaded, and the entity never leaves the API."
+        },
+        {
+          "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "match": "? Problem(title: \"This order cannot be returned\", statusCode: 409)",
+          "why": "One answer for \"not yours\", \"too old\" and \"already returned\" is a reasonable choice: it does not reveal which orders exist. A more specific message for the caller's own orders would be a product decision, not a defect."
+        }
+      ],
+      "explain": "Three blockers (a refund the client chooses, a return anyone can read, a failure that is saved as a success), five more that should be fixed, and a good deal that is right: the ownership check in the service, the window comparison, the index. A review this size needs a summary on top, which is the next step."
+    },
+    {
+      "type": "learn",
+      "title": "Write the summary",
+      "body": [
+        "Fifteen line comments with no summary leave the author to work out the big picture. The top-level comment that goes with your verdict should let them plan their afternoon:",
+        "",
+        "1. **One line on the whole**: what is good, and where it stands.",
+        "2. **The blockers**, as a short list. These are what the verdict is about.",
+        "3. **The rest**, grouped, with a pointer to the inline comments.",
+        "4. **What happens next**: what you need to see again, and an offer to talk if the list is long.",
+        "",
+        "For this pull request:",
+        "",
+        "> Thanks, Tomás. The shape is right, and the ownership check and the 30-day comparison in the service are correct.",
+        ">",
+        "> Three things have to change before this can merge:",
+        "> 1. The refund amount comes from the request body: anyone can set their own refund. Use `order.Total`.",
+        "> 2. `GET /returns/{id}` returns any customer's return.",
+        "> 3. A failed carrier booking is swallowed and saved as \"label sent\".",
+        ">",
+        "> Also worth fixing (details inline): undelivered orders crash; \"once per order\" needs a unique constraint; `real` for money; the web client ignores error responses; tests for day 30/31, undelivered, a second request and a carrier failure.",
+        ">",
+        "> Happy to pair on the carrier-failure design if useful. I will re-review as soon as you push.",
+        "",
+        "Notice what it does not contain: no \"overall this needs a lot of work\", no count of comments, nothing about Tomás."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Which opening line is best for the summary of a review with three blockers?",
+      "options": [
+        "\"The structure is right and the service's ownership check is solid. Three things have to change before merge; they are listed below.\"",
+        "\"There are a lot of problems here.\"",
+        "\"LGTM apart from a few small things.\"",
+        "\"Did you test this at all?\""
+      ],
+      "answer": 0,
+      "explain": "It is honest about where the pull request stands and specific about what is good. \"A few small things\" hides three blockers; the other two say nothing the author can act on."
+    }
+  ]
+}

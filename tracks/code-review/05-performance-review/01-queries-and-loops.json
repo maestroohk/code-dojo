@@ -1,0 +1,341 @@
+{
+  "title": "Queries and loops",
+  "summary": "Count the queries, ask how many rows, and look inside every loop. The N+1, filtering in memory, and when a performance comment is only a guess.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Ask \"how many?\"",
+      "body": [
+        "Performance review is not about clever tricks. It is one question asked three times: **how many?**",
+        "",
+        "- **How many queries** does this request run? Count the `await`s that reach the database. One inside a loop is one per row.",
+        "- **How many rows** come back? `ToListAsync()` with no `Where` and no `Take` is the whole table, today and in three years.",
+        "- **How many times** does this loop run, and what does each turn cost?",
+        "",
+        "The author tested with ten rows on a laptop, where everything is instant. You are the one who asks what happens with the biggest customer's 80,000.",
+        "",
+        "What is **not** worth a comment: anything whose cost you cannot name. \"A `for` loop would be faster than LINQ here\" over twenty items is noise. If you cannot say roughly how many and how much, ask for a measurement or let it go.",
+        "",
+        "> **Tip:** In a review, \"this runs one query per order: for 500 orders that is 501 round trips\" is a finding. \"This might be slow\" is a feeling."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "The page shows 200 orders. How many SQL queries does this code run in total? (`o.Customer` is not loaded by the first query, and lazy loading is on.)",
+      "code": [
+        "var orders = await db.Orders.Take(200).ToListAsync();   // 200 rows",
+        "foreach (var o in orders)",
+        "{",
+        "    Console.WriteLine(o.Customer.Name);                 // loads the customer on first access",
+        "}"
+      ],
+      "answer": "201",
+      "lang": "csharp",
+      "verify": false,
+      "explain": "One query for the orders, then one per order for its customer: the **N+1** problem. Each query is fast; 201 round trips are not. `Include(o => o.Customer)` or a `Select` that projects the name gets it in one."
+    },
+    {
+      "type": "learn",
+      "title": "The patterns",
+      "body": [
+        "| In the diff | What it costs | Instead |",
+        "|---|---|---|",
+        "| A query (or `await _db...`) **inside a loop** | N+1: one round trip per row | one query: `Include`, a join, a projection, or `Where(x => ids.Contains(x.Id))` |",
+        "| `.ToListAsync()` **then** `.Where(...)`/`.Count()` | loads every row, filters in memory | filter first, so the database does it |",
+        "| `.ToList().Count` or `.Count() > 0` | counts every row to learn \"is there one?\" | `AnyAsync()` |",
+        "| A list endpoint with no `Take` | grows with the data for ever | paging, with a maximum page size |",
+        "| `s += ...` in a long loop | copies the whole string each turn | `StringBuilder` or `string.Join` |",
+        "| `list.Contains(x)` inside a loop over another list | every item against every item | a `HashSet` or a dictionary |",
+        "| Tracking thousands of entities you only read | memory and change-detection time | `AsNoTracking()` or a projection |",
+        "",
+        "One C# detail does most of the damage: the moment a query stops being `IQueryable` (after `ToList`, `AsEnumerable`, or a `foreach`), everything after it runs in your process, on rows that have already crossed the network."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Where does the filtering happen?",
+      "buckets": [
+        "In the database",
+        "In memory, after loading every row"
+      ],
+      "items": [
+        [
+          "`db.Orders.Where(o => o.Status == Paid).ToListAsync()`",
+          0
+        ],
+        [
+          "`(await db.Orders.ToListAsync()).Where(o => o.Status == Paid)`",
+          1
+        ],
+        [
+          "`db.Orders.AsEnumerable().Where(o => o.Status == Paid)`",
+          1
+        ],
+        [
+          "`db.Orders.CountAsync(o => o.Status == Paid)`",
+          0
+        ],
+        [
+          "`db.Orders.ToList().Count(o => o.Status == Paid)`",
+          1
+        ],
+        [
+          "`db.Orders.Where(o => o.Status == Paid).Select(o => o.Total).SumAsync()`",
+          0
+        ]
+      ],
+      "explain": "Read left to right and find the first call that materialises: `ToList`, `ToListAsync`, `AsEnumerable`, `ToArray`. Everything before it becomes SQL; everything after it is C# over rows already loaded."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A reviewer writes: \"Use `for` instead of `foreach` here, it is faster.\" The loop runs over the five lines of an order. What is the best response from a second reviewer?",
+      "options": [
+        "It is not worth a comment: over five items the difference cannot be measured, and `foreach` is clearer",
+        "Agree, and ask for every `foreach` in the file to be changed",
+        "Ask the author to benchmark both",
+        "Block the pull request until it is changed"
+      ],
+      "answer": 0,
+      "explain": "A performance comment needs a cost: how many, how often, how much. Without one it is a style preference dressed up as engineering, and it teaches the author to ignore performance comments."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: see the queries",
+      "body": "Do not guess what EF Core sends. Look. These show the SQL and how the database runs it.",
+      "toolkit": [
+        {
+          "cmd": "var sql = query.ToQueryString();",
+          "lang": "csharp",
+          "what": "The SQL that an EF Core query will run, as a string. Print it in a test or the debugger.",
+          "when": "you cannot tell from the LINQ whether a filter ends up in the `WHERE`"
+        },
+        {
+          "cmd": "\"Logging\": { \"LogLevel\": { \"Microsoft.EntityFrameworkCore.Database.Command\": \"Information\" } }",
+          "lang": "json",
+          "what": "In `appsettings.Development.json`: logs every SQL command with its duration. Load the page once and count the lines.",
+          "when": "you suspect an N+1; the same `SELECT` repeated 200 times is unmistakable"
+        },
+        {
+          "cmd": "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE customer_id = 42 ORDER BY created_at DESC LIMIT 20;",
+          "lang": "sql",
+          "what": "PostgreSQL: run the query and show the plan it really used, with row counts and timings.",
+          "flags": [
+            [
+              "ANALYZE",
+              "execute it and report actual times, not only estimates"
+            ],
+            [
+              "BUFFERS",
+              "how many pages were read from cache and from disk"
+            ]
+          ],
+          "when": "`Seq Scan` on a big table where you expected `Index Scan`"
+        },
+        {
+          "cmd": "SET STATISTICS IO, TIME ON;",
+          "lang": "sql",
+          "what": "SQL Server: report logical reads and elapsed time for each statement that follows. Pair it with the actual execution plan in SSMS."
+        },
+        {
+          "cmd": "dotnet-counters monitor -n Parcelo.Orders --counters Microsoft.EntityFrameworkCore",
+          "what": "Live counters for a running .NET process: queries per second, active DbContexts, and more.",
+          "flags": [
+            [
+              "-n",
+              "the process name (or use -p with a process id)"
+            ],
+            [
+              "--counters",
+              "which providers to show"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "type": "review",
+      "id": "orders-dashboard",
+      "title": "Review: the support dashboard",
+      "prompt": "Support wants a page that lists late orders with the customer's name and a one-line summary of what is in each. Priya has written the query service. The `orders` table has 4 million rows. Ask \"how many?\" of every line.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 516,
+        "title": "Late orders dashboard for support",
+        "author": "Priya Raman",
+        "branch": "feature/late-orders-dashboard",
+        "base": "main",
+        "ticket": "PRC-467 Support dashboard: late orders",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Adds `LateOrdersQuery.RunAsync`, used by the new support page. An order is late when it is not delivered and its promised date has passed.",
+          "",
+          "Each row has the customer's name and a summary like `2 x BOX-M, 1 x TAPE`.",
+          "",
+          "Works well against my local database (seeded with 50 orders)."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,53 @@",
+            "+namespace Parcelo.Orders.Support;",
+            "+",
+            "+public sealed record LateOrderRow(Guid Id, string Reference, string CustomerName, DateOnly PromisedOn, string Summary);",
+            "+",
+            "+public sealed class LateOrdersQuery",
+            "+{",
+            "+    private readonly OrdersDb _db;",
+            "+    private readonly TimeProvider _clock;",
+            "+",
+            "+    public LateOrdersQuery(OrdersDb db, TimeProvider clock)",
+            "+    {",
+            "+        _db = db;",
+            "+        _clock = clock;",
+            "+    }",
+            "+",
+            "+    public async Task<List<LateOrderRow>> RunAsync(CancellationToken ct)",
+            "+    {",
+            "+        var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);",
+            "+",
+            "+        var orders = await _db.Orders.ToListAsync(ct);",
+            "+        var late = orders",
+            "+            .Where(o => o.Status != OrderStatus.Delivered && o.PromisedOn < today)",
+            "+            .OrderBy(o => o.PromisedOn);",
+            "+",
+            "+        var rows = new List<LateOrderRow>();",
+            "+        foreach (var order in late)",
+            "+        {",
+            "+            var customer = await _db.Customers.SingleAsync(c => c.Id == order.CustomerId, ct);",
+            "+            var lines = await _db.OrderLines.Where(l => l.OrderId == order.Id).ToListAsync(ct);",
+            "+",
+            "+            var summary = \"\";",
+            "+            foreach (var line in lines)",
+            "+            {",
+            "+                if (summary.Length > 0)",
+            "+                    summary += \", \";",
+            "+                summary += line.Quantity + \" x \" + line.Sku;",
+            "+            }",
+            "+",
+            "+            rows.Add(new LateOrderRow(order.Id, order.Reference, customer.Name, order.PromisedOn, summary));",
+            "+        }",
+            "+",
+            "+        return rows;",
+            "+    }",
+            "+",
+            "+    public async Task<bool> AnyLateAsync(CancellationToken ct)",
+            "+    {",
+            "+        var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);",
+            "+        var count = await _db.Orders",
+            "+            .Where(o => o.Status != OrderStatus.Delivered && o.PromisedOn < today)",
+            "+            .CountAsync(ct);",
+            "+        return count > 0;",
+            "+    }",
+            "+}"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "loads-whole-table",
+          "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "match": "var orders = await _db.Orders.ToListAsync(ct);",
+          "category": "performance",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+              "line": 22
+            }
+          ],
+          "title": "Loads all 4 million orders, then filters in memory",
+          "why": [
+            "`ToListAsync` runs before the `Where`, so the database sends every order and EF Core builds and tracks an object for each one. That is gigabytes of memory and a long wait on every page load; it will most likely take the service down the first time support opens the page.",
+            "",
+            "Move the filter and the ordering in front of `ToListAsync` so they become SQL, and add `AsNoTracking()` since nothing is saved."
+          ],
+          "suggestion": [
+            "        var late = await _db.Orders",
+            "            .AsNoTracking()",
+            "            .Where(o => o.Status != OrderStatus.Delivered && o.PromisedOn < today)",
+            "            .OrderBy(o => o.PromisedOn)",
+            "            .ToListAsync(ct);"
+          ]
+        },
+        {
+          "id": "n-plus-one",
+          "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "match": "var customer = await _db.Customers.SingleAsync(c => c.Id == order.CustomerId, ct);",
+          "lines": 2,
+          "category": "performance",
+          "severity": "blocking",
+          "title": "Two queries per late order",
+          "why": [
+            "Inside the loop, each order costs one query for its customer and one for its lines. With 3,000 late orders after a bad week, the page runs 6,001 queries. Each is quick; the round trips add up to many seconds, and the database connection is held the whole time.",
+            "",
+            "Project what the page needs in the one query: the customer's name through the navigation property, and the lines as a nested `Select`. EF Core turns that into a join."
+          ]
+        },
+        {
+          "id": "no-limit",
+          "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "match": "public async Task<List<LateOrderRow>> RunAsync(CancellationToken ct)",
+          "category": "performance",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+              "match": "return rows;"
+            }
+          ],
+          "title": "No paging or limit",
+          "why": "Even with the filter in SQL, the number of late orders has no upper bound: after a carrier strike it is tens of thousands, and nobody reads past the first screen. Take a page and a page size (with a maximum), or at least `Take(200)` with the total count shown."
+        },
+        {
+          "id": "count-for-any",
+          "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "match": "var count = await _db.Orders",
+          "through": "return count > 0;",
+          "category": "performance",
+          "accept": [
+            "readability"
+          ],
+          "severity": "nit",
+          "title": "nit: `AnyAsync` instead of counting",
+          "why": "`COUNT(*)` has to visit every matching row to answer a yes-or-no question. `AnyAsync` becomes `EXISTS`, which stops at the first one. With an index on the filter it is a small difference; it also says what you mean.",
+          "suggestion": [
+            "        return await _db.Orders",
+            "            .AnyAsync(o => o.Status != OrderStatus.Delivered && o.PromisedOn < today, ct);"
+          ]
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "match": "summary += line.Quantity + \" x \" + line.Sku;",
+          "why": "String concatenation in a loop is on every list of performance smells, and here it does not matter: an order has a handful of lines. `string.Join` would read better, but calling this a performance problem would be a guess. Save the comment for loops that are long."
+        },
+        {
+          "file": "src/Parcelo.Orders/Support/LateOrdersQuery.cs",
+          "line": 18,
+          "why": "Computed once, outside the query, from an injected clock: the date is a parameter of the SQL and the class can be tested with a fixed date."
+        }
+      ],
+      "explain": "\"Works well against my local database (seeded with 50 orders)\" is the sentence to notice. With 50 rows every one of these is invisible. The reviewer's job is to supply the number the author did not have: 4 million rows, 3,000 late orders, two queries each."
+    }
+  ]
+}

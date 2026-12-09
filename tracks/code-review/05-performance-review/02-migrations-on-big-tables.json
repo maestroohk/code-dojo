@@ -1,0 +1,265 @@
+{
+  "title": "Migrations on big tables",
+  "summary": "A schema change runs once, on the real data, while the application is serving traffic. Locks, backfills, indexes, and the order in which code and schema have to change.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The riskiest file in the pull request",
+      "body": [
+        "Application code can be rolled back in a minute. A migration that has dropped a column cannot. And a migration that takes a lock on a 40-million-row table stops every request that touches that table until it finishes.",
+        "",
+        "So read a migration with three questions:",
+        "",
+        "1. **How big is the table, and what does this statement lock, for how long?** On a small table nothing matters. On a big one, a statement that rewrites the table or holds an exclusive lock is an outage.",
+        "2. **What does the code that is running right now do while this is applied?** During a deployment the old version and the new schema exist together, at least for a few minutes. Anything the old code reads must still be there.",
+        "3. **Can it be undone?** Dropping and renaming destroy information. Adding does not.",
+        "",
+        "The examples here are PostgreSQL. SQL Server and MySQL differ in the details (which statements are online, what they are called), so check your own database's rules, but the three questions are the same everywhere."
+      ]
+    },
+    {
+      "type": "learn",
+      "title": "Statements to look twice at",
+      "body": [
+        "| Statement | On a big, busy table | Safer |",
+        "|---|---|---|",
+        "| `ADD COLUMN x text NOT NULL` (no default) | fails outright: existing rows have no value | add it nullable, backfill, then `SET NOT NULL` |",
+        "| `CREATE INDEX ...` | blocks every write to the table until the index is built | `CREATE INDEX CONCURRENTLY` (cannot run inside a transaction) |",
+        "| `UPDATE big SET ...` with no `WHERE` | one huge transaction: locks every row, bloats the table, floods replication | backfill in batches of a few thousand |",
+        "| `DROP COLUMN`, `DROP TABLE`, `RENAME` | the old code, still running, gets errors | remove the code's use first; drop in a later release |",
+        "| `ALTER COLUMN ... TYPE` | usually rewrites the whole table under an exclusive lock | new column, backfill, switch, drop |",
+        "| A new foreign key | validates every row while holding locks | `NOT VALID`, then `VALIDATE CONSTRAINT` |",
+        "",
+        "The pattern behind the right-hand column is **expand, then contract**:",
+        "",
+        "1. **Expand**: add the new thing alongside the old. Deploy.",
+        "2. **Migrate**: code writes both, a backfill fills in the old rows, code reads the new.",
+        "3. **Contract**: when nothing reads the old thing any more, drop it, in a separate release.",
+        "",
+        "It is three small pull requests instead of one. That is the point: each can be deployed and rolled back on its own."
+      ]
+    },
+    {
+      "type": "order",
+      "prompt": "A column `carrier_name` is being replaced by `carrier_code`. Put the steps in an order that never breaks the running application.",
+      "lines": [
+        "Add `carrier_code` as a nullable column",
+        "Deploy code that writes both columns",
+        "Backfill `carrier_code` for existing rows, in batches",
+        "Deploy code that reads `carrier_code` only",
+        "Stop writing `carrier_name`, then drop it in a later release"
+      ],
+      "explain": "At every point, the code that is running finds the columns it expects. Dropping first, or in the same release as the new code, leaves a window where old instances query a column that is gone."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A migration contains `CREATE INDEX ix_events_parcel ON parcel_events (parcel_id);` and the table has 40 million rows with constant inserts. What happens when it runs in PostgreSQL?",
+      "options": [
+        "Inserts and updates to `parcel_events` wait until the index is built, which takes minutes",
+        "Nothing noticeable: index creation is always online",
+        "Reads are blocked but writes continue",
+        "The statement fails because the table is too large"
+      ],
+      "answer": 0,
+      "explain": "A plain `CREATE INDEX` takes a lock that allows reads and blocks writes for the whole build. `CREATE INDEX CONCURRENTLY` builds without blocking writes; it is slower, cannot run inside a transaction block, and leaves an invalid index behind if it fails, which you then drop and retry."
+    },
+    {
+      "type": "match",
+      "prompt": "Match what the migration does to the question the reviewer should ask.",
+      "pairs": [
+        [
+          "Adds an index",
+          "Does the build block writes, and does the index match the query's columns and order?"
+        ],
+        [
+          "Drops a column",
+          "Is any deployed version of the code still reading it?"
+        ],
+        [
+          "Updates every row",
+          "Is it batched, and how long does it hold its locks?"
+        ],
+        [
+          "Adds a `NOT NULL` column",
+          "What value do the existing rows get?"
+        ],
+        [
+          "Has an empty `Down`",
+          "How do we get back if this goes wrong?"
+        ]
+      ]
+    },
+    {
+      "type": "review",
+      "id": "parcel-events-carrier-code",
+      "title": "Review: carrier code on parcel events",
+      "prompt": "Tracking shows the carrier for each scan. Kwame is replacing the free-text `carrier_name` with a `carrier_code` and adding an index for the timeline query. `parcel_events` has about 40 million rows and receives inserts all day. The migration runs during a rolling deployment: old and new application instances overlap for several minutes.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 523,
+        "title": "parcel_events: carrier_code and timeline index",
+        "author": "Kwame Mensah",
+        "branch": "feature/carrier-code",
+        "base": "main",
+        "ticket": "PRC-470 Use carrier codes instead of names",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "migration-dry-run (empty database)",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "- Adds `carrier_code` to `parcel_events`, filled from `carrier_name`.",
+          "- Drops `carrier_name`.",
+          "- Adds an index for the timeline query, which was doing a sequential scan.",
+          "",
+          "The dry run against an empty database passes in 40 ms."
+        ]
+      },
+      "files": [
+        {
+          "path": "db/migrations/0047_parcel_events_carrier_code.sql",
+          "status": "added",
+          "lang": "sql",
+          "diff": [
+            "@@ -0,0 +1,18 @@",
+            "+-- 0047: carrier_code replaces carrier_name on parcel_events",
+            "+BEGIN;",
+            "+",
+            "+ALTER TABLE parcel_events",
+            "+    ADD COLUMN carrier_code text NOT NULL;",
+            "+",
+            "+UPDATE parcel_events e",
+            "+   SET carrier_code = c.code",
+            "+  FROM carriers c",
+            "+ WHERE c.name = e.carrier_name;",
+            "+",
+            "+ALTER TABLE parcel_events",
+            "+    DROP COLUMN carrier_name;",
+            "+",
+            "+CREATE INDEX ix_parcel_events_timeline",
+            "+    ON parcel_events (parcel_id, occurred_at DESC);",
+            "+",
+            "+COMMIT;"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Tracking/Timeline/TimelineQuery.cs",
+          "diff": [
+            "@@ -12,9 +12,9 @@ public sealed class TimelineQuery",
+            "     public async Task<List<TimelineRow>> ForParcelAsync(Guid parcelId, CancellationToken ct)",
+            "     {",
+            "         return await _db.ParcelEvents",
+            "             .AsNoTracking()",
+            "             .Where(e => e.ParcelId == parcelId)",
+            "             .OrderByDescending(e => e.OccurredAt)",
+            "-            .Select(e => new TimelineRow(e.Code, e.OccurredAt, e.CarrierName))",
+            "+            .Select(e => new TimelineRow(e.Code, e.OccurredAt, e.CarrierCode))",
+            "             .ToListAsync(ct);",
+            "     }"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "not-null-no-default",
+          "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+          "match": "ADD COLUMN carrier_code text NOT NULL;",
+          "category": "bug",
+          "accept": [
+            "performance",
+            "design"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+              "line": 4
+            }
+          ],
+          "title": "`NOT NULL` with no default fails on a table that has rows",
+          "why": [
+            "The 40 million existing rows have no value for the new column, so PostgreSQL rejects the statement: `column \"carrier_code\" of relation \"parcel_events\" contains null values`. The dry run passed because the database was empty.",
+            "",
+            "Add the column nullable, backfill, and add the `NOT NULL` constraint in a later migration once every row has a value. (Rows whose `carrier_name` matches no carrier will need a decision too: the `UPDATE` leaves them null.)"
+          ],
+          "suggestion": "    ADD COLUMN carrier_code text;"
+        },
+        {
+          "id": "drop-column-same-release",
+          "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+          "match": "DROP COLUMN carrier_name;",
+          "category": "design",
+          "accept": [
+            "bug"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+              "line": 12
+            }
+          ],
+          "title": "The old column is dropped while the old code still reads it",
+          "why": [
+            "During the rolling deployment, instances of the previous version are still running `SELECT ... carrier_name`. From the moment this commits until the last old instance is gone, every timeline request they serve fails. It also cannot be undone: the names are gone, including any that did not map to a code.",
+            "",
+            "Expand, then contract: keep `carrier_name` in this release, and drop it in a later one when nothing reads it."
+          ]
+        },
+        {
+          "id": "index-blocks-writes",
+          "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+          "match": "CREATE INDEX ix_parcel_events_timeline",
+          "lines": 2,
+          "category": "performance",
+          "accept": [
+            "bug",
+            "design"
+          ],
+          "severity": "blocking",
+          "title": "Building the index blocks every insert into `parcel_events`",
+          "why": [
+            "A plain `CREATE INDEX` blocks writes to the table until it finishes, and on 40 million rows that is minutes during which no scan can be recorded. Because it is inside the same transaction as everything else, the locks from the earlier statements are held throughout as well.",
+            "",
+            "The index itself is the right one: equality on `parcel_id` first, then `occurred_at` descending, so the timeline is read straight off it with no sort. How it is built is the problem.",
+            "",
+            "Use `CREATE INDEX CONCURRENTLY`, which does not block writes. It cannot run inside `BEGIN ... COMMIT`, so it belongs in its own migration file without a transaction."
+          ]
+        },
+        {
+          "id": "unbatched-backfill",
+          "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+          "match": "UPDATE parcel_events e",
+          "through": " WHERE c.name = e.carrier_name;",
+          "category": "performance",
+          "severity": "should-fix",
+          "title": "One statement updates 40 million rows",
+          "why": [
+            "A single `UPDATE` of the whole table is one very long transaction: it locks every row it touches until the commit, writes a new copy of each row (so the table doubles on disk until vacuum catches up) and sends all of it to the replicas at once.",
+            "",
+            "Backfill outside the schema migration, in batches of a few thousand rows keyed on the primary key, each in its own transaction, so it can be paused and resumed."
+          ]
+        }
+      ],
+      "fine": [
+        {
+          "file": "db/migrations/0047_parcel_events_carrier_code.sql",
+          "match": "BEGIN;",
+          "why": "Wrapping schema changes in a transaction is a good default in PostgreSQL: if one statement fails, none of it is applied. The trouble is what was put inside this one, not the transaction."
+        },
+        {
+          "file": "src/Parcelo.Tracking/Timeline/TimelineQuery.cs",
+          "match": ".Select(e => new TimelineRow(e.Code, e.OccurredAt, e.CarrierCode))",
+          "why": "The code change itself is right, and it projects only the three columns the page shows. It simply must not ship in the same release as the `DROP COLUMN`."
+        }
+      ],
+      "explain": "Every check was green, against an empty database. A migration has to be reviewed against the table it will meet: its size, its traffic, and the code that is still running while it is applied. One way to say all of this in a single comment: \"please split this into expand (nullable column), backfill in batches, concurrent index, and a later contract (drop)\"."
+    }
+  ]
+}
