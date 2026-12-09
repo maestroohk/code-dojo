@@ -92,8 +92,8 @@ public class EfCoreRunnerTests
         Assert.True(program is not null, string.Join("\n", diags.Select(d => $"{d.Line}: {d.Message}")));
         using (program)
         {
-            var sw = Stopwatch.StartNew();
             var run = await Runner.Run(program!, null);
+            Assert.False(run.TimedOut, "The EF Core program did not fit in the learner's time budget.");
             Assert.True(run.ExitCode == 0, run.Stderr);
             Assert.Equal("""
                 The Hobbit, Dune
@@ -101,7 +101,9 @@ public class EfCoreRunnerTests
                 Tolkien: 2
                 WHERE "b"."Year" > 1950
                 """.ReplaceLineEndings("\n"), run.Stdout.TrimEnd());
-            Assert.True(sw.ElapsedMilliseconds < 15000);
+            // The program's own run time (run.Ms), not the time this test waited: runs are queued one at a time
+            // across the whole suite, so a stopwatch around Run also counts other tests' programs.
+            Assert.True(run.Ms < CSharpRunner.WallLimitMs, $"The run took {run.Ms} ms.");
         }
     }
 

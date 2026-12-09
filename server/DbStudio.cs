@@ -508,8 +508,11 @@ public sealed partial class DbStudio
                         await using var c = await OpenServer(e, null);
                         if (e.Id == "sqlserver")
                         {
-                            // Connecting works before every database has finished recovery after a restart.
-                            if (Convert.ToInt32((await Rows(c, "SELECT COUNT(*) FROM sys.databases WHERE state_desc <> 'ONLINE'"))[0][0]) > 0)
+                            // Connecting works before every database has finished recovery after a restart. ONLINE alone
+                            // is not enough: a database is listed as ONLINE a moment before it accepts connections
+                            // ("Cannot open database ... requested by the login"). It can be opened once its collation
+                            // is known, which is the test Microsoft documents for sys.databases.
+                            if (Convert.ToInt32((await Rows(c, "SELECT COUNT(*) FROM sys.databases WHERE state_desc <> 'ONLINE' OR DATABASEPROPERTYEX(name, 'Collation') IS NULL"))[0][0]) > 0)
                                 throw new TimeoutException("Databases are still recovering.");
                             await Exec(c, $"IF DB_ID('{e.DefaultDb}') IS NULL CREATE DATABASE [{e.DefaultDb}]");
                         }

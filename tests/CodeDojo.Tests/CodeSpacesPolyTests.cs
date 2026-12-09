@@ -352,9 +352,10 @@ public class CodeSpacesPolyTests
             Assert.True(Ok(await spaces.Create(new("api", "py-api"))));
             var started = JsonSerializer.SerializeToElement(spaces.Run("api", new(null)), Json);
             Assert.True(started.TryGetProperty("started", out _), started.ToString());
-            for (var i = 0; i < 80 && !Job(spaces, "api").GetProperty("listening").GetBoolean(); i++) await Task.Delay(250);
-            var job = Job(spaces, "api");
-            Assert.True(job.GetProperty("listening").GetBoolean());
+            // Until it listens, or has ended without ever listening (then its output says why).
+            var job = await Wait.Until(() => Job(spaces, "api"),
+                j => j.GetProperty("listening").GetBoolean() || j.GetProperty("status").GetString() != "running", "the Python API to listen on its port", 120);
+            Assert.True(job.GetProperty("listening").GetBoolean(), string.Join("\n", Lines(spaces, "api").TakeLast(30)));
             Assert.StartsWith("http://127.0.0.1:", job.GetProperty("url").GetString());
             var reply = JsonSerializer.SerializeToElement(await spaces.Send("api", new("GET", "/todos", null, null, null)), Json);
             Assert.Equal(200, reply.GetProperty("status").GetInt32());
@@ -417,7 +418,8 @@ public class CodeSpacesPolyTests
             var pkg = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "package.json")));
             Assert.Equal("next dev", pkg.RootElement.GetProperty("scripts").GetProperty("dev").GetString());
             spaces.Stop("site");            // the background npm install, if one started
-            for (var i = 0; i < 40 && Job(spaces, "site") is { ValueKind: JsonValueKind.Object } j && j.GetProperty("status").GetString() == "running"; i++) await Task.Delay(250);
+            await Wait.Until(() => Job(spaces, "site"), j => j.ValueKind != JsonValueKind.Object || j.GetProperty("status").GetString() != "running",
+                "the stopped npm install to end");
             if (!Directory.Exists(Path.Combine(dir, "node_modules")))
             {
                 var run = JsonSerializer.SerializeToElement(spaces.Run("site", new(null)), Json);
@@ -440,7 +442,7 @@ public class CodeSpacesPolyTests
         {
             var created = JsonSerializer.SerializeToElement(await spaces.Create(new("api", "node-express")), Json);
             Assert.True(created.GetProperty("ok").GetBoolean());
-            for (var i = 0; i < 200 && Job(spaces, "api").GetProperty("status").GetString() == "running"; i++) await Task.Delay(250);
+            await Wait.Until(() => Job(spaces, "api"), j => j.GetProperty("status").GetString() != "running", "the npm install that cannot reach its registry to end", 180);
             Assert.Equal("failed", Job(spaces, "api").GetProperty("status").GetString());
             Assert.Contains(Lines(spaces, "api"), l => l.Contains("not reachable from this network") && l.Contains("127.0.0.1:9"));
 

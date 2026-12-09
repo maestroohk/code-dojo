@@ -108,6 +108,8 @@ public sealed partial class CodeSpaces : IDisposable
         public ProcessTree? Tree;
         public int Port;
         public bool Web, Listening, Stopped;
+        /// <summary>When the last line of output was read (Environment.TickCount64).</summary>
+        public long LastLine;
         public DateTimeOffset Started = DateTimeOffset.UtcNow, Ended;
         public Task Done = Task.CompletedTask;
         public string? FailedTest, FailedMessage;
@@ -829,8 +831,16 @@ public sealed partial class CodeSpaces : IDisposable
             tree.Kill();
             await p.WaitForExitAsync();
         }
-        // Build servers can inherit the output pipes and keep them open: do not wait for them.
-        await Task.WhenAny(pumps, Task.Delay(1500));
+        // Read the rest of the output. Build servers can inherit the pipes and keep them open, so the end of the
+        // streams may never come: stop once nothing has arrived for 1.5 s. While lines still arrive (a busy machine
+        // delivers the last of them late) keep reading, so the job is not reported finished without its last lines.
+        var exited = Environment.TickCount64;
+        while (!pumps.IsCompleted)
+        {
+            var now = Environment.TickCount64;
+            if (now - Math.Max(exited, Interlocked.Read(ref job.LastLine)) >= 1500 || now - exited >= 20_000) break;
+            await Task.WhenAny(pumps, Task.Delay(100));
+        }
         return p.ExitCode;
     }
 
@@ -840,7 +850,11 @@ public sealed partial class CodeSpaces : IDisposable
         try
         {
             string? line;
-            while ((line = await reader.ReadLineAsync()) is not null) Append(s, job, stream, line, dir);
+            while ((line = await reader.ReadLineAsync()) is not null)
+            {
+                Interlocked.Exchange(ref job.LastLine, Environment.TickCount64);
+                Append(s, job, stream, line, dir);
+            }
         }
         catch { }
     }

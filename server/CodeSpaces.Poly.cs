@@ -480,7 +480,12 @@ public sealed partial class CodeSpaces
             _registryRead = true;
             try
             {
-                if (NodeExe() is { } node && NpmCli() is { } cli)
+                // npm reads its registry from this variable before any config file: when it is set there is nothing to
+                // ask (and no eight-second wait for a Node process that a busy machine may not finish in time).
+                if (Environment.GetEnvironmentVariable("npm_config_registry") is { Length: > 0 } fromEnv
+                    && Uri.TryCreate(fromEnv.Trim(), UriKind.Absolute, out var envUrl) && envUrl.Scheme is "https" or "http")
+                    RegistryUrl = fromEnv.Trim().EndsWith('/') ? fromEnv.Trim() : fromEnv.Trim() + "/";
+                else if (NodeExe() is { } node && NpmCli() is { } cli)
                 {
                     var psi = new ProcessStartInfo(node) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
                     psi.ArgumentList.Add(cli); psi.ArgumentList.Add("config"); psi.ArgumentList.Add("get"); psi.ArgumentList.Add("registry");
