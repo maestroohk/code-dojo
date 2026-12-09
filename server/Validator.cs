@@ -80,6 +80,7 @@ public static class Validator
                     foreach (var msg in DddViz.Check(step)) Error(where, msg);      // "dddviz" context maps, event storming, aggregates
                     foreach (var msg in AiViz.Check(step)) Error(where, msg);       // "aiviz" learn-card visuals
                     foreach (var msg in await RpcViz.Validate(runner, step)) Error(where, msg);   // "rpcviz" gRPC/GraphQL visuals, run for real
+                    foreach (var msg in GitGraph.Check(step)) Error(where, msg);     // "gitgraph" commit graphs on Git learn cards
                     if (step["build"] is { } build)
                     {
                         if (type != "code") throw new("\"build\" only works on code steps");
