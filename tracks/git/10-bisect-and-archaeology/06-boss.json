@@ -1,0 +1,159 @@
+{
+  "title": "Boss: the invoices without VAT",
+  "summary": "A country is being quoted without VAT. Find the pull request and the commit with your own bisect script, then fix it with a test that would have caught it.",
+  "minutes": 25,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The scene",
+      "body": [
+        "Monday morning, a message from finance: *all quotes for Denmark since last week are too low.* A 1 kg parcel to Denmark is quoted at 9.80; release 1.5.0 quoted 11.86.",
+        "",
+        "```bash",
+        "python3 -m parcel.cli DK 1000      # prints 980, v1.5.0 printed 1186",
+        "```",
+        "",
+        "`make test` is green on `main`. Since `v1.5.0`, 18 pull requests were merged (72 commits), and the team does not squash, so some commits inside pull requests are work in progress that does not run.",
+        "",
+        "You have what you need: a command that shows the symptom, a good tag, a bad branch."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "You will bisect with `--first-parent` first. Why not bisect all 72 commits directly?",
+      "options": [
+        "The merge commits are the states that were tested and deployed; inner commits may not even run, and the pull request is the unit you can revert or discuss",
+        "Bisect cannot handle merge commits without `--first-parent`",
+        "`--first-parent` is required when using `bisect run`",
+        "Without it, bisect only tests commits by the first author"
+      ],
+      "answer": 0,
+      "explain": "Bisect works on any history. `--first-parent` is a choice: fewer, more reliable test points, and an answer in the unit the team works in. You go inside the pull request afterwards if you need the exact commit."
+    },
+    {
+      "type": "terminal",
+      "title": "Find the pull request and the commit",
+      "prompt": [
+        "`~/parcel`, on `main`.",
+        "",
+        "1. Write an executable `~/check.sh` for the symptom: exit 0 when `python3 -m parcel.cli DK 1000` prints `1186`, 125 when it crashes, 1 otherwise.",
+        "2. Find the first bad **pull request** since `v1.5.0`: its number goes into `~/answers/pr.txt`.",
+        "3. Find the first bad **commit** inside it: its hash goes into `~/answers/first-bad.txt`.",
+        "4. Leave no bisect session open."
+      ],
+      "setup": [
+        "export BUG=vat",
+        "prs.sh"
+      ],
+      "checks": [
+        {
+          "name": "check.sh says good, bad and skip correctly",
+          "cmd": "cd ~/parcel && test -x ~/check.sh && for c in v1.5.0 \"$(cat /opt/dojo/state/bad)\" \"$(cat /opt/dojo/state/broken)\" \"$(cat /opt/dojo/state/main)\"; do d=$(mktemp -d); git archive \"$c\" | tar -x -C \"$d\"; ( cd \"$d\" && ~/check.sh > /dev/null 2>&1; echo $? ); rm -rf \"$d\"; done | tr '\\n' ' '",
+          "expectOutput": "0 1 125 1",
+          "fail": "Run in a checkout of each commit, `~/check.sh` should exit 0 on `v1.5.0`, 1 on the first bad commit, 125 on the commit that crashes, and 1 on the broken `main`. (The four numbers above are what it returned.)"
+        },
+        {
+          "name": "pr.txt names the pull request",
+          "cmd": "test \"$(tr -dc '0-9' < ~/answers/pr.txt)\" = \"$(cat /opt/dojo/state/pr)\"",
+          "fail": "`~/answers/pr.txt` should hold the number of the first bad merge on `main` (bisect with `--first-parent`).",
+          "quiet": true
+        },
+        {
+          "name": "first-bad.txt names the commit inside it",
+          "cmd": "cd ~/parcel && test \"$(git rev-parse --verify -q \"$(tr -d '[:space:]' < ~/answers/first-bad.txt)^{commit}\")\" = \"$(cat /opt/dojo/state/bad)\"",
+          "fail": "`~/answers/first-bad.txt` should hold the first bad commit inside the pull request: bisect between the merge commit's second and first parent.",
+          "quiet": true
+        },
+        {
+          "name": "no bisect session left open",
+          "cmd": "cd ~/parcel && test ! -e .git/BISECT_LOG && test \"$(git branch --show-current)\" = main",
+          "fail": "`git bisect reset` ends the session and returns to `main`."
+        }
+      ],
+      "hints": [
+        "`out=$(python3 -m parcel.cli DK 1000 2>/dev/null) || exit 125`, then `test \"$out\" = 1186`. `chmod +x ~/check.sh`.",
+        "`git bisect start --first-parent main v1.5.0`, `git bisect run ~/check.sh`; keep `git rev-parse refs/bisect/bad` before `git bisect reset`.",
+        "`git bisect start <merge>^2 <merge>^1`, `git bisect run ~/check.sh`, save `git rev-parse refs/bisect/bad`, `git bisect reset`."
+      ],
+      "solution": [
+        "cd ~/parcel",
+        "printf '%s\\n' '#!/bin/bash' 'out=$(python3 -m parcel.cli DK 1000 2>/dev/null) || exit 125' 'test \"$out\" = 1186' > ~/check.sh",
+        "chmod +x ~/check.sh",
+        "mkdir -p ~/answers",
+        "git bisect start --first-parent main v1.5.0",
+        "git bisect run ~/check.sh",
+        "merge=$(git rev-parse refs/bisect/bad)",
+        "git bisect reset",
+        "git log -1 --format=%s \"$merge\" | grep -oE '#[0-9]+' | tr -d '#' > ~/answers/pr.txt",
+        "git bisect start \"$merge^2\" \"$merge^1\"",
+        "git bisect run ~/check.sh",
+        "git rev-parse refs/bisect/bad > ~/answers/first-bad.txt",
+        "git bisect reset",
+        "git show \"$(cat ~/answers/first-bad.txt)\""
+      ],
+      "explain": "`Charge no VAT outside the EU` added a hand-typed list of EU countries, and Denmark is not on it. The next commit in the pull request moved the list to a module that did not exist yet (your `exit 125`), and the third added it. Two bisect runs, about eight tests in total, no diff reading."
+    },
+    {
+      "type": "terminal",
+      "title": "Fix it, with the test that was missing",
+      "prompt": [
+        "You know the cause. The pull request also did something right (Norway, Switzerland and the others outside the EU must stay without VAT), so do not revert it: fix forward.",
+        "",
+        "`~/parcel`, on `main`, **one new commit** that:",
+        "",
+        "- adds Denmark to the EU list where it lives **now** (`git grep -n 'EU = '` finds it),",
+        "- adds a test to `tests/test_quote.py` that fails without the fix: a 1 kg parcel to `DK` costs 1186,",
+        "- names the commit it repairs in its message: a line `Fixes: <hash>` with at least the first 7 characters of the first bad commit.",
+        "",
+        "`make test` must pass, and `~/check.sh` must say good on the result."
+      ],
+      "setup": [
+        "export BUG=vat",
+        "export STAGE=2",
+        "prs.sh"
+      ],
+      "checks": [
+        {
+          "name": "one new commit on main, tree clean",
+          "cmd": "cd ~/parcel && test \"$(git rev-parse main^)\" = \"$(cat /opt/dojo/state/main)\" && test \"$(git branch --show-current)\" = main && test -z \"$(git status --porcelain)\" && test ! -e .git/BISECT_LOG",
+          "fail": "`main` should be exactly one commit ahead of where it was, with a clean `git status` and no bisect session open."
+        },
+        {
+          "name": "Denmark pays VAT again, Norway still does not",
+          "cmd": "cd ~/parcel && python3 -c 'from parcel.quote import quote; from parcel.rates import rate; print(quote(\"DK\", 1000), quote(\"NO\", 1000) == rate(\"NO\", 1000), quote(\"NL\", 1000))'",
+          "expectOutput": "1186 True 708",
+          "fail": "`quote(\"DK\", 1000)` should be 1186 again, while Norway stays without VAT and NL stays 708. Add `\"DK\"` to the `EU` set in `parcel/regions.py`."
+        },
+        {
+          "name": "a test pins the Danish price, and it fails without the fix",
+          "cmd": "cd ~/parcel && grep -c '\"DK\"' tests/test_quote.py | sed 's/[1-9][0-9]*/has-test/' && make -s test 2>&1 | tail -n 1 && d=$(mktemp -d) && git archive HEAD | tar -x -C \"$d\" && git show HEAD^:parcel/regions.py > \"$d/parcel/regions.py\" && ( cd \"$d\" && make -s test 2>&1 | grep -o '^FAILED' ); rm -rf \"$d\"",
+          "expectOutput": "has-test\nOK\nFAILED",
+          "fail": "`tests/test_quote.py` should assert `quote(\"DK\", 1000)` is 1186; `make test` must pass with your fix and fail when `parcel/regions.py` is put back to the old list."
+        },
+        {
+          "name": "the message names the commit it fixes",
+          "cmd": "cd ~/parcel && git log -1 --format=%B main | grep -ciE \"^Fixes: $(cut -c1-7 /opt/dojo/state/bad)\"",
+          "expectOutput": "1",
+          "fail": "The commit message needs a line `Fixes: <hash>` with (at least the first 7 characters of) the first bad commit, `Charge no VAT outside the EU`."
+        }
+      ],
+      "hints": [
+        "The list is in `parcel/regions.py` now. `sed -i 's/{\"NL\"/{\"DK\", \"NL\"/' parcel/regions.py` or edit it with `vim`.",
+        "Append to `tests/test_quote.py`, inside the class (four spaces): `def test_denmark_pays_vat(self):` and `self.assertEqual(quote(\"DK\", 1000), 1186)`.",
+        "`git log --format=%h --grep='^Charge no VAT' -1` prints the hash. Two `-m` options make a subject and a body: `git commit -am \"Charge VAT for Denmark\" -m \"Fixes: <hash>\"`."
+      ],
+      "solution": [
+        "cd ~/parcel",
+        "git grep -n 'EU = '",
+        "sed -i 's/{\"NL\"/{\"DK\", \"NL\"/' parcel/regions.py",
+        "printf '\\n    def test_denmark_pays_vat(self):\\n        self.assertEqual(quote(\"DK\", 1000), 1186)\\n' >> tests/test_quote.py",
+        "make test",
+        "bad=$(git log --format=%h --grep='^Charge no VAT outside the EU' -1)",
+        "git commit -am \"Charge VAT for Denmark\" -m \"Fixes: $bad\"",
+        "git show --stat"
+      ],
+      "explain": "The fix is two lines; the value is in the other two. The test turns this incident into something CI catches next time, and the `Fixes:` line connects the repair to its cause for whoever runs `git log` on this file in a year. `git log --grep` and `git tag --contains <bad commit>` then tell you which releases shipped the bug."
+    }
+  ]
+}

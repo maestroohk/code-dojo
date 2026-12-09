@@ -116,7 +116,7 @@ grow() {
   for i in $(seq 1 "$1"); do
     n=$(cat /opt/dojo/state/.grown); echo $((n + 1)) > /opt/dojo/state/.grown
     read -r code name base kg days <<< "${ZONES[$(( (n / 3) % ${#ZONES[@]} ))]}"
-    who="${TEAM[$(( n % ${#TEAM[@]} ))]}"
+    who="${GROW_AS:-${TEAM[$(( n % ${#TEAM[@]} ))]}}"   # GROW_AS="Name": one person makes them all (a pull request)
     case $(( n % 3 )) in
       0) echo "$code,$name,$base,$kg" >> parcel/zones.csv
          commit "Add shipping zone $name ($code) (#$((101 + n)))" "$who" ;;

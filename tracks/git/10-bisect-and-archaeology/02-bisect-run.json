@@ -1,0 +1,199 @@
+{
+  "title": "bisect run: write the test, let Git do the search",
+  "summary": "Turn a symptom into a script with the right exit codes, find the pull request with --first-parent, then the commit inside it.",
+  "minutes": 16,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "A script answers instead of you",
+      "body": [
+        "Answering good/bad by hand is fine for six steps. `git bisect run <script>` runs a command on every commit it checks out and reads the verdict from the **exit code**:",
+        "",
+        "| Exit code | Verdict |",
+        "|---|---|",
+        "| `0` | good |",
+        "| `1` to `127`, except `125` | bad |",
+        "| `125` | skip: this commit cannot be tested |",
+        "| `128` and above | stop the bisect: something is wrong with the script |",
+        "",
+        "```bash",
+        "#!/bin/bash",
+        "# check.sh: is the express surcharge applied?",
+        "out=$(python3 -m parcel.cli NL 1000 --express 2>/dev/null) || exit 125   # does not run: skip",
+        "test \"$out\" = 1252                                                       # 0 good, 1 bad",
+        "```",
+        "",
+        "```bash",
+        "chmod +x ~/check.sh",
+        "git bisect start main v1.5.0",
+        "git bisect run ~/check.sh",
+        "git bisect reset",
+        "```",
+        "",
+        "Rules for the script: keep it **outside the repository** (or untracked), because bisect checks out old commits and a tracked script would change or vanish. Build first if the project needs building, and `exit 125` when the build fails. Test one thing: the symptom."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Your bisect script ends with this exit code. What does `git bisect run` do?",
+      "buckets": ["Marks the commit good", "Marks the commit bad", "Skips the commit", "Aborts the bisect"],
+      "items": [
+        ["`exit 0`", 0],
+        ["`exit 1`", 1],
+        ["`exit 125`", 2],
+        ["`exit 2` (a failed `grep`, say)", 1],
+        ["`exit 130` (you pressed Ctrl+C)", 3],
+        ["the last command is `test \"$out\" = 1252` and it holds", 0]
+      ],
+      "explain": "Anything from 1 to 127 except 125 is bad, which is why a script that crashes for an unrelated reason (exit 1 from a missing file) silently gives wrong answers. Catch \"cannot test\" explicitly and return 125."
+    },
+    {
+      "type": "learn",
+      "title": "First the pull request, then the commit",
+      "body": [
+        "On a team that merges pull requests, `main` is a chain of **merge commits**, and the commits inside each pull request hang off to the side. Many of those inner commits were never built on their own: work in progress, fixed two commits later.",
+        "",
+        "`--first-parent` tells bisect to walk only the merges on `main`: the states that were actually tested and deployed.",
+        "",
+        "```bash",
+        "git bisect start --first-parent main v1.5.0",
+        "git bisect run ~/check.sh          # -> \"Merge pull request #241 ...\" is the first bad commit",
+        "git bisect reset",
+        "```",
+        "",
+        "Often the pull request is the answer you need (revert it, ask its author). To go one level deeper, bisect **inside** it: a merge commit `M` has `M^1` (main before the merge: good) and `M^2` (the tip of the merged branch: bad).",
+        "",
+        "```bash",
+        "git bisect start M^2 M^1",
+        "git bisect run ~/check.sh",
+        "```"
+      ],
+      "gitgraph": {
+        "commits": [
+          { "id": "be0ffdf", "parents": [], "msg": "Merge pull request #239 from priya-shah/zone-pt", "author": "Lena Fischer" },
+          { "id": "a41c0d2", "parents": ["be0ffdf"], "msg": "Add shipping zone Finland (FI) (#131)", "author": "Sam Okafor" },
+          { "id": "b52d1e3", "parents": ["a41c0d2"], "msg": "Test the FI rate (#132)", "author": "Sam Okafor" },
+          { "id": "c63e2f4", "parents": ["b52d1e3"], "msg": "Document delivery times for Finland (#133)", "author": "Sam Okafor" },
+          { "id": "6417557", "parents": ["be0ffdf", "c63e2f4"], "msg": "Merge pull request #240 from sam-okafor/zone-fi", "author": "Lena Fischer" },
+          { "id": "6af3eda", "parents": ["6417557"], "msg": "Accept lower-case zone codes in the CLI", "author": "Marco Rossi" },
+          { "id": "30c3e93", "parents": ["6af3eda"], "msg": "WIP usage text", "author": "Marco Rossi" },
+          { "id": "48140ea", "parents": ["30c3e93"], "msg": "Finish the usage text", "author": "Marco Rossi" },
+          { "id": "4866fc8", "parents": ["6417557", "48140ea"], "msg": "Merge pull request #241 from marco-rossi/cli-polish", "author": "Lena Fischer" },
+          { "id": "d74f3a5", "parents": ["4866fc8"], "msg": "Add shipping zone Czechia (CZ) (#134)", "author": "Marco Rossi" },
+          { "id": "e85a4b6", "parents": ["d74f3a5"], "msg": "Test the CZ rate (#135)", "author": "Marco Rossi" },
+          { "id": "b787d13", "parents": ["4866fc8", "e85a4b6"], "msg": "Merge pull request #242 from marco-rossi/zone-cz", "author": "Lena Fischer" }
+        ],
+        "frames": [
+          {
+            "title": "--first-parent",
+            "cmd": "git bisect start --first-parent main v1.5.0 && git bisect run ~/check.sh",
+            "refs": { "main": "b787d13" },
+            "head": "4866fc8",
+            "marks": { "be0ffdf": "good", "6417557": "good", "4866fc8": "bad" },
+            "note": "Only the merge commits in the left lane are tested. The first bad one is pull request #241."
+          },
+          {
+            "title": "Inside the pull request",
+            "cmd": "git bisect start 4866fc8^2 4866fc8^1 && git bisect run ~/check.sh",
+            "refs": { "main": "b787d13" },
+            "head": "6af3eda",
+            "marks": { "6417557": "good", "30c3e93": "skip", "6af3eda": "bad" },
+            "note": "`4866fc8^1` is `6417557` (good), `4866fc8^2` is `48140ea` (bad). The middle commit does not run, so the script returns 125 and Git skips it. `6af3eda` is the first bad commit."
+          }
+        ]
+      }
+    },
+    {
+      "type": "mcq",
+      "prompt": "For a merge commit `M` on `main`, what is `M^2`?",
+      "options": [
+        "The tip of the branch that was merged in",
+        "The commit on `main` before the merge",
+        "The commit two steps before `M` on `main`",
+        "The merge base of the two branches"
+      ],
+      "answer": 0,
+      "explain": "`^1` and `^2` pick a parent: the first parent is the branch you were on when merging (`main`), the second is what was merged. `M~2` is two steps back along first parents, which is something else."
+    },
+    {
+      "type": "terminal",
+      "title": "Find the pull request, then the commit",
+      "prompt": [
+        "`~/parcel`: since some pull request after release `v1.5.0`, the express option is ignored on the command line.",
+        "",
+        "```bash",
+        "python3 -m parcel.cli NL 1000 --express     # prints 708, should print 1252",
+        "```",
+        "",
+        "`main` is 18 merged pull requests (72 commits) ahead of the tag, and some commits inside pull requests do not run.",
+        "",
+        "1. Write `~/check.sh` (executable): exit `0` when the command above prints `1252`, `125` when the program crashes, `1` otherwise.",
+        "2. Bisect the **merge commits** only, with your script. Write the number of the guilty pull request into `~/answers/pr.txt` (digits only).",
+        "3. Bisect inside that pull request. Write the hash of the first bad commit into `~/answers/first-bad.txt`.",
+        "4. End with `git bisect reset`."
+      ],
+      "setup": [
+        "prs.sh"
+      ],
+      "checks": [
+        {
+          "name": "check.sh says good, bad and skip correctly",
+          "cmd": "cd ~/parcel && test -x ~/check.sh && for c in v1.5.0 \"$(cat /opt/dojo/state/bad)\" \"$(cat /opt/dojo/state/broken)\" main; do d=$(mktemp -d); git archive \"$c\" | tar -x -C \"$d\"; ( cd \"$d\" && ~/check.sh > /dev/null 2>&1; echo $? ); rm -rf \"$d\"; done | tr '\\n' ' '",
+          "expectOutput": "0 1 125 1",
+          "fail": "Run in a checkout of each commit, `~/check.sh` should exit 0 on `v1.5.0`, 1 on the commit that broke `--express`, 125 on the commit that crashes, and 1 on `main`. (The four numbers above are what it returned.)"
+        },
+        {
+          "name": "pr.txt names the pull request",
+          "cmd": "test \"$(tr -dc '0-9' < ~/answers/pr.txt)\" = \"$(cat /opt/dojo/state/pr)\"",
+          "fail": "`~/answers/pr.txt` should hold the number from the subject of the first bad merge commit (`Merge pull request #...`), found with `git bisect start --first-parent main v1.5.0`.",
+          "quiet": true
+        },
+        {
+          "name": "first-bad.txt names the commit inside it",
+          "cmd": "cd ~/parcel && test \"$(git rev-parse --verify -q \"$(tr -d '[:space:]' < ~/answers/first-bad.txt)^{commit}\")\" = \"$(cat /opt/dojo/state/bad)\"",
+          "fail": "`~/answers/first-bad.txt` should hold the first bad commit inside the pull request: bisect between the merge's two parents (`git bisect start <merge>^2 <merge>^1`).",
+          "quiet": true
+        },
+        {
+          "name": "the bisect is over and you are back on main",
+          "cmd": "cd ~/parcel && test ! -e .git/BISECT_LOG && test \"$(git branch --show-current)\" = main && test -z \"$(git status --porcelain)\"",
+          "fail": "`git bisect reset` ends the session and checks out `main` again."
+        }
+      ],
+      "hints": [
+        "The script: `out=$(python3 -m parcel.cli NL 1000 --express 2>/dev/null) || exit 125` and then `test \"$out\" = 1252`. Write it with `cat > ~/check.sh <<'EOF'` or `vim ~/check.sh`, then `chmod +x ~/check.sh`.",
+        "`git bisect start --first-parent main v1.5.0`, `git bisect run ~/check.sh`. Note the merge's hash (`git rev-parse refs/bisect/bad`) before `git bisect reset`.",
+        "`git bisect start <merge>^2 <merge>^1`, `git bisect run ~/check.sh`, save `git rev-parse refs/bisect/bad`, `git bisect reset`."
+      ],
+      "solution": [
+        "cd ~/parcel",
+        "printf '%s\\n' '#!/bin/bash' 'out=$(python3 -m parcel.cli NL 1000 --express 2>/dev/null) || exit 125' 'test \"$out\" = 1252' > ~/check.sh",
+        "chmod +x ~/check.sh",
+        "mkdir -p ~/answers",
+        "git bisect start --first-parent main v1.5.0",
+        "git bisect run ~/check.sh",
+        "merge=$(git rev-parse refs/bisect/bad)",
+        "git bisect reset",
+        "git log -1 --format=%s \"$merge\" | grep -oE '#[0-9]+' | tr -d '#' > ~/answers/pr.txt",
+        "git bisect start \"$merge^2\" \"$merge^1\"",
+        "git bisect run ~/check.sh",
+        "git rev-parse refs/bisect/bad > ~/answers/first-bad.txt",
+        "git bisect reset",
+        "git show \"$(cat ~/answers/first-bad.txt)\""
+      ],
+      "explain": "`Accept lower-case zone codes in the CLI` changed `\"--express\" in argv` to `\"--express\" in argv[3:]`: an off-by-one that no test covered, because the CLI has no tests. Without `--first-parent`, bisect would have landed on `WIP usage text` (a syntax error) and on unmerged zone commits; with your `exit 125` that still works, it only costs more steps."
+    },
+    {
+      "type": "blanks",
+      "prompt": "Complete the bisect script for a project that must be built first: an unbuildable commit is skipped, a failing check is bad.",
+      "code": [
+        "#!/bin/bash",
+        "make build > /dev/null 2>&1 || exit __1__",
+        "./bin/app --self-check | grep -q 'total: 1252'",
+        "exit __2__"
+      ],
+      "blanks": ["125", "$?"],
+      "bank": ["1", "0", "128"]
+    }
+  ]
+}
