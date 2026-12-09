@@ -78,11 +78,18 @@ public sealed class AppHostTests : IDisposable
         Assert.Contains("\"size\":5", (string)upload["body"]!);
         Assert.Contains("-F 'doc=@a.txt'", (string)upload["curl"]!);
 
-        var events = J(host.Events(0));
+        // Traces and log lines are written to each app's stdout and reach the host a moment after the response
+        // (the page polls Events for them): wait until all three are there instead of reading once.
+        static bool InventoryIn(JsonNode? t) => (string?)t!["app"] == "inventory" && (string?)t["route"] == "/stock/{sku}";
+        static bool ShopOut(JsonNode? t) => (string?)t!["app"] == "shop" && (string?)t["kind"] == "out";
+        static bool Checked(JsonNode? l) => ((string?)l!["text"])?.Contains("checked abc") == true;
+        var events = await Wait.Until(() => J(host.Events(0)),
+            e => e["traces"]!.AsArray().Any(InventoryIn) && e["traces"]!.AsArray().Any(ShopOut) && e["logs"]!.AsArray().Any(Checked),
+            "the traces of both apps and the shop's log line");
         var traces = events["traces"]!.AsArray();
-        Assert.Contains(traces, t => (string?)t!["app"] == "inventory" && (string?)t["route"] == "/stock/{sku}");
-        Assert.Contains(traces, t => (string?)t!["app"] == "shop" && (string?)t["kind"] == "out");
-        Assert.Contains(events["logs"]!.AsArray(), l => ((string?)l!["text"])?.Contains("checked abc") == true);
+        Assert.Contains(traces, InventoryIn);
+        Assert.Contains(traces, ShopOut);
+        Assert.Contains(events["logs"]!.AsArray(), Checked);
     }
 
     [Fact]

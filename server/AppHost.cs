@@ -19,6 +19,8 @@ public sealed partial class AppHost(CSharpRunner runner) : IDisposable
     public const int MaxApps = 4;
     static readonly TimeSpan IdleLimit = TimeSpan.FromMinutes(30);
     const int LogCap = 500, TraceCap = 300;
+    /// <summary>How long Send waits for the app's own trace of the request before answering without it.</summary>
+    static readonly TimeSpan TraceWait = TimeSpan.FromSeconds(5);
 
     readonly ConcurrentDictionary<string, LiveApp> _apps = new();
     readonly HttpClient _http = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = TimeSpan.FromSeconds(30) };
@@ -215,12 +217,16 @@ public sealed partial class AppHost(CSharpRunner runner) : IDisposable
             var textual = mediaType.Length == 0 || mediaType.StartsWith("text/") || mediaType.Contains("json") || mediaType.Contains("xml");
             var body = textual ? Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 200_000)) : $"({bytes.Length:N0} bytes of {mediaType})";
 
-            // The trace line arrives on the app's stdout a moment after the response.
+            // The trace line arrives on the app's stdout a moment after the response: normally within milliseconds,
+            // but on a busy machine the app (it runs below normal priority) can take much longer to write it.
+            // Wait for the line itself; give up only after a few seconds, or when the app is gone.
             JsonObject? seen = null;
-            for (var i = 0; i < 20 && seen is null; i++)
+            var waited = Stopwatch.StartNew();
+            while (true)
             {
                 lock (app) seen = app.Traces.LastOrDefault(t => (string?)t["trace"] == trace);
-                if (seen is null) await Task.Delay(25);
+                if (seen is not null || waited.Elapsed > TraceWait || app.Process.HasExited) break;
+                await Task.Delay(25);
             }
             return new
             {
