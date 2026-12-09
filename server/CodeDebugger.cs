@@ -651,6 +651,24 @@ public static class CodeDebugger
                 catch { }
             }
 
+            /// <summary>Web mode: the app has started and listens. Everything recorded during startup is written out, then an UP line.</summary>
+            public static void Started()
+            {
+                try
+                {
+                    lock (Gate)
+                    {
+                        if (_done) return;
+                        string o;
+                        lock (SyncBuf) { o = Buf.ToString(); Buf.GetStringBuilder().Clear(); }
+                        if (o.Length > 0) { Sink.Write("O\t{\"o\":"); Sink.Write(Q(o)); Sink.Write("}\n"); }
+                        Sink.Write("UP\n");
+                        Sink.Flush();
+                    }
+                }
+                catch { }
+            }
+
             // ------------------------------------------------------------ interactive input (live console sessions)
 
             /// <summary>Console.ReadLine is about to block: record where, with the output so far, and tell the dojo.</summary>
@@ -1198,6 +1216,10 @@ public static class CodeDebugger
             {
                 return app =>
                 {
+                    // The moment the server accepts requests: the startup steps so far go to the file at once,
+                    // so the dojo never shows a startup recording that is still sitting in the write buffer.
+                    var life = app.ApplicationServices.GetService(typeof(Microsoft.Extensions.Hosting.IHostApplicationLifetime)) as Microsoft.Extensions.Hosting.IHostApplicationLifetime;
+                    life?.ApplicationStarted.Register(__DojoDbg.Started);
                     app.Use(inner => ctx => Handle(ctx, inner));
                     next(app);
                 };

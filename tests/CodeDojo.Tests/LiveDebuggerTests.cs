@@ -74,6 +74,8 @@ public class LiveDebuggerTests
             Assert.True((bool)live["listening"]!, (string?)live["log"]);
             // Startup is recorded on its own: the top-level statements ran, no request yet.
             Assert.Contains(Steps(start), e => FileOf(start, e) == "Web/Program.cs" && (int)e["l"]! == 3);
+            // All of it, up to app.Run(): the answer does not come before the recorder has written the startup steps out.
+            Assert.Contains(Steps(start), e => FileOf(start, e) == "Web/Program.cs" && (int)e["l"]! == 14);
             Assert.Empty(live["requests"]!.AsArray());
 
             // Two requests through the Request panel's endpoint (it goes to the debugged app).
@@ -85,14 +87,9 @@ public class LiveDebuggerTests
             Assert.Equal(500, (int)bad["status"]!);
 
             // The list: both requests, newest first, with status, the breakpoint hit and the failure.
-            JsonArray requests = [];
-            for (var i = 0; i < 40; i++)
-            {
-                var s = J(spaces.DebugSession("web1", new(null, null, bps)));
-                requests = s["requests"]!.AsArray();
-                if (requests.Count == 2 && requests.All(r => (bool)r!["done"]!)) break;
-                await Task.Delay(100);
-            }
+            // (The app writes each request's end to the recording after it has answered: wait for both to be read.)
+            var requests = await Wait.Until(() => J(spaces.DebugSession("web1", new(null, null, bps)))["requests"]!.AsArray(),
+                list => list.Count == 2 && list.All(r => (bool)r!["done"]!), "both requests to be recorded as done");
             Assert.Equal(2, requests.Count);
             var okRow = requests.Single(r => (string)r!["path"]! == "/hello/Ada")!;
             var badRow = requests.Single(r => (string)r!["path"]! == "/fail")!;

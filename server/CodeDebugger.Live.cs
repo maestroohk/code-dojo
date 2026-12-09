@@ -19,7 +19,8 @@ namespace CodeDojo;
 /// recording continues in the same process.
 ///
 /// Extra records on top of CodeDebugger's: W (waiting for input), R / RE (request start / end), RT (a request
-/// reached its cap), O (output printed between steps), FULL (the file cap was reached).
+/// reached its cap), O (output printed between steps), UP (the web app has started; its startup steps are all
+/// written), FULL (the file cap was reached).
 /// </summary>
 public sealed class LiveDebug : IDisposable
 {
@@ -70,7 +71,8 @@ public sealed class LiveDebug : IDisposable
     int _stored, _dropped;
     readonly StringBuilder _log = new();
     long _logTotal;
-    bool _full, _ended;
+    bool _full, _ended, _up;
+    const int StartedWaitMs = 10_000;
 
     // Interactive input (console).
     int _waits, _supplied;
@@ -236,6 +238,17 @@ public sealed class LiveDebug : IDisposable
             await Probe();
             if (!Listening) await Task.Delay(150);
         }
+        // Listening is seen from outside (the port answers); the startup steps are still in the recorder's write
+        // buffer until it flushes. The recorder writes an UP line the moment the host reports "started": wait for
+        // that, so the startup recording handed to the page is complete. (An app that listens without the generic
+        // host never writes it: after StartedWaitMs the recording is shown as far as it has been written.)
+        var up = Stopwatch.StartNew();
+        while (Listening && !Exited && up.ElapsedMilliseconds < StartedWaitMs)
+        {
+            Pump();
+            lock (_lock) if (_up) break;
+            await Task.Delay(25);
+        }
         Pump();
         return Listening;
     }
@@ -335,6 +348,7 @@ public sealed class LiveDebug : IDisposable
                 if (JsonNode.Parse(line[4..]) is JsonObject e && (string?)e["o"] is { Length: > 0 } o) Log(o);
                 _ended = true;
             }
+            else if (line == "UP") _up = true;
             else if (line == "FULL")
             {
                 _full = true;
