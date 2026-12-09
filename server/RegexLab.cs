@@ -182,8 +182,20 @@ public static class RegexLab
         return spans;
     }
 
+    /// <summary>
+    /// How often the lint (<see cref="Validate"/>) runs a check of the reference solution again when it timed out.
+    /// The match timeout is wall-clock time: on a busy machine a thread can be kept off the processor for longer
+    /// than the whole budget, and a good pattern then "times out" once. A pattern that really backtracks without
+    /// end times out every time, so asking again tells the two apart.
+    /// </summary>
+    public const int LintTimeoutRetries = 3;
+
     /// <summary>Grades a pattern (plus flags and replacement) against a "regex" step's tests.</summary>
-    public static GradeResult Grade(JsonObject step, string pattern, string? flags, string? replacement)
+    /// <param name="timeoutRetries">
+    /// How many more times a check that hit the match timeout is run before it counts as timed out (a check
+    /// passes or fails on the first run that finishes). 0 for learners: one timeout is the answer, at once.
+    /// </param>
+    public static GradeResult Grade(JsonObject step, string pattern, string? flags, string? replacement, int timeoutRetries = 0)
     {
         var sw = Stopwatch.StartNew();
         var tests = new List<RegexTest>();
@@ -213,22 +225,26 @@ public static class RegexLab
         var t = step["tests"] as JsonObject ?? [];
         void Add(string kind, string name, Func<string, (bool Pass, string Detail, string? Expected, string? Actual)> check, string input, Regex? spansFrom = null)
         {
-            try
+            for (var attempt = 0; ; attempt++)
             {
-                var (pass, detail, expected, actual) = check(input);
-                List<int[]> spans;
-                try { spans = SpansOf(spansFrom ?? regex!, input); } catch (RegexMatchTimeoutException) { spans = []; }
-                tests.Add(new(kind, name, pass, detail, input, spans, expected, actual));
+                try
+                {
+                    var (pass, detail, expected, actual) = check(input);
+                    List<int[]> spans;
+                    try { spans = SpansOf(spansFrom ?? regex!, input); } catch (RegexMatchTimeoutException) { spans = []; }
+                    tests.Add(new(kind, name, pass, detail, input, spans, expected, actual));
+                    return;
+                }
+                catch (RegexMatchTimeoutException) when (attempt < timeoutRetries) { /* once is not proof on a busy machine: run it again */ }
+                catch (RegexMatchTimeoutException) { break; }
+                catch (ArgumentException e)
+                {
+                    tests.Add(new(kind, name, false, e.Message, input, []));
+                    return;
+                }
             }
-            catch (RegexMatchTimeoutException)
-            {
-                timedOut = true;
-                tests.Add(new(kind, name, false, $"Timed out after {timeout} ms on this input. The engine is backtracking through too many ways to match: look for nested or overlapping quantifiers such as (a+)+ or (\\w|\\d)*.", input, []));
-            }
-            catch (ArgumentException e)
-            {
-                tests.Add(new(kind, name, false, e.Message, input, []));
-            }
+            timedOut = true;
+            tests.Add(new(kind, name, false, $"Timed out after {timeout} ms on this input. The engine is backtracking through too many ways to match: look for nested or overlapping quantifiers such as (a+)+ or (\\w|\\d)*.", input, []));
         }
         Regex WholeRegex() => whole ??= new Regex(Whole(pattern, options), options, TimeSpan.FromMilliseconds(timeout));
 
@@ -352,7 +368,8 @@ public static class RegexLab
                 try { _ = new Regex((string?)r["pattern"] ?? ""); } catch (ArgumentException e) { issues.Add((true, $"{k} rule does not parse: {e.Message}")); }
         var (pattern, flags, replacement) = Solution(step);
         if (pattern.Length == 0) { issues.Add((true, "missing 'solution' (the reference pattern)")); return issues; }
-        var good = Grade(step, pattern, flags, replacement);
+        // The one grade here that must pass: a timeout has to repeat before it counts (see LintTimeoutRetries).
+        var good = Grade(step, pattern, flags, replacement, LintTimeoutRetries);
         if (!good.Passed)
             issues.Add((true, "reference solution does not pass -> " + (good.Error ?? string.Join("; ", good.Tests.Where(x => !x.Pass).Select(x => $"{x.Name}: {x.Detail}"))).Replace("\n", " | ")));
         // An empty pattern matches the empty string everywhere, and .* matches anything: a step must tell them apart.

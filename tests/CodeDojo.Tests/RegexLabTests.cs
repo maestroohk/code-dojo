@@ -48,10 +48,13 @@ public class RegexLabTests
         var slow = RegexLab.Run(new(@"^(a+)+$", "", input, null, TimeoutMs: 100));
         Assert.True(slow.TimedOut);
         Assert.NotNull(slow.Note);
-        var fast = RegexLab.Run(new(@"^(a+)+$", "", input, null, NonBacktracking: true, TimeoutMs: 100));
+        // The two that finish get the largest budget the lab allows: the timeout is wall-clock time, and on a busy
+        // machine 100 ms can pass before the thread has run at all. It proves the same thing: with backtracking
+        // this input needs about 2^40 steps (hours), so no budget the lab has would let the slow pattern through.
+        var fast = RegexLab.Run(new(@"^(a+)+$", "", input, null, NonBacktracking: true, TimeoutMs: 2000));
         Assert.False(fast.TimedOut);
         Assert.Empty(fast.Matches);
-        var atomic = RegexLab.Run(new(@"^(?>a+)+$", "", input, null, TimeoutMs: 100));
+        var atomic = RegexLab.Run(new(@"^(?>a+)+$", "", input, null, TimeoutMs: 2000));
         Assert.False(atomic.TimedOut);
     }
 
@@ -122,11 +125,26 @@ public class RegexLabTests
             { "type": "regex", "prompt": "p", "solution": "^\\w+(?:\\.\\w+)*$",
               "tests": { "match": ["a.b.c"], "reject": ["a..b"], "fast": [{ "repeat": "a", "times": 3000, "suffix": "!" }] } }
             """);
-        Assert.True(RegexLab.Grade(step, @"^\w+(?:\.\w+)*$", null, null).Passed);
+        // The good pattern is graded the way the lint grades a reference: one timeout on a busy machine is not proof.
+        Assert.True(RegexLab.Grade(step, @"^\w+(?:\.\w+)*$", null, null, RegexLab.LintTimeoutRetries).Passed);
         var bad = RegexLab.Grade(step, @"^(\w+\.?)*$", null, null);
         Assert.False(bad.Passed);
         Assert.True(bad.TimedOut);
         Assert.Contains("Timed out", bad.Tests.First(t => !t.Pass).Detail);
+    }
+
+    [Fact]
+    public void A_catastrophic_reference_still_fails_the_lint_however_often_it_is_asked()
+    {
+        // Validate runs a timed-out check of the reference again (busy machines), but a pattern that really backtracks times out every time.
+        var step = Step("""
+            { "type": "regex", "prompt": "p", "solution": "^(\\w+\\.?)*$",
+              "tests": { "match": ["a.b.c"], "reject": ["a b"], "fast": [{ "repeat": "a", "times": 3000, "suffix": "!" }] } }
+            """);
+        var again = RegexLab.Grade(step, @"^(\w+\.?)*$", null, null, RegexLab.LintTimeoutRetries);
+        Assert.False(again.Passed);
+        Assert.True(again.TimedOut);
+        Assert.Contains(RegexLab.Validate(step), i => i.Error && i.Message.Contains("reference solution does not pass") && i.Message.Contains("Timed out"));
     }
 
     [Fact]
