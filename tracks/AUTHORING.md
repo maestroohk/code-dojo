@@ -825,6 +825,32 @@ lets the learner place the events in order and check), `aggregate` (`root`, `ent
 with the fields they `touches`, `commands`, `events`) and `styles` (layered, hexagonal, onion, clean and vertical slices side by
 side; `show`, `focus`). `tracks/architecture` uses them all.
 
+### Commit graphs (`"gitgraph"` on a learn card)
+
+`"gitgraph"` (`ui/gitgraph.js`, checked by `server/GitGraph.cs`) draws a commit graph the way a Git client does (lanes,
+short hashes, subjects, authors, branch / remote / tag / HEAD labels) and steps through `frames`, so a card can show
+the history before and after a rebase, cherry-pick, revert, reset or bisect.
+
+```json
+"gitgraph": {
+  "commits": [ { "id": "a41f84d", "parents": [], "msg": "Subject", "author": "Aiko Tanaka" },     // oldest first; ids are 7-40 hex digits
+               { "id": "862dbef", "parents": ["a41f84d"], "msg": "...", "from": "7177dd1" } ],     // "from": drawn as "new: copy of 7177dd1"
+  "frames": [ { "title": "Before", "cmd": "git rebase main",          // cmd: a string or a list of lines, shown as the command that led here
+                "refs": { "main": "a41f84d", "origin/main": "a41f84d" }, "tags": { "v1.5.0": "a41f84d" },
+                "head": "main",                                       // a branch name, or a commit id for a detached HEAD
+                "dangling": ["862dbef"],                              // commits no ref reaches: drawn as "no branch: reflog only"
+                "marks": { "a41f84d": "good", "862dbef": "bad" },     // bisect: good | bad | test | skip; cleared commits are dimmed
+                "reflog": ["862dbef HEAD@{1}: commit: ..."], "reflogTitle": "git reflog",
+                "note": "Markdown under the graph" } ]
+}
+```
+A frame shows the commits its refs, tags, `head` and `dangling` reach. `dojo validate` fails a card whose ids are not hex or
+repeat, whose parents are not listed earlier, or whose frames name unknown commits. `tracks/git` modules 08 to 12 and `p02` use it.
+
+The Git scenarios of modules 08 to 13 and `p02` share `files/lib.sh` (a copy per module: a step only sees its own module's
+`files/`). It seeds the "parcel" repository with a fixed clock, teammates with example.com addresses, pull-request merges, a
+bare `origin` under `/srv/git`, and `page_editor`, which makes `git rebase -i` and `git commit` open the page editor and wait.
+
 ### A module in another language
 
 A `module.json` may set `"language"` (for example `"python"` in the C# topic `tracks/testing`): its code and predict

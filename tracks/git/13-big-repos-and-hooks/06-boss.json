@@ -1,0 +1,148 @@
+{
+  "title": "Boss: first day on the monorepo, and a leak",
+  "summary": "Set up a lean working copy of the shop monorepo with its submodule and hooks and land a commit; then size a leaked token's exposure and add a hook that stops the next one.",
+  "minutes": 25,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The scene",
+      "body": [
+        "You join the parcel team. The shop monorepo (`file:///srv/git/shop.git`) holds four areas; you need one of them. The team's rules:",
+        "",
+        "- Working copies are **blobless partial clones** with a **sparse checkout**.",
+        "- The parcel service needs the submodule `vendor/zonedata` to run its tests.",
+        "- Hooks live in `.githooks/` and every clone must use them (`core.hooksPath`). The `commit-msg` hook there requires subjects such as `PARCEL-412: ...`.",
+        "",
+        "One thing to think about before you start: cone-mode sparse checkout only includes the folders you name, plus the files in the root. A hooks folder that is not checked out cannot run."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "You run `git sparse-checkout set services/parcel` and `git config core.hooksPath .githooks`. Your next commit with the subject `wip` goes through. Why?",
+      "options": [
+        "`.githooks/` is not in the sparse checkout, so there is no hook file to run; Git silently runs nothing",
+        "Sparse checkouts disable hooks",
+        "`core.hooksPath` only works with absolute paths",
+        "Partial clones cannot fetch executable files"
+      ],
+      "answer": 0,
+      "explain": "A missing hook is not an error. Add the folder: `git sparse-checkout add .githooks`. This is the kind of gap that makes server-side checks necessary."
+    },
+    {
+      "type": "terminal",
+      "title": "A lean, working, rule-abiding clone",
+      "prompt": [
+        "1. Clone `file:///srv/git/shop.git` into `~/work`: blobless, sparse, with exactly `services/parcel`, `vendor` and `.githooks` checked out.",
+        "2. Initialise the submodule so that `make -C services/parcel test` passes.",
+        "3. Switch the clone to the team's hooks.",
+        "4. Add a line to `services/parcel/README.md` (any text), commit it with a subject the hook accepts (ticket `PARCEL-412`), and push `main`."
+      ],
+      "setup": [
+        "shop.sh"
+      ],
+      "checks": [
+        {
+          "name": "~/work is a blobless, sparse clone with the three folders",
+          "cmd": "cd ~/work && git config remote.origin.promisor && git config remote.origin.partialclonefilter && git sparse-checkout list | sort | paste -sd ' ' && test ! -e web && test ! -e services/billing && test ! -e docs",
+          "expectOutput": "true\nblob:none\n.githooks services/parcel vendor",
+          "fail": "`git clone --filter=blob:none --sparse file:///srv/git/shop.git ~/work`, then `git sparse-checkout set services/parcel vendor .githooks`. `web/`, `docs/` and `services/billing/` must not be checked out."
+        },
+        {
+          "name": "the submodule is initialised and the parcel tests pass",
+          "cmd": "cd ~/work && git submodule status | cut -c1 | tr ' ' '=' && make -s -C services/parcel test 2>&1 | tail -n 1",
+          "expectOutput": "=\nOK",
+          "fail": "`git submodule update --init` fills `vendor/zonedata`; then `make -C services/parcel test` passes."
+        },
+        {
+          "name": "the team's hooks are active here",
+          "cmd": "cd ~/work && git config core.hooksPath && test -x .githooks/commit-msg && hook-probe ~/work commit 'wip'; hook-probe ~/work commit 'PARCEL-1: Probe'",
+          "expectOutput": ".githooks\nrejected\naccepted",
+          "fail": "`git config core.hooksPath .githooks`, with `.githooks/` in the sparse checkout. Tried in a copy: a commit `wip` must be rejected and `PARCEL-1: Probe` accepted."
+        },
+        {
+          "name": "your commit is on origin: PARCEL-412, parcel README only",
+          "cmd": "cd ~/work && test \"$(git rev-parse main^)\" = \"$(cat /opt/dojo/state/main)\" && test \"$(git -C /srv/git/shop.git rev-parse main)\" = \"$(git rev-parse main)\" && git log -1 --format=%s main | grep -c '^PARCEL-412: .' && git diff --name-only main^ main",
+          "expectOutput": "1\nservices/parcel/README.md",
+          "fail": "`main` should be one commit ahead, pushed: subject `PARCEL-412: <something>`, changing only `services/parcel/README.md`."
+        }
+      ],
+      "hints": [
+        "`git clone --filter=blob:none --sparse file:///srv/git/shop.git ~/work`, `cd ~/work`, `git sparse-checkout set services/parcel vendor .githooks`.",
+        "`git submodule update --init`, `git config core.hooksPath .githooks`.",
+        "`echo \"- Weights are rounded up to whole kilos\" >> services/parcel/README.md`, `git commit -am \"PARCEL-412: Document the kilo rounding\"`, `git push`."
+      ],
+      "solution": [
+        "git clone --filter=blob:none --sparse file:///srv/git/shop.git ~/work",
+        "cd ~/work",
+        "git sparse-checkout set services/parcel vendor .githooks",
+        "git submodule update --init",
+        "make -C services/parcel test",
+        "git config core.hooksPath .githooks",
+        "echo \"- Weights are rounded up to whole kilos\" >> services/parcel/README.md",
+        "git commit -am \"document rounding\"",
+        "git commit -am \"PARCEL-412: Document the kilo rounding\"",
+        "git push",
+        "git status -sb"
+      ],
+      "explain": "Four independent mechanisms in one working copy: the filter decides what is downloaded, the sparse list what is checked out, the gitlink which version of the zone data you get, and `core.hooksPath` which rules run. A commit and push from a sparse, partial clone is no different from any other."
+    },
+    {
+      "type": "terminal",
+      "title": "The token in billing",
+      "prompt": [
+        "Security pings the channel: a billing token was committed some time ago. It has been rotated. You are asked to size the exposure and make a repeat harder. `~/shop` is a complete clone; the old value started with `dojo-fake-token` (a placeholder for this exercise).",
+        "",
+        "1. `~/answers/introduced.txt`: the hash of the commit that added the token.",
+        "2. `~/answers/releases.txt`: the release tags that contain it, one per line.",
+        "3. Add `.githooks/pre-commit` (executable): it rejects a commit when a **staged, added line** assigns a string literal to `API_TOKEN` (for example `API_TOKEN = \"abc\"`). A line such as `API_TOKEN = os.environ[\"BILLING_API_TOKEN\"]` must stay allowed.",
+        "4. Switch this clone to `.githooks`, commit the hook as `BILL-52: Block hard-coded API tokens`, and push."
+      ],
+      "setup": [
+        "export SCEN=full",
+        "shop.sh"
+      ],
+      "checks": [
+        {
+          "name": "the exposure is written down",
+          "cmd": "cd ~/shop && test \"$(git rev-parse --verify -q \"$(tr -d '[:space:]' < ~/answers/introduced.txt)^{commit}\")\" = \"$(cat /opt/dojo/state/leak)\" && sort ~/answers/releases.txt | tr -d ' \\r' | grep . | paste -sd ' '",
+          "expectOutput": "v2026.06 v2026.07",
+          "fail": "`git log -S'dojo-fake-token' --all --oneline`: the older of the two commits goes into `introduced.txt`; `git tag --contains <it>` into `releases.txt`."
+        },
+        {
+          "name": "the pre-commit hook blocks literals and allows the environment",
+          "cmd": "cd ~/shop && git config core.hooksPath && hook-probe ~/shop token 'API_TOKEN = \"dojo-fake-token-2\"'; hook-probe ~/shop token \"API_TOKEN='dojo-fake-token-3'\"; hook-probe ~/shop token 'API_TOKEN = os.environ[\"BILLING_API_TOKEN\"]'; hook-probe ~/shop token 'RETRIES = 3'",
+          "expectOutput": ".githooks\nrejected\nrejected\naccepted\naccepted",
+          "fail": "Tried in a copy, as commits that add one line to a billing file: `API_TOKEN = \"dojo-fake-token-2\"` (reject), `API_TOKEN='dojo-fake-token-3'` (reject), `API_TOKEN = os.environ[...]` (accept), `RETRIES = 3` (accept). Inspect the staged diff: `git diff --cached -U0`, lines starting with `+`."
+        },
+        {
+          "name": "the hook is committed, executable and pushed",
+          "cmd": "cd ~/shop && git ls-files -s .githooks/pre-commit | cut -c1-6 && git log -1 --format=%s main && test \"$(git -C /srv/git/shop.git rev-parse main)\" = \"$(git rev-parse main)\" && test \"$(git rev-parse main^)\" = \"$(cat /opt/dojo/state/main)\" && test -z \"$(git status --porcelain)\"",
+          "expectOutput": "100755\nBILL-52: Block hard-coded API tokens",
+          "fail": "One new commit on `main`, `BILL-52: Block hard-coded API tokens`, containing an executable `.githooks/pre-commit`, pushed, with a clean tree."
+        }
+      ],
+      "hints": [
+        "`leak=$(git log -S'dojo-fake-token' --all --format=%H | tail -n 1)`; `git tag --contains $leak`.",
+        "The hook: `if git diff --cached -U0 | grep -Eq \"^\\+.*API_TOKEN *= *[\\\"']\"; then echo \"pre-commit: hard-coded API_TOKEN\" >&2; exit 1; fi`.",
+        "`chmod +x .githooks/pre-commit`, `git config core.hooksPath .githooks`, `git add .githooks/pre-commit`, commit with the `BILL-52: ...` subject, `git push`."
+      ],
+      "solution": [
+        "cd ~/shop",
+        "git log -S'dojo-fake-token' --all --format='%h %an %s'",
+        "leak=$(git log -S'dojo-fake-token' --all --format=%H | tail -n 1)",
+        "mkdir -p ~/answers",
+        "echo \"$leak\" > ~/answers/introduced.txt",
+        "git tag --contains \"$leak\" > ~/answers/releases.txt",
+        "printf '%s\\n' '#!/bin/sh' '# Refuse staged lines that assign a string literal to API_TOKEN.' 'if git diff --cached -U0 | grep -Eq \"^\\+.*API_TOKEN *= *[\\\"'\\'']\"; then' '  echo \"pre-commit: hard-coded API_TOKEN; read it from the environment\" >&2' '  exit 1' 'fi' > .githooks/pre-commit",
+        "chmod +x .githooks/pre-commit",
+        "cat .githooks/pre-commit",
+        "git config core.hooksPath .githooks",
+        "git add .githooks/pre-commit",
+        "git commit -m \"BILL-52: Block hard-coded API tokens\"",
+        "git push"
+      ],
+      "explain": "The report has its facts (one commit, two releases, a release branch), and the next hard-coded token is stopped before it becomes a commit, at least in clones that enabled the hooks. A real team would use a maintained scanner (gitleaks, the hosting platform's push protection) instead of one regular expression, and would run it on the server too, because `--no-verify` exists."
+    }
+  ]
+}
