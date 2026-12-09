@@ -1,0 +1,179 @@
+{
+  "title": "Less than everything: partial, sparse and shallow",
+  "summary": "Clone a monorepo without its file contents, check out only your team's folders, and repair a shallow CI clone that cannot describe itself.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Three ways to take less",
+      "body": [
+        "A monorepo holds every team's code and years of history. A plain `git clone` downloads all of it and checks out every file. Three independent switches reduce that:",
+        "",
+        "| Technique | Leaves out | You still have | Typical use |",
+        "|---|---|---|---|",
+        "| **Partial clone** `--filter=blob:none` | file contents of old versions; fetched on demand | every commit and tree: `log`, `blame`, `bisect` all work (blame and diff fetch what they need) | developers on a big repository |",
+        "| **Sparse checkout** `git sparse-checkout set <dirs>` | files outside the chosen folders, in the **working tree** | full history; other folders are one command away | monorepo: your team's folders only |",
+        "| **Shallow clone** `--depth N` | history older than N commits | the newest files, nothing else | CI builds that only compile and test |",
+        "",
+        "```bash",
+        "git clone --filter=blob:none --sparse <url> shop      # no blobs yet, only the top-level files checked out",
+        "cd shop",
+        "git sparse-checkout set services/parcel docs           # cone mode: whole folders, plus files in the root",
+        "git sparse-checkout add vendor                         # more later",
+        "git sparse-checkout list",
+        "git sparse-checkout disable                            # everything again",
+        "```",
+        "",
+        "Partial and sparse belong together: the sparse checkout decides which files you need, the partial clone makes sure only those are downloaded.",
+        "",
+        "In this dojo the \"server\" is a folder. Use the URL form `file:///srv/git/shop.git`: with a plain path Git copies the folder and ignores `--filter` and `--depth`."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Which technique fits?",
+      "buckets": ["Partial clone", "Sparse checkout", "Shallow clone"],
+      "items": [
+        ["The repository has 40 GB of old image versions; you need full `git log` and `blame`", 0],
+        ["Your editor indexes 90,000 files of other teams that you never open", 1],
+        ["A build agent clones, compiles, runs tests and is thrown away", 2],
+        ["You want `git bisect` to work, but downloads to be small", 0]
+      ],
+      "explain": "Shallow clones have no history: no bisect, no blame past the cut, no `git describe`, and merges with older branches can fail for lack of a common ancestor. For people, prefer a partial clone; keep shallow for disposable build agents."
+    },
+    {
+      "type": "terminal",
+      "title": "Your team's corner of the monorepo",
+      "prompt": [
+        "The shop monorepo is at `file:///srv/git/shop.git`. You work on the parcel service and its documentation.",
+        "",
+        "1. Clone it into `~/shop` as a **blobless partial clone** with a **sparse checkout**.",
+        "2. Check out only `services/parcel` and `docs` (plus the files in the root, which cone mode always includes).",
+        "",
+        "Look around afterwards: `ls`, `git log --oneline | wc -l`, `du -sh .git`, `git sparse-checkout list`."
+      ],
+      "setup": [
+        "shop.sh"
+      ],
+      "checks": [
+        {
+          "name": "~/shop is a blobless partial clone of the monorepo",
+          "cmd": "cd ~/shop && git config remote.origin.promisor && git config remote.origin.partialclonefilter && test \"$(git rev-parse main)\" = \"$(cat /opt/dojo/state/main)\" && git rev-parse --is-shallow-repository",
+          "expectOutput": "true\nblob:none\nfalse",
+          "fail": "`git clone --filter=blob:none --sparse file:///srv/git/shop.git ~/shop`. The `file://` form matters: with a plain path the filter is ignored. Remove a wrong attempt with `rm -rf ~/shop`."
+        },
+        {
+          "name": "only services/parcel and docs are checked out",
+          "cmd": "cd ~/shop && git sparse-checkout list | sort | paste -sd ' ' && test -f services/parcel/README.md && test -d docs && test ! -e web && test ! -e services/billing && test -f README.md",
+          "expectOutput": "docs services/parcel",
+          "fail": "`git sparse-checkout set services/parcel docs` in `~/shop`: afterwards `web/` and `services/billing/` are not in the working tree."
+        },
+        {
+          "name": "the history is complete",
+          "cmd": "cd ~/shop && git rev-list --count HEAD && git describe",
+          "expectMatch": "^3[0-9]\\nv2026\\.07-",
+          "fail": "All commits and tags should be there (a partial clone leaves out file contents, not history). Do not use `--depth`."
+        }
+      ],
+      "hints": [
+        "`git clone --filter=blob:none --sparse file:///srv/git/shop.git ~/shop`",
+        "`cd ~/shop`, then `git sparse-checkout set services/parcel docs`."
+      ],
+      "solution": [
+        "git clone --filter=blob:none --sparse file:///srv/git/shop.git ~/shop",
+        "cd ~/shop",
+        "ls",
+        "git sparse-checkout set services/parcel docs",
+        "ls . services",
+        "git sparse-checkout list",
+        "git log --oneline | wc -l",
+        "du -sh .git /srv/git/shop.git",
+        "git status"
+      ],
+      "explain": "Your `.git` is a fraction of the server's: the hero images under `web/assets` were never downloaded, in any version. `git status` reminds you that you are in a sparse checkout. If you later run `git show` on an old image commit, Git fetches that blob at that moment; offline, that fails, which is the price of a partial clone."
+    },
+    {
+      "type": "learn",
+      "title": "Shallow clones, and what breaks",
+      "body": [
+        "CI systems often clone with `--depth 1`: one commit, no history, no older tags. Fast, and enough to compile. It breaks as soon as a build step asks history a question:",
+        "",
+        "```text",
+        "$ git describe",
+        "fatal: No names found, cannot describe anything.",
+        "$ git log --oneline | wc -l",
+        "1",
+        "```",
+        "",
+        "Typical victims: version strings from `git describe`, changelog generators, \"which files changed since main\" scripts (`git merge-base` finds nothing), blame-based tools.",
+        "",
+        "```bash",
+        "git rev-parse --is-shallow-repository      # true",
+        "git fetch --deepen=50                      # 50 more commits of history",
+        "git fetch --shallow-since=2026-06-01       # everything since a date",
+        "git fetch --unshallow                      # all of it: a normal clone from now on",
+        "git fetch --tags                           # tags are not fetched for commits you do not have",
+        "```",
+        "",
+        "In a pipeline, fix it in the checkout step (most CI systems have a `fetch-depth` setting; `0` means full) or switch that job to `--filter=blob:none`, which is nearly as fast and keeps the history."
+      ]
+    },
+    {
+      "type": "terminal",
+      "title": "The build that cannot name its version",
+      "prompt": [
+        "A build agent cloned the monorepo into `~/ci` with `--depth 1`. The packaging step runs `git describe` to stamp the version and fails.",
+        "",
+        "1. In `~/ci`, see the problem: `git describe`, `git log --oneline | wc -l`, `git rev-parse --is-shallow-repository`.",
+        "2. Turn the clone into a complete one.",
+        "3. Write the version that `git describe` now prints into `~/answers/version.txt`."
+      ],
+      "setup": [
+        "export SCEN=ci",
+        "shop.sh"
+      ],
+      "checks": [
+        {
+          "name": "~/ci is no longer shallow and has all the history",
+          "cmd": "cd ~/ci && git rev-parse --is-shallow-repository && git rev-list --count HEAD",
+          "expectMatch": "^false\\n3[0-9]$",
+          "fail": "`git fetch --unshallow` in `~/ci` downloads the missing history (and the tags that point into it)."
+        },
+        {
+          "name": "version.txt holds what git describe prints",
+          "cmd": "tr -d ' \\r\\n' < ~/answers/version.txt",
+          "expectMatch": "^v2026\\.07-4-g[0-9a-f]{7,}$",
+          "fail": "`mkdir -p ~/answers && git -C ~/ci describe > ~/answers/version.txt` once the clone is complete."
+        }
+      ],
+      "hints": [
+        "`cd ~/ci && git fetch --unshallow`",
+        "`mkdir -p ~/answers && git describe > ~/answers/version.txt`"
+      ],
+      "solution": [
+        "cd ~/ci",
+        "git describe",
+        "git log --oneline | wc -l",
+        "git rev-parse --is-shallow-repository",
+        "git fetch --unshallow",
+        "git log --oneline | wc -l",
+        "mkdir -p ~/answers",
+        "git describe > ~/answers/version.txt",
+        "cat ~/answers/version.txt"
+      ],
+      "explain": "One commit became the full history, the tags arrived with it, and `git describe` found the nearest one. The marker of a shallow clone is the file `.git/shallow`, which lists the commits where history was cut; `--unshallow` removes it."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A colleague's `git blame` in a `--filter=blob:none` clone is slow the first time on each file and fails on the train. Why?",
+      "options": [
+        "Blame needs old versions of the file; a blobless clone downloads them on demand, which needs the network",
+        "Partial clones do not support blame",
+        "The clone is shallow, so blame has no history",
+        "Sparse checkout removed the file from the index"
+      ],
+      "answer": 0,
+      "explain": "A blobless clone has every commit and tree, and fetches file contents when a command needs them. `--filter=tree:0` goes further and leaves out trees too, which makes history commands slower still; `blob:none` is the usual choice for people."
+    }
+  ]
+}
