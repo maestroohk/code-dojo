@@ -1,0 +1,317 @@
+{
+  "title": "Follow the input, ask who is allowed",
+  "summary": "Two questions find most security bugs in a diff. Where does this value come from and where does it end up? And who is allowed to do this, and where is that checked?",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Two questions",
+      "body": [
+        "You do not need to be a security specialist to catch most security bugs in review. You need two questions, asked of every pull request that touches an endpoint, a query or a file path.",
+        "",
+        "**1. Where does this value come from, and where does it end up?**",
+        "",
+        "Anything from outside (route, query string, body, header, uploaded file, a message from another system) is **untrusted**. Follow it. If it reaches one of these without being passed as data, it is an injection:",
+        "",
+        "| It ends up in | The bug | The safe form |",
+        "|---|---|---|",
+        "| a SQL string | SQL injection | parameters: `FromSqlInterpolated`, `@p0`, LINQ |",
+        "| a file path | path traversal (`..\\..\\`) | `Path.GetFileName`, then check the result is inside the folder |",
+        "| a shell command | command injection | an argument list, never one concatenated string |",
+        "| HTML | cross-site scripting | the framework's encoding; never `Html.Raw` on input |",
+        "| a URL the server fetches | server-side request forgery | an allow-list of hosts |",
+        "",
+        "**2. Who is allowed to do this, and where is that checked?**",
+        "",
+        "Two different checks, and both must be there:",
+        "",
+        "- **Authentication**: is anyone logged in? (`[Authorize]`)",
+        "- **Authorisation**: is *this* user allowed to touch *this* record? Loading an invoice by the id in the URL without checking whose it is lets every customer read every invoice by changing the number. It is the most common serious bug in web APIs, and no framework attribute prevents it."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A customer types this into the search box. What does the database run?",
+      "lang": "csharp",
+      "code": [
+        "// term = \"x' OR '1'='1\"",
+        "var sql = \"SELECT * FROM Invoices WHERE CustomerId = '\" + customerId +",
+        "          \"' AND Reference LIKE '%\" + term + \"%'\";"
+      ],
+      "options": [
+        "A query whose `WHERE` is true for every row, so it returns every customer's invoices",
+        "A search for the literal text `x' OR '1'='1`",
+        "Nothing: the quote causes a syntax error and the database rejects it",
+        "The same query as before, because the customer id is still in it"
+      ],
+      "answer": 0,
+      "explain": "The quote in the input closes the string, and the rest is read as SQL: `... AND Reference LIKE '%x' OR '1'='1%'`. `AND` binds tighter than `OR`, so the customer filter no longer protects anything. With a parameter the whole input stays one value."
+    },
+    {
+      "type": "sort",
+      "prompt": "Is the value passed to the database as data (safe) or pasted into the SQL text (injectable)?",
+      "buckets": [
+        "Parameter: safe",
+        "Pasted in: injectable"
+      ],
+      "items": [
+        [
+          "`_db.Invoices.Where(i => i.Reference.Contains(term))`",
+          0
+        ],
+        [
+          "`_db.Invoices.FromSqlRaw($\"SELECT * FROM Invoices WHERE Reference = '{term}'\")`",
+          1
+        ],
+        [
+          "`_db.Invoices.FromSqlInterpolated($\"SELECT * FROM Invoices WHERE Reference = {term}\")`",
+          0
+        ],
+        [
+          "`_db.Invoices.FromSqlRaw(\"SELECT * FROM Invoices WHERE Reference = {0}\", term)`",
+          0
+        ],
+        [
+          "`cmd.CommandText = \"... ORDER BY \" + sortColumn;`",
+          1
+        ],
+        [
+          "`cmd.Parameters.AddWithValue(\"@ref\", term);`",
+          0
+        ]
+      ],
+      "explain": "`FromSqlRaw` with a `$\"...\"` string is the trap: C# builds the string first, so the method only ever sees finished SQL. `FromSqlInterpolated` (and `FromSql` in EF Core 7 and later) takes the same-looking string and turns each `{hole}` into a parameter. Column names cannot be parameters at all: check `sortColumn` against a fixed list."
+    },
+    {
+      "type": "learn",
+      "title": "Whose record is it?",
+      "body": [
+        "`[Authorize]` on a controller answers \"is someone logged in\". It says nothing about which records that someone may see.",
+        "",
+        "```csharp",
+        "[Authorize]",
+        "[HttpGet(\"{id:guid}\")]",
+        "public async Task<IActionResult> Get(Guid id, CancellationToken ct)",
+        "{",
+        "    var invoice = await _db.Invoices.FindAsync([id], ct);   // anyone's invoice",
+        "    return invoice is null ? NotFound() : Ok(invoice);",
+        "}",
+        "```",
+        "",
+        "The fix is to make ownership part of the query, so a record that is not yours looks exactly like one that does not exist:",
+        "",
+        "```csharp",
+        "var invoice = await _db.Invoices",
+        "    .SingleOrDefaultAsync(i => i.Id == id && i.CustomerId == _currentUser.CustomerId, ct);",
+        "```",
+        "",
+        "In review, for every endpoint that takes an id: **find the line that ties the record to the caller.** If you cannot find it, that is your comment. Guids are not a defence: ids leak through emails, logs and browser history.",
+        "",
+        "And when the answer is \"not yours\", prefer **404 over 403**: a 403 confirms that the record exists."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Which of these new endpoints is missing an authorisation check?",
+      "options": [
+        "`GET /orders/{id}` loads the order by id and returns it; the controller has `[Authorize]`",
+        "`GET /orders` returns `_db.Orders.Where(o => o.CustomerId == _currentUser.CustomerId)`",
+        "`GET /health` returns 200 with no login",
+        "`POST /orders` creates an order with `CustomerId = _currentUser.CustomerId`"
+      ],
+      "answer": 0,
+      "explain": "Logged in is not the same as allowed. The list endpoint filters by the caller, the create endpoint takes the customer from the session and not from the body, and a health check is meant to be public."
+    },
+    {
+      "type": "learn",
+      "title": "What gets written down",
+      "body": [
+        "Logs are read by more people, kept for longer and copied to more places than the database. Whatever is logged should be treated as published inside the company.",
+        "",
+        "Never in a log line: passwords, session tokens, the `Authorization` header, API keys, card numbers, full request bodies of endpoints that carry personal data.",
+        "",
+        "```csharp",
+        "// the token of every caller, in plain text, in the log system",
+        "_log.LogInformation(\"Search by {User} with {Auth}\", user, Request.Headers.Authorization);",
+        "```",
+        "",
+        "The same goes for error responses: a stack trace or a raw database error sent to the client tells an attacker the table names and the framework version. Return a `ProblemDetails` with a title; log the detail on the server."
+      ]
+    },
+    {
+      "type": "review",
+      "id": "invoice-search",
+      "title": "Review: search and download invoices",
+      "prompt": "Mateus has added invoice search and a PDF download for the customer portal. Review it with the two questions: follow every value that comes from the request, and for every record that is loaded, find where it is tied to the caller.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 502,
+        "title": "Invoice search and PDF download",
+        "author": "Mateus Oliveira",
+        "branch": "feature/invoice-search",
+        "base": "main",
+        "ticket": "PRC-455 Customers can find and download their invoices",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Two endpoints for the customer portal:",
+          "",
+          "- `GET /invoices/search?term=` finds the caller's invoices by reference. Uses raw SQL because the `LIKE` is faster than what EF generated.",
+          "- `GET /invoices/{id}/pdf` streams the stored PDF.",
+          "",
+          "Both are behind `[Authorize]` like the rest of the controller. Added logging to help support trace \"I cannot find my invoice\" tickets."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "diff": [
+            "@@ -18,7 +18,41 @@ public sealed class InvoicesController : ControllerBase",
+            "     public async Task<IActionResult> List(CancellationToken ct)",
+            "         => Ok(await _db.Invoices",
+            "             .Where(i => i.CustomerId == _currentUser.CustomerId)",
+            "             .OrderByDescending(i => i.IssuedOn)",
+            "             .Select(i => new InvoiceRow(i.Id, i.Reference, i.Total, i.IssuedOn))",
+            "             .ToListAsync(ct));",
+            "+",
+            "+    [HttpGet(\"search\")]",
+            "+    public async Task<IActionResult> Search([FromQuery] string term, CancellationToken ct)",
+            "+    {",
+            "+        _log.LogInformation(\"Invoice search {Term} by {Customer} auth {Auth}\",",
+            "+            term, _currentUser.CustomerId, Request.Headers.Authorization.ToString());",
+            "+",
+            "+        var rows = await _db.Invoices",
+            "+            .FromSqlRaw($\"SELECT * FROM Invoices WHERE CustomerId = '{_currentUser.CustomerId}' AND Reference LIKE '%{term}%'\")",
+            "+            .OrderByDescending(i => i.IssuedOn)",
+            "+            .Take(50)",
+            "+            .Select(i => new InvoiceRow(i.Id, i.Reference, i.Total, i.IssuedOn))",
+            "+            .ToListAsync(ct);",
+            "+",
+            "+        return Ok(rows);",
+            "+    }",
+            "+",
+            "+    [HttpGet(\"{id:guid}/pdf\")]",
+            "+    public async Task<IActionResult> Pdf(Guid id, CancellationToken ct)",
+            "+    {",
+            "+        var invoice = await _db.Invoices.FindAsync([id], ct);",
+            "+        if (invoice is null)",
+            "+            return NotFound();",
+            "+",
+            "+        var path = Path.Combine(_options.PdfFolder, invoice.PdfFileName);",
+            "+        try",
+            "+        {",
+            "+            return PhysicalFile(path, \"application/pdf\", invoice.Reference + \".pdf\");",
+            "+        }",
+            "+        catch (Exception ex)",
+            "+        {",
+            "+            return StatusCode(500, ex.ToString());",
+            "+        }",
+            "+    }",
+            " }"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "sql-injection",
+          "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "match": ".FromSqlRaw($\"SELECT * FROM Invoices",
+          "category": "security",
+          "accept": [
+            "bug"
+          ],
+          "severity": "blocking",
+          "title": "SQL injection: `term` is pasted into the SQL text",
+          "why": [
+            "The `$\"...\"` string is built by C# before `FromSqlRaw` sees it, so whatever the customer types becomes part of the statement. A term of `x' OR '1'='1` returns every customer's invoices; worse inputs read other tables.",
+            "",
+            "`FromSqlInterpolated` takes the same string and sends each `{hole}` as a parameter. Better still, plain LINQ does this search and cannot be injected."
+          ],
+          "suggestion": "            .FromSqlInterpolated($\"SELECT * FROM Invoices WHERE CustomerId = {_currentUser.CustomerId} AND Reference LIKE {\"%\" + term + \"%\"}\")"
+        },
+        {
+          "id": "idor-pdf",
+          "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "match": "var invoice = await _db.Invoices.FindAsync([id], ct);",
+          "category": "security",
+          "accept": [
+            "bug"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+              "match": "public async Task<IActionResult> Pdf(Guid id, CancellationToken ct)"
+            }
+          ],
+          "title": "Any logged-in customer can download any invoice",
+          "why": "The invoice is loaded by id alone. `[Authorize]` only proves someone is logged in; nothing ties the invoice to the caller, so customer A can fetch customer B's PDF (name, address, what they bought) with B's invoice id. `List` and `Search` both filter by `_currentUser.CustomerId`; this one has to as well.",
+          "suggestion": [
+            "        var invoice = await _db.Invoices",
+            "            .SingleOrDefaultAsync(i => i.Id == id && i.CustomerId == _currentUser.CustomerId, ct);"
+          ]
+        },
+        {
+          "id": "logs-auth-header",
+          "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "match": "term, _currentUser.CustomerId, Request.Headers.Authorization.ToString());",
+          "category": "security",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+              "match": "_log.LogInformation(\"Invoice search {Term} by {Customer} auth {Auth}\","
+            }
+          ],
+          "title": "The caller's bearer token is written to the log",
+          "why": "The `Authorization` header is the customer's session. Everyone with access to the logs, and every system the logs are shipped to, can now act as any customer who searched. The customer id is already in the line; that is all support needs.",
+          "suggestion": "        _log.LogInformation(\"Invoice search {Term} by {Customer}\", term, _currentUser.CustomerId);"
+        },
+        {
+          "id": "leaks-exception",
+          "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "match": "return StatusCode(500, ex.ToString());",
+          "category": "security",
+          "accept": [
+            "bug",
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+              "match": "catch (Exception ex)"
+            }
+          ],
+          "title": "The stack trace is sent to the client",
+          "why": [
+            "`ex.ToString()` includes file paths on the server, type names and the framework version: a map for an attacker and noise for a customer. Let the exception reach the global handler, which logs it and returns a `ProblemDetails`.",
+            "",
+            "This `catch` also never runs for a missing file: `PhysicalFile` only builds a result; the file is opened later, outside the `try`."
+          ]
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "match": "var path = Path.Combine(_options.PdfFolder, invoice.PdfFileName);",
+          "why": "This would be path traversal if the file name came from the request. It comes from our own database row, written by the invoice generator, so the user never controls it. Following the input shows where the danger is not, too."
+        },
+        {
+          "file": "src/Parcelo.Billing/Api/InvoicesController.cs",
+          "match": ".Take(50)",
+          "why": "A fixed cap on a search result is a sensible default. Nobody pages through search results for invoices; they refine the term."
+        }
+      ],
+      "explain": "Three blockers, and every existing check was green: tests exercise what the author thought of. The two questions are mechanical. Each value from the request (`term`, `id`, the header) was followed to where it lands, and each loaded record was checked for the line that ties it to the caller."
+    }
+  ]
+}

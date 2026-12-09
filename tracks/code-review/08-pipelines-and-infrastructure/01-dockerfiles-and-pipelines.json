@@ -1,0 +1,341 @@
+{
+  "title": "Dockerfiles and pipelines",
+  "summary": "What ends up in the image, who it runs as, and what the pipeline lets through. A container build and a deployment workflow to review.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Small files, large consequences",
+      "body": [
+        "A Dockerfile and a pipeline definition are short, change rarely and are reviewed by people who would rather be reading C#. They also decide what runs in production and what is allowed to get there. Three questions cover most of it.",
+        "",
+        "**What is in the image?**",
+        "",
+        "- The base image tag. `:latest` is a different image next month; a build that worked can stop working, or start shipping something untested. Pin a version (`aspnet:10.0`).",
+        "- Build tools. An image built `FROM ...sdk` carries the compiler and is several times larger than it needs to be. A **multi-stage** build compiles in the SDK image and copies only the output into the small runtime image.",
+        "- Secrets. Every `ENV`, `ARG` and `COPY` is stored in an image layer for ever; anyone who can pull the image can read it with `docker history`.",
+        "",
+        "**Who does it run as?** Containers run as root unless told otherwise. `USER app` (the .NET images ship with that user) limits what a compromised process can do.",
+        "",
+        "**What does the pipeline let through?**",
+        "",
+        "- A step that cannot fail: `continue-on-error: true`, `|| true`, a test step that is commented out.",
+        "- A deployment that runs on the wrong event: on every pull request, or from any branch.",
+        "- Secrets printed with `echo`, or passed to code from a fork."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Each line is from a Dockerfile under review. Fine, or worth a comment?",
+      "buckets": [
+        "Fine",
+        "Worth a comment"
+      ],
+      "items": [
+        [
+          "`FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final`",
+          0
+        ],
+        [
+          "`FROM mcr.microsoft.com/dotnet/sdk:latest` as the image that ships",
+          1
+        ],
+        [
+          "`ENV ConnectionStrings__Orders=\"Server=db;User Id=app;Password=example-password\"`",
+          1
+        ],
+        [
+          "`COPY *.csproj ./` then `RUN dotnet restore` before `COPY . .`",
+          0
+        ],
+        [
+          "`USER app`",
+          0
+        ],
+        [
+          "`RUN chmod -R 777 /app`",
+          1
+        ],
+        [
+          "`EXPOSE 8080`",
+          0
+        ]
+      ],
+      "explain": "Copying the project file and restoring before copying the source is a deliberate layer-cache trick: the slow restore is only repeated when the dependencies change. `chmod 777` usually means a permissions problem was silenced instead of understood."
+    },
+    {
+      "type": "mcq",
+      "prompt": "What does this workflow step do when a test fails?",
+      "lang": "yaml",
+      "code": [
+        "- name: Test",
+        "  run: dotnet test --no-build",
+        "  continue-on-error: true",
+        "",
+        "- name: Publish image",
+        "  run: docker push registry.example.com/parcelo/tracking:${{ github.sha }}"
+      ],
+      "options": [
+        "The step is shown as failed but the job carries on and publishes the image",
+        "The job stops and nothing is published",
+        "The tests are retried once",
+        "The step is skipped"
+      ],
+      "answer": 0,
+      "explain": "`continue-on-error: true` turns the test step into a suggestion. It is usually added \"temporarily\" to get past a flaky test and then stays. In review, treat it on a test or scan step as a blocker."
+    },
+    {
+      "type": "learn",
+      "title": "When does it run, and with what?",
+      "body": [
+        "A workflow's trigger decides whose code runs with your secrets.",
+        "",
+        "```yaml",
+        "on:",
+        "  pull_request:        # runs for every pull request, including ones from forks",
+        "  push:",
+        "    branches: [main]   # runs after a merge to main",
+        "```",
+        "",
+        "Things to check in the diff:",
+        "",
+        "- **Deploy steps only on the protected branch.** A deploy job without `if: github.ref == 'refs/heads/main'` (or an environment with required reviewers) deploys every branch that is pushed.",
+        "- **Secrets only where needed.** A secret given to a job that builds pull-request code can be printed by that code.",
+        "- **Third-party actions pinned.** `uses: some-org/some-action@main` runs whatever that repository's `main` is today, with your token. Pin a released version, or a commit SHA for anything that touches secrets.",
+        "- **Least permission.** `permissions: contents: read` at the top, and more only for the job that needs it."
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match the line in the pipeline to the risk.",
+      "pairs": [
+        [
+          "`continue-on-error: true` on the test step",
+          "Broken code is published with a green-looking run"
+        ],
+        [
+          "`uses: some-org/deploy-action@main`",
+          "Someone else's next commit runs with your credentials"
+        ],
+        [
+          "A deploy job with no branch condition",
+          "A feature branch is deployed to production"
+        ],
+        [
+          "`run: echo ${{ secrets.REGISTRY_PASSWORD }}`",
+          "A credential is written into the build log"
+        ],
+        [
+          "`FROM node:latest`",
+          "Tomorrow's build uses a different image than today's"
+        ]
+      ]
+    },
+    {
+      "type": "review",
+      "id": "tracking-api-container",
+      "title": "Review: containerise the tracking API",
+      "prompt": "Dmitri has added a Dockerfile and a workflow that builds the tracking API and deploys it. Read both as carefully as you would read code: what ends up in the image, and what does the workflow let through?",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 558,
+        "title": "Dockerfile and deploy workflow for the tracking API",
+        "author": "Dmitri Volkov",
+        "branch": "chore/tracking-container",
+        "base": "main",
+        "ticket": "PRC-490 Run the tracking API in a container",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "build-and-deploy (this workflow)",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Adds a Dockerfile for `Parcelo.Tracking` and a workflow that builds, tests, pushes the image and deploys.",
+          "",
+          "The integration tests are flaky at the moment, so the test step is allowed to fail until PRC-486 is done.",
+          "",
+          "The workflow ran on this pull request and deployed fine."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Tracking/Dockerfile",
+          "status": "added",
+          "lang": "dockerfile",
+          "diff": [
+            "@@ -0,0 +1,12 @@",
+            "+FROM mcr.microsoft.com/dotnet/sdk:latest",
+            "+WORKDIR /app",
+            "+",
+            "+COPY . .",
+            "+RUN dotnet restore src/Parcelo.Tracking/Parcelo.Tracking.csproj",
+            "+RUN dotnet publish src/Parcelo.Tracking/Parcelo.Tracking.csproj -c Release -o /app/out",
+            "+",
+            "+ENV ASPNETCORE_URLS=http://+:8080",
+            "+ENV ConnectionStrings__Tracking=\"Host=db.internal.example.com;Database=tracking;Username=tracking_app;Password=example-password-not-real\"",
+            "+",
+            "+EXPOSE 8080",
+            "+ENTRYPOINT [\"dotnet\", \"/app/out/Parcelo.Tracking.dll\"]"
+          ]
+        },
+        {
+          "path": ".github/workflows/tracking-api.yml",
+          "status": "added",
+          "lang": "yaml",
+          "diff": [
+            "@@ -0,0 +1,33 @@",
+            "+name: tracking-api",
+            "+",
+            "+on:",
+            "+  pull_request:",
+            "+  push:",
+            "+",
+            "+jobs:",
+            "+  build-and-deploy:",
+            "+    runs-on: ubuntu-latest",
+            "+    steps:",
+            "+      - uses: actions/checkout@v4",
+            "+",
+            "+      - uses: actions/setup-dotnet@v4",
+            "+        with:",
+            "+          dotnet-version: \"10.0.x\"",
+            "+",
+            "+      - name: Test",
+            "+        run: dotnet test Parcelo.sln",
+            "+        continue-on-error: true",
+            "+",
+            "+      - name: Build image",
+            "+        run: docker build -f src/Parcelo.Tracking/Dockerfile -t registry.example.com/parcelo/tracking:${{ github.sha }} .",
+            "+",
+            "+      - name: Push image",
+            "+        run: |",
+            "+          echo \"${{ secrets.REGISTRY_PASSWORD }}\" | docker login registry.example.com -u ci --password-stdin",
+            "+          docker push registry.example.com/parcelo/tracking:${{ github.sha }}",
+            "+",
+            "+      - name: Deploy to production",
+            "+        uses: example-org/deploy-action@main",
+            "+        with:",
+            "+          image: registry.example.com/parcelo/tracking:${{ github.sha }}",
+            "+          token: ${{ secrets.DEPLOY_TOKEN }}"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "secret-in-image",
+          "file": "src/Parcelo.Tracking/Dockerfile",
+          "match": "ENV ConnectionStrings__Tracking=",
+          "category": "security",
+          "severity": "blocking",
+          "title": "The database password is baked into the image and the repository",
+          "why": [
+            "An `ENV` line is stored in the image's metadata: everyone who can pull the image reads it with `docker inspect` or `docker history`, and it is in the repository history as well. The password has to be treated as leaked and changed.",
+            "",
+            "The image should contain no configuration that differs between environments. Supply the connection string when the container starts, from the platform's secret store."
+          ]
+        },
+        {
+          "id": "tests-cannot-fail",
+          "file": ".github/workflows/tracking-api.yml",
+          "match": "continue-on-error: true",
+          "category": "tests",
+          "accept": [
+            "bug",
+            "design"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": ".github/workflows/tracking-api.yml",
+              "match": "run: dotnet test Parcelo.sln"
+            }
+          ],
+          "title": "A failing test no longer stops the deployment",
+          "why": [
+            "With `continue-on-error`, the job pushes and deploys the image whether or not the tests pass. \"Until PRC-486 is done\" has no date, and from now on every real regression ships too.",
+            "",
+            "Keep the gate. If particular tests are flaky, quarantine those by name (a trait and a `--filter`) so the rest still protect the deployment."
+          ]
+        },
+        {
+          "id": "deploys-on-every-event",
+          "file": ".github/workflows/tracking-api.yml",
+          "match": "- name: Deploy to production",
+          "category": "bug",
+          "accept": [
+            "security",
+            "design"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": ".github/workflows/tracking-api.yml",
+              "match": "  pull_request:",
+              "lines": 2
+            }
+          ],
+          "title": "Every pull request and every branch deploys to production",
+          "why": [
+            "The workflow runs on `pull_request` and on `push` to any branch, and the deploy step has no condition. The description confirms it: this pull request has already deployed itself. Unreviewed code reaches production the moment a branch is pushed.",
+            "",
+            "Build and test on pull requests; push and deploy only from `main`."
+          ],
+          "suggestion": [
+            "      - name: Deploy to production",
+            "        if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
+          ]
+        },
+        {
+          "id": "sdk-latest-single-stage",
+          "file": "src/Parcelo.Tracking/Dockerfile",
+          "match": "FROM mcr.microsoft.com/dotnet/sdk:latest",
+          "category": "design",
+          "accept": [
+            "security",
+            "performance",
+            "bug"
+          ],
+          "severity": "should-fix",
+          "title": "The shipped image is the SDK, at whatever `latest` is today",
+          "why": [
+            "Two things on one line. `:latest` moves: a new major .NET version will change this build without anyone touching the repository. And there is only one stage, so the image that runs in production contains the SDK, the source code and the build cache: roughly four times the size, with a compiler available to anyone who gets in. It also runs as root, because nothing says otherwise.",
+            "",
+            "Use a multi-stage build: `sdk:10.0` to publish, then `aspnet:10.0` with only `/app/out` copied in and `USER app`."
+          ]
+        },
+        {
+          "id": "action-at-main",
+          "file": ".github/workflows/tracking-api.yml",
+          "match": "uses: example-org/deploy-action@main",
+          "category": "security",
+          "severity": "should-fix",
+          "title": "A third-party action pinned to a moving branch gets the deploy token",
+          "why": "`@main` runs whatever that repository's main branch contains at the time, with `DEPLOY_TOKEN` in its hands. If the action's repository is compromised or simply changed, so is the deployment. Pin a released tag, or a full commit SHA for anything that receives a secret."
+        }
+      ],
+      "fine": [
+        {
+          "file": ".github/workflows/tracking-api.yml",
+          "match": "echo \"${{ secrets.REGISTRY_PASSWORD }}\" | docker login registry.example.com -u ci --password-stdin",
+          "why": "This looks like the classic mistake of echoing a secret, but it is the recommended form: the password is piped to `--password-stdin` and never appears on a command line, and the runner masks secret values in the log."
+        },
+        {
+          "file": ".github/workflows/tracking-api.yml",
+          "match": "run: docker build -f src/Parcelo.Tracking/Dockerfile -t registry.example.com/parcelo/tracking:${{ github.sha }} .",
+          "why": "Tagging the image with the commit SHA is right: every image can be traced to the exact code it was built from, and a deployment names one immutable image."
+        },
+        {
+          "file": "src/Parcelo.Tracking/Dockerfile",
+          "match": "ENV ASPNETCORE_URLS=http://+:8080",
+          "why": "Not a secret, and the same in every environment, so `ENV` is the right place. Port 8080 is above 1024, which also lets the process run as a non-root user."
+        }
+      ],
+      "explain": "The description contained two of the three blockers in plain words: \"the test step is allowed to fail\" and \"the workflow ran on this pull request and deployed fine\". Infrastructure pull requests often tell you what is wrong with them if you read the description as carefully as the diff."
+    }
+  ]
+}

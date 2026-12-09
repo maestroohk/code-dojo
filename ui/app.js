@@ -19,6 +19,7 @@ import { sysDesignLab } from './lab-sysdesign.js';
 import { azureBuildLab } from './lab-azurebuild.js';
 import { vimLab } from './lab-vim.js';
 import { regexLab } from './lab-regex.js';
+import { reviewLab } from './lab-review.js';
 import { workbench } from './workbench.js';
 import { netLabs } from './netlabs.js';
 import { codeSpaces } from './codespaces.js';
@@ -199,6 +200,8 @@ const LABS = [
     text: 'A real Vim emulator with 36 keystroke-golf challenges, from "how do I quit?" to text objects, dot-repeat and :%s. Plus nano basics, a cheat sheet and free practice.' },
   { id: 'regex', icon: '.*', title: 'Regex lab', category: 'Tools',
     text: 'Live matching with every group in colour, each token explained in plain English, a step debugger that shows backtracking (and catastrophic backtracking), substitutions, and the same pattern as C#, JavaScript, Python, rg, grep, sed and PowerShell. Seventeen real-task challenges.' },
+  { id: 'review', icon: '⇄', title: 'Code review practice', category: 'Tools',
+    text: 'Pull requests to review the way you would at work: read the description and the diff, comment on lines, pick Approve, Comment or Request changes, then compare with what a senior reviewer flags and why. C#, SQL, TypeScript, Python, pipelines and Terraform.' },
   { id: 'code', icon: '▶', title: 'Code in motion', category: 'Foundations',
     text: 'Step through any program line by line, forwards and backwards: watch loops count, variables change, arrays get sorted and recursive calls stack up.' },
   { id: 'linq', icon: '⇶', title: 'LINQ in motion', category: 'C#',
@@ -424,6 +427,7 @@ function labsView(id, sub) {
     leave = regexLab(host, (xp, title) => toast(h('div', h('b', `+${xp} XP`), ` · solved "${title}"`), 'gold'));
     return;
   }
+  if (id === 'review') { const host = h('div'); page('labs', h('a.back-link', { href: '#/labs' }, '← All labs'), h('div.track-head', h('div', h('h2.track-title', `${lab.icon} ${lab.title}`), h('p.muted', 'Review a pull request like the real thing: comment on the lines that matter, say what kind of problem each is, and decide whether it can merge.'))), host); leave = reviewLab(host, (xp, title) => toast(h('div', h('b', `+${xp} XP`), ` · reviewed "${title}"`), 'gold'), sub); return; }
   if (id === 'vim') {
     const host = h('div');
     page('labs', h('a.back-link', { href: '#/labs' }, '← All labs'),

@@ -1,0 +1,282 @@
+{
+  "title": "Boundaries, empties and nulls",
+  "summary": "Most bugs you can find by reading sit at the edges. Trace the first, the last, the empty and the exactly-at case, and a paginated list that gets three of them wrong.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Read with values, not with hope",
+      "body": [
+        "Reading code and nodding finds nothing. The reviewers who find bugs **run the code in their head with specific values**, and they pick the values where code usually breaks:",
+        "",
+        "- **Zero**: the empty list, the empty string, the customer with no orders.",
+        "- **One**: a single item, the first page.",
+        "- **Exactly at the limit**: 50.00 when the rule says \"50 or more\"; 20 rows when the page size is 20.",
+        "- **One past**: the page after the last one, index `Count`.",
+        "- **Missing**: `null`, a key that is not in the dictionary, a row that was deleted.",
+        "",
+        "For each loop, index, division and comparison in a diff, pick two of these and trace them. It takes seconds and it is where most review-findable bugs are."
+      ]
+    },
+    {
+      "type": "predict",
+      "prompt": "A list page shows 10 rows per page and there are 25 rows. What does this print for the number of pages?",
+      "code": [
+        "int total = 25, pageSize = 10;",
+        "var pageCount = total / pageSize;",
+        "Console.WriteLine(pageCount);"
+      ],
+      "answer": "2",
+      "explain": "Integer division throws the remainder away, so the last five rows have no page. The usual fix is to round up: `(total + pageSize - 1) / pageSize`, which gives 3."
+    },
+    {
+      "type": "mcq",
+      "prompt": "Pages are numbered from 1 in the URL (`?page=1`). Which line returns the right rows for a page?",
+      "code": [
+        "var rows = query.OrderBy(o => o.Id)",
+        "    /* here */",
+        "    .Take(pageSize);"
+      ],
+      "options": [
+        "`.Skip((page - 1) * pageSize)`",
+        "`.Skip(page * pageSize)`",
+        "`.Skip(page)`",
+        "`.Skip(pageSize)`"
+      ],
+      "answer": 0,
+      "explain": "Trace page 1: nothing may be skipped, so the factor must be 0. `Skip(page * pageSize)` skips the first page entirely, and nobody notices in a test with three rows and a page size of 20."
+    },
+    {
+      "type": "learn",
+      "title": "Null and empty",
+      "body": [
+        "The second family: code that assumes something is there.",
+        "",
+        "| In the diff | Trace this | What happens |",
+        "|---|---|---|",
+        "| `items.First()`, `.Single()`, `.Max()` | an empty sequence | `InvalidOperationException` |",
+        "| `x.FirstOrDefault().Name` | no match | `NullReferenceException` |",
+        "| `dict[key]` | a key that is not there | `KeyNotFoundException` |",
+        "| `total / count` | `count == 0` | `DivideByZeroException` (or `NaN` for doubles) |",
+        "| `value!` or `value!.Length` | the case the `!` promises cannot happen | the compiler was told to look away |",
+        "| `s.Substring(0, 10)` | a string of 4 characters | `ArgumentOutOfRangeException` |",
+        "",
+        "With nullable reference types switched on, the compiler finds many of these, which is why `!` deserves a comment every time you see one added: it is a hand-written \"trust me\".",
+        "",
+        "Ask where the value comes from. A row loaded by id can be gone. A query-string parameter can be anything. A list that is \"never empty\" is empty for the newest customer."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Each expression runs on a customer who has no shipments yet (`shipments` is an empty list). Does it fail?",
+      "buckets": [
+        "Fails",
+        "Fine"
+      ],
+      "items": [
+        [
+          "`shipments.First().CreatedAt`",
+          0
+        ],
+        [
+          "`shipments.FirstOrDefault()?.CreatedAt`",
+          1
+        ],
+        [
+          "`shipments.Max(s => s.WeightKg)`",
+          0
+        ],
+        [
+          "`shipments.Sum(s => s.WeightKg)`",
+          1
+        ],
+        [
+          "`shipments.Count == 0`",
+          1
+        ],
+        [
+          "`shipments[shipments.Count - 1]`",
+          0
+        ],
+        [
+          "`shipments.Any(s => s.IsLate)`",
+          1
+        ]
+      ],
+      "explain": "`Sum`, `Count`, `Any` and `All` have an answer for nothing. `First`, `Single`, `Last`, `Max`, `Min`, `Average` and indexing do not."
+    },
+    {
+      "type": "review",
+      "id": "paginate-shipments",
+      "title": "Review: paginate the shipments list",
+      "prompt": "The shipments list returned every row a customer ever had. Dmitri has added paging. Trace it with real values before you believe it: page 1, an empty result, the last page.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 473,
+        "title": "Page the shipments list",
+        "author": "Dmitri Volkov",
+        "branch": "feature/shipments-paging",
+        "base": "main",
+        "ticket": "PRC-436 Shipments list is slow for large customers",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "`GET /shipments` returned all rows; our biggest customer has 80,000. It now takes `page` (from 1) and `pageSize` and returns one page plus the totals the UI needs for its pager.",
+          "",
+          "`PagedResult` also carries the newest shipment's date for the \"last updated\" label."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "diff": [
+            "@@ -14,11 +14,20 @@ public sealed class ShipmentQueries",
+            "     public ShipmentQueries(OrdersDb db) => _db = db;",
+            "",
+            "-    public async Task<List<ShipmentRow>> ListAsync(Guid customerId, CancellationToken ct)",
+            "-    {",
+            "-        return await _db.Shipments",
+            "-            .Where(s => s.CustomerId == customerId)",
+            "-            .OrderByDescending(s => s.CreatedAt)",
+            "-            .Select(s => new ShipmentRow(s.Id, s.Reference, s.Status, s.CreatedAt))",
+            "-            .ToListAsync(ct);",
+            "-    }",
+            "+    public async Task<PagedResult<ShipmentRow>> ListAsync(Guid customerId, int page, int pageSize, CancellationToken ct)",
+            "+    {",
+            "+        var query = _db.Shipments.Where(s => s.CustomerId == customerId);",
+            "+",
+            "+        var total = await query.CountAsync(ct);",
+            "+        var pageCount = total / pageSize;",
+            "+",
+            "+        var rows = await query",
+            "+            .OrderByDescending(s => s.CreatedAt)",
+            "+            .Skip(page * pageSize)",
+            "+            .Take(pageSize)",
+            "+            .Select(s => new ShipmentRow(s.Id, s.Reference, s.Status, s.CreatedAt))",
+            "+            .ToListAsync(ct);",
+            "+",
+            "+        var newest = rows.First().CreatedAt;",
+            "+        return new PagedResult<ShipmentRow>(rows, page, pageCount, total, newest);",
+            "+    }",
+            " }"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+          "diff": [
+            "@@ -19,6 +19,6 @@ public sealed class ShipmentsController : ControllerBase",
+            "     }",
+            "",
+            "     [HttpGet]",
+            "-    public async Task<IActionResult> List(CancellationToken ct)",
+            "-        => Ok(await _queries.ListAsync(_currentUser.Id, ct));",
+            "+    public async Task<IActionResult> List([FromQuery] int page = 1, [FromQuery] int pageSize = 20, CancellationToken ct = default)",
+            "+        => Ok(await _queries.ListAsync(_currentUser.Id, page, pageSize, ct));",
+            " }"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "skip-first-page",
+          "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "match": ".Skip(page * pageSize)",
+          "category": "bug",
+          "severity": "blocking",
+          "title": "Page 1 skips the first page of rows",
+          "why": "The description and the controller's default say pages start at 1. With `page = 1` and `pageSize = 20` this skips 20 rows, so the newest 20 shipments can never be seen, and the last page is always empty.",
+          "suggestion": "            .Skip((page - 1) * pageSize)"
+        },
+        {
+          "id": "first-on-empty",
+          "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "match": "var newest = rows.First().CreatedAt;",
+          "category": "bug",
+          "severity": "blocking",
+          "title": "`First()` throws when the page is empty",
+          "why": [
+            "A new customer has no shipments, and anyone can ask for a page past the end. In both cases `rows` is empty, `First()` throws `InvalidOperationException` and the API answers 500. An empty list is the most ordinary input a list endpoint has.",
+            "",
+            "It is also the newest row *on this page*, not the customer's newest shipment, which is what a \"last updated\" label wants."
+          ],
+          "suggestion": "        var newest = rows.FirstOrDefault()?.CreatedAt;"
+        },
+        {
+          "id": "page-count-rounds-down",
+          "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "match": "var pageCount = total / pageSize;",
+          "category": "bug",
+          "severity": "should-fix",
+          "title": "The last, partly filled page is not counted",
+          "why": "Integer division drops the remainder: 25 shipments at 10 per page gives 2, and the pager never offers page 3. Round up.",
+          "suggestion": "        var pageCount = (total + pageSize - 1) / pageSize;"
+        },
+        {
+          "id": "unbounded-page-size",
+          "file": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+          "match": "[FromQuery] int pageSize = 20",
+          "category": "bug",
+          "accept": [
+            "security",
+            "performance",
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+              "match": "=> Ok(await _queries.ListAsync(_currentUser.Id, page, pageSize, ct));"
+            },
+            {
+              "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+              "match": "public async Task<PagedResult<ShipmentRow>> ListAsync"
+            }
+          ],
+          "title": "`page` and `pageSize` come straight from the query string",
+          "why": [
+            "Nothing checks them. `pageSize=0` divides by zero. `page=0` or a negative value makes `Skip` throw. `pageSize=1000000` brings back the problem this pull request exists to fix, for anyone who types it.",
+            "",
+            "Clamp or reject: `page >= 1`, `1 <= pageSize <= 100`, and answer 400 otherwise."
+          ]
+        },
+        {
+          "id": "unstable-order",
+          "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "match": ".OrderByDescending(s => s.CreatedAt)",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "nit",
+          "title": "nit: add a tie-breaker to the ordering",
+          "why": "Shipments imported in a batch share a `CreatedAt`. Rows with equal sort keys can come back in a different order on each query, so one can show on two pages and another on none. `.ThenByDescending(s => s.Id)` makes the order total. Small here, worth knowing for every paged query.",
+          "suggestion": [
+            "            .OrderByDescending(s => s.CreatedAt)",
+            "            .ThenByDescending(s => s.Id)"
+          ]
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "match": "var total = await query.CountAsync(ct);",
+          "why": "A pager needs the total, and that is a second query: `COUNT(*)` with the same filter. It reuses `query`, so the two cannot drift apart."
+        },
+        {
+          "file": "src/Parcelo.Orders/Shipments/ShipmentQueries.cs",
+          "match": ".Select(s => new ShipmentRow(s.Id, s.Reference, s.Status, s.CreatedAt))",
+          "why": "Projecting after `Skip` and `Take` is fine: EF Core turns the whole chain into one SQL statement that reads four columns of one page."
+        }
+      ],
+      "explain": "Every bug here falls out of tracing three inputs: page 1, an empty result, and 25 rows at 10 per page. None needs the code to be run. The pipeline is green because the tests, whatever they are, do not use those inputs either."
+    }
+  ]
+}

@@ -1,0 +1,398 @@
+{
+  "title": "Terraform and the plan",
+  "summary": "In infrastructure code a rename can mean \"destroy the database\". Read the plan as well as the diff, and look for what is open to the world.",
+  "minutes": 13,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Review the plan, not only the diff",
+      "body": [
+        "Terraform describes infrastructure as code: buckets, networks, databases. A pull request changes `.tf` files; `terraform plan` shows what Terraform would **do** to the real infrastructure to match them.",
+        "",
+        "The two can look very different. A one-word rename in the diff is, in the plan:",
+        "",
+        "```text",
+        "  # aws_db_instance.orders will be destroyed",
+        "  # aws_db_instance.orders_primary will be created",
+        "",
+        "Plan: 1 to add, 0 to change, 1 to destroy.",
+        "```",
+        "",
+        "Terraform identifies a resource by its address (`aws_db_instance.orders`). Change the name and it sees an old resource to delete and a new one to create. For a database, that is the data gone.",
+        "",
+        "So an infrastructure review has an extra step: **read the plan output** (good pipelines post it on the pull request) and look at the last line first.",
+        "",
+        "| In the plan | Meaning |",
+        "|---|---|",
+        "| `+` create | new resource |",
+        "| `~` update in-place | changed without replacing |",
+        "| `-` destroy | deleted |",
+        "| `-/+` replace | destroyed and re-created: check whether it holds data |",
+        "| `# forces replacement` | the attribute that causes a replace |",
+        "",
+        "Any `destroy` or `replace` on something that stores data (a database, a bucket, a disk, a queue) needs a sentence in the description saying it is intended."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A pull request renames `resource \"aws_db_instance\" \"orders\"` to `\"orders_primary\"` and nothing else. How should it be done so the database survives?",
+      "lang": "hcl",
+      "code": [
+        "moved {",
+        "  from = aws_db_instance.orders",
+        "  to   = aws_db_instance.orders_primary",
+        "}"
+      ],
+      "options": [
+        "Add a `moved` block like this one: Terraform then updates the address in its state and plans no change to the database",
+        "Nothing extra is needed; Terraform detects renames",
+        "Delete the state file so Terraform starts fresh",
+        "Run `terraform apply` twice"
+      ],
+      "answer": 0,
+      "explain": "A `moved` block tells Terraform that the resource at the old address is the same one as at the new address. The plan then shows the move and `0 to destroy`. (`terraform state mv` does the same by hand, outside review, which is why `moved` is preferred.)"
+    },
+    {
+      "type": "learn",
+      "title": "Open to the world",
+      "body": [
+        "The other thing to hunt for in infrastructure code is anything reachable by everyone. A handful of strings do most of the damage:",
+        "",
+        "| In the diff | What it means |",
+        "|---|---|",
+        "| `cidr_blocks = [\"0.0.0.0/0\"]` on an **ingress** rule | this port accepts connections from the whole internet |",
+        "| `acl = \"public-read\"`, `block_public_acls = false` | anyone with the URL can read the bucket |",
+        "| `publicly_accessible = true` on a database | it has a public address |",
+        "| `\"Principal\": \"*\"` or `\"Action\": \"*\"` in a policy | everyone, or everything |",
+        "| `password = \"...\"` in a `.tf` or `.tfvars` file | a secret in the repository (and in the state file) |",
+        "",
+        "`0.0.0.0/0` is right for a public website on port 443. It is almost never right for a database port (5432, 1433, 3306), SSH (22) or RDP (3389).",
+        "",
+        "And the safety switches. On anything that stores data, look for these being turned off:",
+        "",
+        "- `deletion_protection = false`",
+        "- `skip_final_snapshot = true`",
+        "- `force_destroy = true` on a bucket",
+        "",
+        "Each one removes a net that exists for the day somebody runs the wrong command."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Fine as it is, or does it need a comment?",
+      "buckets": [
+        "Fine",
+        "Needs a comment"
+      ],
+      "items": [
+        [
+          "Ingress on port 443 from `0.0.0.0/0` to the public load balancer",
+          0
+        ],
+        [
+          "Ingress on port 5432 from `0.0.0.0/0` to the database",
+          1
+        ],
+        [
+          "Ingress on port 5432 from the application's security group",
+          0
+        ],
+        [
+          "`acl = \"public-read\"` on the bucket that stores customers' label PDFs",
+          1
+        ],
+        [
+          "`deletion_protection = true` on the production database",
+          0
+        ],
+        [
+          "The plan says `1 to destroy` and the description does not mention it",
+          1
+        ],
+        [
+          "`tags = { team = \"tracking\" }` added to every resource",
+          0
+        ]
+      ],
+      "explain": "Egress to `0.0.0.0/0` and ingress on 443 for a public endpoint are normal. A database port open to the internet is found by scanners within minutes."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: Terraform review",
+      "body": "The commands behind an infrastructure review. All of them read; none of them changes anything.",
+      "toolkit": [
+        {
+          "cmd": "terraform plan -out=tfplan",
+          "what": "Work out what would change and save it, so that exactly this plan is what gets applied later.",
+          "flags": [
+            [
+              "-out=tfplan",
+              "write the plan to a file"
+            ]
+          ]
+        },
+        {
+          "cmd": "terraform show -no-color tfplan | grep -E \"must be replaced|will be destroyed|Plan:\"",
+          "what": "The lines that matter most from a saved plan: every replacement, every destroy, and the summary.",
+          "flags": [
+            [
+              "-no-color",
+              "plain text, so that grep and pull-request comments work"
+            ]
+          ]
+        },
+        {
+          "cmd": "terraform show -json tfplan | jq -r '.resource_changes[] | select(.change.actions | index(\"delete\")) | .address'",
+          "what": "List the address of every resource the plan would delete or replace, from the machine-readable plan.",
+          "when": "the plan is hundreds of lines long"
+        },
+        {
+          "cmd": "terraform fmt -check -recursive && terraform validate",
+          "what": "Formatting and basic validity. These belong in the pipeline, so that reviewers never comment on indentation."
+        },
+        {
+          "cmd": "rg -n \"0\\.0\\.0\\.0/0|public-read|publicly_accessible|skip_final_snapshot|force_destroy|deletion_protection\" --glob \"*.tf\"",
+          "what": "Every place in the repository that opens something to the world or removes a safety net."
+        },
+        {
+          "cmd": "trivy config .",
+          "what": "A scanner that knows hundreds of infrastructure misconfigurations (open security groups, public buckets, unencrypted storage). `checkov -d .` is a common alternative.",
+          "when": "as a pipeline step; a human still reads the plan"
+        }
+      ]
+    },
+    {
+      "type": "review",
+      "id": "label-storage-terraform",
+      "title": "Review: storage for label PDFs",
+      "prompt": "The label PDFs are moving from a server's disk to object storage, and Sofia has tidied the database definition while she was there. The pipeline's plan summary is in the description. Read it before the diff.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 565,
+        "title": "Label bucket, and tidy the orders database",
+        "author": "Sofia Marchetti",
+        "branch": "infra/label-bucket",
+        "base": "main",
+        "ticket": "PRC-494 Store label PDFs in object storage",
+        "checks": [
+          {
+            "name": "terraform fmt",
+            "status": "pass"
+          },
+          {
+            "name": "terraform validate",
+            "status": "pass"
+          },
+          {
+            "name": "terraform plan",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "- New bucket for label PDFs. Public read so the warehouse printers can fetch them by URL.",
+          "- Renamed the database resource to `orders_primary`, since a replica is coming.",
+          "- Opened the database port so I can connect from home to debug.",
+          "",
+          "Plan summary from the pipeline:",
+          "",
+          "```text",
+          "Plan: 4 to add, 1 to change, 1 to destroy.",
+          "```"
+        ]
+      },
+      "files": [
+        {
+          "path": "infra/storage.tf",
+          "status": "added",
+          "lang": "hcl",
+          "diff": [
+            "@@ -0,0 +1,22 @@",
+            "+resource \"aws_s3_bucket\" \"labels\" {",
+            "+  bucket        = \"parcelo-prod-labels\"",
+            "+  force_destroy = true",
+            "+",
+            "+  tags = {",
+            "+    team = \"orders\"",
+            "+  }",
+            "+}",
+            "+",
+            "+resource \"aws_s3_bucket_public_access_block\" \"labels\" {",
+            "+  bucket = aws_s3_bucket.labels.id",
+            "+",
+            "+  block_public_acls       = false",
+            "+  block_public_policy     = false",
+            "+  ignore_public_acls      = false",
+            "+  restrict_public_buckets = false",
+            "+}",
+            "+",
+            "+resource \"aws_s3_bucket_acl\" \"labels\" {",
+            "+  bucket = aws_s3_bucket.labels.id",
+            "+  acl    = \"public-read\"",
+            "+}"
+          ]
+        },
+        {
+          "path": "infra/database.tf",
+          "lang": "hcl",
+          "diff": [
+            "@@ -1,15 +1,15 @@",
+            "-resource \"aws_db_instance\" \"orders\" {",
+            "+resource \"aws_db_instance\" \"orders_primary\" {",
+            "   identifier        = \"parcelo-prod-orders\"",
+            "   engine            = \"postgres\"",
+            "   engine_version    = \"17\"",
+            "   instance_class    = \"db.m6g.large\"",
+            "   allocated_storage = 200",
+            "",
+            "   username                    = \"orders_admin\"",
+            "   manage_master_user_password = true",
+            "",
+            "-  deletion_protection = true",
+            "-  skip_final_snapshot = false",
+            "+  deletion_protection = false",
+            "+  skip_final_snapshot = true",
+            "",
+            "   vpc_security_group_ids = [aws_security_group.orders_db.id]",
+            " }",
+            "@@ -24,5 +24,13 @@ resource \"aws_security_group\" \"orders_db\" {",
+            "     to_port         = 5432",
+            "     protocol        = \"tcp\"",
+            "     security_groups = [aws_security_group.orders_app.id]",
+            "   }",
+            "+",
+            "+  ingress {",
+            "+    description = \"debugging\"",
+            "+    from_port   = 5432",
+            "+    to_port     = 5432",
+            "+    protocol    = \"tcp\"",
+            "+    cidr_blocks = [\"0.0.0.0/0\"]",
+            "+  }",
+            " }"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "rename-destroys-db",
+          "file": "infra/database.tf",
+          "match": "resource \"aws_db_instance\" \"orders_primary\" {",
+          "side": "new",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "infra/database.tf",
+              "match": "resource \"aws_db_instance\" \"orders\" {",
+              "side": "old"
+            }
+          ],
+          "title": "The rename destroys the production database and creates an empty one",
+          "why": [
+            "Terraform tracks resources by address. `aws_db_instance.orders` disappears from the code and `aws_db_instance.orders_primary` appears, so the plan is \"destroy one, create one\": that is the `1 to destroy` in the summary. Every order is in that database.",
+            "",
+            "Add a `moved` block so Terraform knows it is the same resource; the plan should then show `0 to destroy`."
+          ],
+          "suggestion": [
+            "moved {",
+            "  from = aws_db_instance.orders",
+            "  to   = aws_db_instance.orders_primary",
+            "}",
+            "",
+            "resource \"aws_db_instance\" \"orders_primary\" {"
+          ]
+        },
+        {
+          "id": "protection-off",
+          "file": "infra/database.tf",
+          "match": "  deletion_protection = false",
+          "lines": 2,
+          "category": "bug",
+          "accept": [
+            "design",
+            "security"
+          ],
+          "severity": "blocking",
+          "title": "Deletion protection and the final snapshot are switched off",
+          "why": "These two settings are the reason the rename above would succeed instead of stopping with an error, and the reason there would be no snapshot to restore from afterwards. Nothing in the description explains the change. On a production database both nets stay on.",
+          "suggestion": [
+            "  deletion_protection = true",
+            "  skip_final_snapshot = false"
+          ]
+        },
+        {
+          "id": "db-open-to-internet",
+          "file": "infra/database.tf",
+          "match": "    cidr_blocks = [\"0.0.0.0/0\"]",
+          "category": "security",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "infra/database.tf",
+              "match": "    description = \"debugging\""
+            },
+            {
+              "file": "infra/database.tf",
+              "match": "  ingress {",
+              "line": 30
+            }
+          ],
+          "title": "The database port is open to the whole internet",
+          "why": [
+            "`0.0.0.0/0` on port 5432 lets anyone, anywhere, attempt to log in to the production database. Automated scanners find an open PostgreSQL port within minutes and start guessing passwords.",
+            "",
+            "For debugging from home, use the VPN or a bastion/session manager, which are already allowed through the application's security group. A \"temporary\" rule in Terraform is permanent until someone remembers to remove it."
+          ]
+        },
+        {
+          "id": "public-bucket",
+          "file": "infra/storage.tf",
+          "match": "  acl    = \"public-read\"",
+          "category": "security",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "infra/storage.tf",
+              "match": "  block_public_acls       = false",
+              "lines": 4
+            }
+          ],
+          "title": "Every label PDF is readable by anyone with the URL",
+          "why": [
+            "A shipping label has the recipient's name, address and often a phone number. `public-read` plus all four public-access blocks turned off makes every label in the bucket world-readable, and bucket names and object keys are guessable.",
+            "",
+            "Keep the bucket private (all four settings `true`, no ACL). The printers can fetch each label through a short-lived pre-signed URL, or through the API, which already knows who is asking."
+          ]
+        },
+        {
+          "id": "force-destroy",
+          "file": "infra/storage.tf",
+          "match": "  force_destroy = true",
+          "category": "design",
+          "accept": [
+            "bug",
+            "security"
+          ],
+          "severity": "should-fix",
+          "title": "`force_destroy` lets Terraform delete the bucket with everything in it",
+          "why": "Without this flag, Terraform refuses to delete a bucket that still has objects in it. That refusal is useful in production: a mistaken rename or `destroy` stops with an error instead of deleting every label. Leave it at its default (`false`)."
+        }
+      ],
+      "fine": [
+        {
+          "file": "infra/database.tf",
+          "match": "  manage_master_user_password = true",
+          "why": "Unchanged, and the right way to do it: the provider generates the master password and keeps it in the secret manager, so no password appears in the code or in a variables file."
+        },
+        {
+          "file": "infra/storage.tf",
+          "match": "    team = \"orders\"",
+          "why": "Tags that say who owns a resource are worth having on everything: they answer \"whose is this?\" on the day of an incident or a cost review."
+        }
+      ],
+      "explain": "\"1 to destroy\" was in the description, and the diff shows only a tidy rename. That gap is why infrastructure review starts from the plan. Three of the four blockers were also announced in the author's own words: \"public read\", \"renamed\", \"opened the database port\". Sofia was honest about what she did; what was missing was someone asking what each one means."
+    }
+  ]
+}

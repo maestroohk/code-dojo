@@ -1,0 +1,360 @@
+{
+  "title": "Flaky tests",
+  "summary": "A test that sometimes fails teaches the team to ignore red. The five causes you can see in a diff (time, sleeping, order, randomness, the network) and a pytest file with all of them.",
+  "minutes": 13,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Why a flaky test is worse than no test",
+      "body": [
+        "A **flaky** test passes and fails on the same code. The first time, someone re-runs the pipeline. The tenth time, the whole team re-runs without looking, and the day the failure is real nobody reads it.",
+        "",
+        "Flakiness almost always comes from something the test does not control. All five can be seen in a diff:",
+        "",
+        "| The test depends on | In the diff | Control it by |",
+        "|---|---|---|",
+        "| **The clock** | `DateTime.Now`, `datetime.now()`, \"today\", \"in 3 days\" | passing the time in: `TimeProvider`/`FakeTimeProvider` in .NET, a `now` parameter or `freezegun` in Python |",
+        "| **Timing** | `Thread.Sleep(500)`, `time.sleep(1)`, \"wait for the background job\" | awaiting the thing itself, or polling for a condition with a timeout |",
+        "| **Other tests** | module-level or `static` state, a shared database row, a file with a fixed name | fresh state per test: fixtures, `tmp_path`, a new instance |",
+        "| **Randomness** | `random`, `Guid.NewGuid()` in an assertion, unordered sets and dictionaries | a fixed seed, or assert on what must hold for any value |",
+        "| **The outside world** | a real HTTP call, a real queue, the developer's time zone | a fake or a stub; real calls belong in a separate, clearly marked suite |",
+        "",
+        "A sleep deserves a special mention: it makes the test slow **and** flaky. Too short and it fails on a busy build agent; so someone raises it, and now every run pays for it."
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "Will the test give the same result on every run, on every machine?",
+      "buckets": [
+        "Deterministic",
+        "Can flake"
+      ],
+      "items": [
+        [
+          "`assert estimate(date(2026, 11, 6), days=1) == date(2026, 11, 9)`",
+          0
+        ],
+        [
+          "`assert estimate(date.today(), days=1).weekday() < 5`",
+          0
+        ],
+        [
+          "`assert window.start > datetime.now()`",
+          1
+        ],
+        [
+          "`time.sleep(0.5)` and then check that the background thread has finished",
+          1
+        ],
+        [
+          "`assert list(tags) == [\"fragile\", \"heavy\"]` where `tags` is a `set`",
+          1
+        ],
+        [
+          "`assert sorted(tags) == [\"fragile\", \"heavy\"]`",
+          0
+        ],
+        [
+          "`requests.get(\"https://carrier.example.com/health\")` inside a unit test",
+          1
+        ]
+      ],
+      "explain": "The second one uses today's date and is still deterministic in its result: whatever today is, the next working day is a weekday. It asserts a property that holds for every input. The third compares against a moving clock and fails when the code and the test straddle a tick, or a midnight."
+    },
+    {
+      "type": "mcq",
+      "prompt": "A test passes when run alone and fails when the whole file runs. What is the most likely cause?",
+      "options": [
+        "It shares state with another test: something an earlier test left behind",
+        "The test runner is broken",
+        "The machine is too slow",
+        "The assertion is wrong"
+      ],
+      "answer": 0,
+      "explain": "Passing alone and failing in company is the signature of shared state: a module-level list, a static field, a row in a shared database, a file with a fixed name. The reverse (fails alone, passes in the suite) is the same bug: it needs something an earlier test set up."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: catch a flaky test",
+      "body": "When a test looks order-dependent or time-dependent, prove it before you comment. Each of these takes a minute.",
+      "toolkit": [
+        {
+          "cmd": "pytest tests/test_pickup_window.py -p no:randomly --count 50 -x",
+          "what": "Run the file 50 times and stop at the first failure (needs the `pytest-repeat` plugin).",
+          "flags": [
+            [
+              "--count 50",
+              "repeat each test 50 times"
+            ],
+            [
+              "-x",
+              "stop at the first failure"
+            ],
+            [
+              "-p no:randomly",
+              "switch the random-order plugin off for this run"
+            ]
+          ]
+        },
+        {
+          "cmd": "pytest -p randomly -p no:cacheprovider",
+          "what": "Run the tests in a random order (the `pytest-randomly` plugin). Order-dependent tests fail quickly, and the seed is printed so you can repeat the order."
+        },
+        {
+          "cmd": "pytest tests/test_pickup_window.py::test_slots_are_listed",
+          "what": "Run one test alone. If it fails alone and passes in the file, it depends on another test's leftovers."
+        },
+        {
+          "cmd": "for i in $(seq 1 30); do dotnet test --filter \"FullyQualifiedName~PickupWindow\" --no-build || break; done",
+          "what": "The same idea for .NET: repeat a group of tests until one run fails.",
+          "flags": [
+            [
+              "--filter",
+              "choose tests by name; `~` means contains"
+            ],
+            [
+              "--no-build",
+              "do not rebuild between runs"
+            ]
+          ]
+        },
+        {
+          "cmd": "TZ=Pacific/Auckland pytest tests/test_pickup_window.py",
+          "what": "Run the tests as if the machine were in another time zone. Date bugs that hide in your own zone show up twelve hours away."
+        }
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A test starts a background worker, then does `Thread.Sleep(200)` before asserting that the job is done. It fails about once in thirty runs on the build server. What is the right fix?",
+      "options": [
+        "Wait for the job itself: await its task, or poll for the condition with a generous timeout",
+        "Increase the sleep to 2 seconds",
+        "Mark the test as skipped",
+        "Add a retry so the test runs up to three times"
+      ],
+      "answer": 0,
+      "explain": "A longer sleep makes every run slower and only makes the failure rarer. Waiting for the condition is as fast as the code allows and cannot be too short. Retries hide the symptom and, sooner or later, a real bug."
+    },
+    {
+      "type": "review",
+      "id": "pickup-window-tests",
+      "title": "Review: tests for pickup windows",
+      "prompt": "Hana has added tests for the pickup-window module of the driver tools (Python, pytest). They pass on her machine and passed in the pipeline. Review them for what could make them fail on another day, another machine, or in another order.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 551,
+        "title": "Tests for pickup windows",
+        "author": "Hana Kobayashi",
+        "branch": "test/pickup-windows",
+        "base": "main",
+        "ticket": "PRC-486 Test coverage for the driver tools",
+        "checks": [
+          {
+            "name": "lint",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Adds tests for `pickup.windows`: booking a slot, listing slots, the reminder that is sent in the background, and choosing a depot.",
+          "",
+          "All green locally, and green in the pipeline (ran it twice to be sure)."
+        ]
+      },
+      "files": [
+        {
+          "path": "tools/tests/test_pickup_window.py",
+          "status": "added",
+          "lang": "python",
+          "diff": [
+            "@@ -0,0 +1,49 @@",
+            "+import random",
+            "+import time",
+            "+from datetime import datetime, timedelta",
+            "+",
+            "+import requests",
+            "+",
+            "+from pickup.windows import Schedule, choose_depot, send_reminder_in_background",
+            "+",
+            "+schedule = Schedule()",
+            "+",
+            "+",
+            "+def test_book_a_slot():",
+            "+    start = datetime.now() + timedelta(hours=2)",
+            "+    slot = schedule.book(\"PRC-1001\", start)",
+            "+",
+            "+    assert slot.start == start",
+            "+    assert slot.is_today()",
+            "+",
+            "+",
+            "+def test_slots_are_listed():",
+            "+    assert len(schedule.slots()) == 1",
+            "+",
+            "+",
+            "+def test_cannot_book_in_the_past():",
+            "+    fresh = Schedule()",
+            "+    yesterday = datetime(2026, 11, 2, 9, 0)",
+            "+",
+            "+    assert fresh.book(\"PRC-1002\", yesterday, now=datetime(2026, 11, 3, 9, 0)) is None",
+            "+",
+            "+",
+            "+def test_reminder_is_sent():",
+            "+    outbox = []",
+            "+    send_reminder_in_background(\"PRC-1001\", outbox)",
+            "+    time.sleep(0.2)",
+            "+",
+            "+    assert outbox == [\"Reminder for PRC-1001\"]",
+            "+",
+            "+",
+            "+def test_choose_depot():",
+            "+    depots = [\"north\", \"south\", \"east\"]",
+            "+    chosen = choose_depot(depots, rng=random)",
+            "+",
+            "+    assert chosen == \"south\"",
+            "+",
+            "+",
+            "+def test_carrier_is_up():",
+            "+    response = requests.get(\"https://carrier.example.com/health\", timeout=5)",
+            "+",
+            "+    assert response.status_code == 200"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "clock",
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "start = datetime.now() + timedelta(hours=2)",
+          "category": "tests",
+          "accept": [
+            "bug"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tools/tests/test_pickup_window.py",
+              "match": "assert slot.is_today()"
+            }
+          ],
+          "title": "Fails every evening after 22:00",
+          "why": [
+            "\"Two hours from now\" is today only until 22:00. A pipeline run late in the evening (or at any time, in a build agent whose clock is in another zone) books a slot for tomorrow and `is_today()` is false.",
+            "",
+            "`test_cannot_book_in_the_past` below shows the fix: use fixed dates and pass `now` in."
+          ],
+          "suggestion": [
+            "    now = datetime(2026, 11, 3, 9, 0)",
+            "    start = now + timedelta(hours=2)"
+          ]
+        },
+        {
+          "id": "shared-schedule",
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "assert len(schedule.slots()) == 1",
+          "category": "tests",
+          "accept": [
+            "bug",
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tools/tests/test_pickup_window.py",
+              "match": "schedule = Schedule()",
+              "line": 9
+            },
+            {
+              "file": "tools/tests/test_pickup_window.py",
+              "match": "def test_slots_are_listed():"
+            }
+          ],
+          "title": "This test only passes if `test_book_a_slot` ran first",
+          "why": [
+            "`schedule` is one module-level object shared by every test in the file. `test_slots_are_listed` expects exactly one slot, the one an earlier test happened to book. Run it alone and it finds zero; add another booking test above it and it finds two; run the file in random order or in parallel and it fails now and then.",
+            "",
+            "Give each test its own `Schedule()` (a pytest fixture does this in one line) and book the slot the test wants to count."
+          ]
+        },
+        {
+          "id": "sleep",
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "time.sleep(0.2)",
+          "category": "tests",
+          "accept": [
+            "performance",
+            "bug"
+          ],
+          "severity": "should-fix",
+          "title": "Sleeping and hoping the background thread is done",
+          "why": [
+            "On a loaded build agent the thread may take longer than 200 ms, and then the outbox is still empty. Raising the number makes the test slower and the failure rarer, not gone.",
+            "",
+            "Wait for the work itself: have `send_reminder_in_background` return the thread (or a future) and `join()` it with a timeout, or poll the outbox until it is non-empty."
+          ]
+        },
+        {
+          "id": "random",
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "assert chosen == \"south\"",
+          "category": "tests",
+          "accept": [
+            "bug"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tools/tests/test_pickup_window.py",
+              "match": "chosen = choose_depot(depots, rng=random)"
+            }
+          ],
+          "title": "Asserts one outcome of a random choice",
+          "why": "With the unseeded global `random`, \"south\" comes up one time in three. This passed twice by luck. Either pass a seeded generator (`random.Random(7)`) and assert the value that seed gives, or assert what must be true for any choice: `chosen in depots`.",
+          "suggestion": [
+            "    chosen = choose_depot(depots, rng=random.Random(7))",
+            "",
+            "    assert chosen in depots"
+          ]
+        },
+        {
+          "id": "network",
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "response = requests.get(\"https://carrier.example.com/health\", timeout=5)",
+          "category": "tests",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tools/tests/test_pickup_window.py",
+              "match": "def test_carrier_is_up():"
+            },
+            {
+              "file": "tools/tests/test_pickup_window.py",
+              "match": "assert response.status_code == 200"
+            }
+          ],
+          "title": "A unit test that calls a real server",
+          "why": "This fails whenever the carrier is down, the build agent has no internet access or DNS is slow, and none of those is a bug in our code. It also tests nothing of ours: no function from `pickup.windows` is involved. Whether the carrier is up is a job for monitoring. Remove it from the unit tests."
+        }
+      ],
+      "fine": [
+        {
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "assert fresh.book(\"PRC-1002\", yesterday, now=datetime(2026, 11, 3, 9, 0)) is None",
+          "why": "This is the model for the others: its own `Schedule`, fixed dates, and the current time passed in as a parameter. It gives the same answer on every machine for ever."
+        },
+        {
+          "file": "tools/tests/test_pickup_window.py",
+          "match": "outbox = []",
+          "why": "A plain list as a fake outbox is a good, simple test double: no mocking library, and the assertion reads naturally. The problem in this test is the waiting, not the fake."
+        }
+      ],
+      "explain": "\"Ran it twice to be sure\" is the tell. A test that needs to be run twice is already suspected by its author. Nothing here blocks the merge on its own, since no production code changes, but every one of these will cost the team a re-run some evening, so they are worth fixing before they land."
+    }
+  ]
+}

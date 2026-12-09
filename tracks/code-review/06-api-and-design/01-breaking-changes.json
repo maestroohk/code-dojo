@@ -1,0 +1,314 @@
+{
+  "title": "Breaking changes",
+  "summary": "Who calls this, and can they all change on the same day? What breaks an HTTP API, a stored value and a library, and how to change them without breaking anyone.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "The callers you cannot see",
+      "body": [
+        "Inside one repository, the compiler checks a rename for you. The dangerous changes are to things used by code that is **not in the diff and not in the build**:",
+        "",
+        "- an **HTTP API** called by a mobile app that users update when they feel like it, or by another team's service;",
+        "- a **message or event** that another system consumes;",
+        "- a **value stored** in a database, a file or a cache, read later by a different version of the code;",
+        "- a **public method** of a shared library or NuGet package.",
+        "",
+        "The pull request compiles, the tests pass, and something far away breaks next week. So the review question is: **who else depends on this, and can they all change at the same moment?** If not, the change has to be compatible with the old callers.",
+        "",
+        "| Breaks old callers | Compatible |",
+        "|---|---|",
+        "| Renaming or removing a field in a response | Adding a new optional field to a response |",
+        "| Making an optional request field required | Adding an optional request field with a default |",
+        "| Changing a field's type or meaning (`\"12.50\"` to `12.5`, km to miles) | Adding a new endpoint or a new version (`/v2/`) |",
+        "| Changing a route, a status code or an error format | Accepting more than before |",
+        "| Renumbering or reordering a stored enum | Appending a new enum member with a new number |"
+      ]
+    },
+    {
+      "type": "sort",
+      "prompt": "An older version of the mobile app is still in use. Does the change break it?",
+      "buckets": [
+        "Breaks old clients",
+        "Compatible"
+      ],
+      "items": [
+        [
+          "The response field `status` is renamed to `state`",
+          0
+        ],
+        [
+          "A new field `estimatedDelivery` is added to the response",
+          1
+        ],
+        [
+          "`POST /shipments` now rejects requests without `serviceLevel`",
+          0
+        ],
+        [
+          "`GET /shipments/{id}` returns 404 where it used to return 200 with `null`",
+          0
+        ],
+        [
+          "A new endpoint `GET /shipments/{id}/events` is added",
+          1
+        ],
+        [
+          "`weight` changes from grams (integer) to kilograms (decimal)",
+          0
+        ],
+        [
+          "`POST /shipments` accepts a new optional `notes` field",
+          1
+        ]
+      ],
+      "explain": "Adding is safe as long as clients ignore fields they do not know (most JSON clients do). Renaming, removing, requiring and changing meaning are not. The unit change is the worst kind: nothing fails, and every old client shows a parcel a thousand times too heavy."
+    },
+    {
+      "type": "predict",
+      "prompt": "The database stores `Status` as an integer. Before this change it held `2` for delivered parcels. After the change below, what does the application print for those rows?",
+      "lang": "csharp",
+      "verify": false,
+      "code": [
+        "public enum ParcelStatus",
+        "{",
+        "    Created,       // 0",
+        "    InTransit,     // 1",
+        "    OutForDelivery,// new, inserted here",
+        "    Delivered,",
+        "    Returned,",
+        "}",
+        "",
+        "Console.WriteLine((ParcelStatus)2);"
+      ],
+      "answer": "OutForDelivery",
+      "explain": "Enum members without explicit values are numbered by position. Inserting one in the middle shifts everything after it, so every stored `2` silently changes meaning from Delivered to OutForDelivery. Give stored enums explicit numbers and only ever append."
+    },
+    {
+      "type": "learn",
+      "title": "Changing it anyway",
+      "body": [
+        "Sometimes the old shape is wrong and has to go. Do it in steps that never strand a caller, the same expand-and-contract idea as a database migration:",
+        "",
+        "1. **Add** the new field, endpoint or overload next to the old one.",
+        "2. **Mark** the old one as deprecated: `[Obsolete(\"Use State. Removed after 2027-03.\")]` in C#, `deprecated: true` in OpenAPI, a note in the changelog.",
+        "3. **Move** the callers. Measure who still uses the old one (a log line or a counter).",
+        "4. **Remove** it when the number is zero, in its own pull request.",
+        "",
+        "For a public HTTP API a new version (`/v2/shipments`) is the same thing at a larger scale.",
+        "",
+        "As a reviewer you rarely know every caller. You do not need to. Your comment is a question the author must be able to answer: **\"Who consumes this, and what happens to them when this merges?\"** \"Only our web app, deployed with the API\" is a fine answer. \"I do not know\" is not."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A pull request renames the JSON field `postcode` to `postalCode` in a response used by the web app (same repository, deployed together) and by a partner's integration. What should the review ask for?",
+      "options": [
+        "Keep `postcode`, add `postalCode` beside it, tell the partner, and remove the old field once they have moved",
+        "Nothing: the tests pass",
+        "Rename it back; field names must never change",
+        "Merge on a Friday so the partner has the weekend to adapt"
+      ],
+      "answer": 0,
+      "explain": "The web app could change in the same deployment. The partner cannot, and you do not control their release schedule. Serving both fields for a while costs a few bytes and breaks nobody."
+    },
+    {
+      "type": "review",
+      "id": "shipment-response-cleanup",
+      "title": "Review: tidy the shipment response",
+      "prompt": "Noor has cleaned up the shipment API \"to make it more consistent\". The endpoint is called by Parcelo's own web app, by the mobile app (about a third of users are on a version more than two months old) and by partner integrations. The `Status` column is stored as an integer.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 530,
+        "title": "Clean up the shipment response",
+        "author": "Noor Haddad",
+        "branch": "chore/shipment-response-cleanup",
+        "base": "main",
+        "ticket": "PRC-474 Shipment API consistency",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          },
+          {
+            "name": "api-contract (web app)",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Consistency pass over the shipment API:",
+          "",
+          "- `status` is now `state` everywhere, to match orders.",
+          "- Adds the `OutForDelivery` status that the carriers already send us.",
+          "- Adds `estimatedDelivery` to the response.",
+          "- `GET /shipments/{id}` returns the entity directly; the hand-written mapping kept getting out of date.",
+          "- `serviceLevel` is now required when creating a shipment.",
+          "",
+          "The web app is updated in this pull request."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Orders/Api/ShipmentResponse.cs",
+          "diff": [
+            "@@ -3,5 +3,6 @@ namespace Parcelo.Orders.Api;",
+            " public sealed record ShipmentResponse(",
+            "     Guid Id,",
+            "     string Reference,",
+            "-    [property: JsonPropertyName(\"status\")] string Status,",
+            "+    [property: JsonPropertyName(\"state\")] string State,",
+            "+    DateOnly? EstimatedDelivery,",
+            "     int WeightGrams);"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Domain/ShipmentStatus.cs",
+          "diff": [
+            "@@ -3,7 +3,8 @@ namespace Parcelo.Orders.Domain;",
+            " public enum ShipmentStatus",
+            " {",
+            "     Created,",
+            "     InTransit,",
+            "+    OutForDelivery,",
+            "     Delivered,",
+            "     Returned,",
+            " }"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+          "diff": [
+            "@@ -24,14 +24,15 @@ public sealed class ShipmentsController : ControllerBase",
+            "     [HttpGet(\"{id:guid}\")]",
+            "     public async Task<IActionResult> Get(Guid id, CancellationToken ct)",
+            "     {",
+            "         var shipment = await _db.Shipments",
+            "+            .Include(s => s.Customer)",
+            "             .SingleOrDefaultAsync(s => s.Id == id && s.CustomerId == _currentUser.Id, ct);",
+            "         if (shipment is null)",
+            "             return NotFound();",
+            "",
+            "-        return Ok(new ShipmentResponse(shipment.Id, shipment.Reference, shipment.Status.ToString(), shipment.WeightGrams));",
+            "+        return Ok(shipment);",
+            "     }",
+            "",
+            "     [HttpPost]",
+            "     public async Task<IActionResult> Create(CreateShipmentRequest request, CancellationToken ct)",
+            "     {",
+            "@@ -52,5 +53,5 @@ public sealed class ShipmentsController : ControllerBase",
+            "",
+            " public sealed record CreateShipmentRequest(",
+            "     string Reference,",
+            "     int WeightGrams,",
+            "-    string? ServiceLevel);",
+            "+    [property: Required] string ServiceLevel);"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "rename-status",
+          "file": "src/Parcelo.Orders/Api/ShipmentResponse.cs",
+          "match": "[property: JsonPropertyName(\"state\")] string State,",
+          "side": "new",
+          "category": "design",
+          "accept": [
+            "bug"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Api/ShipmentResponse.cs",
+              "match": "[property: JsonPropertyName(\"status\")] string Status,",
+              "side": "old"
+            }
+          ],
+          "title": "Renaming `status` breaks every client that is not in this pull request",
+          "why": [
+            "The web app is updated here and its contract check passes. The mobile app and the partner integrations still read `status`; after this merges they get `undefined`, and a third of mobile users will not update for months.",
+            "",
+            "Keep `status` and add `state` beside it. Mark `status` as deprecated, tell the partners, and remove it when the traffic shows nobody reads it."
+          ]
+        },
+        {
+          "id": "enum-renumbered",
+          "file": "src/Parcelo.Orders/Domain/ShipmentStatus.cs",
+          "match": "    OutForDelivery,",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "blocking",
+          "title": "Inserting an enum member renumbers the stored values",
+          "why": [
+            "`Status` is stored as an integer. `Delivered` was 2 and `Returned` was 3; with `OutForDelivery` inserted, 2 now means out for delivery and 3 means delivered. Every delivered shipment in the database is suddenly \"out for delivery\" and every returned one is \"delivered\", with no error anywhere.",
+            "",
+            "Append the new member at the end, and give the members explicit numbers so this cannot happen again."
+          ],
+          "suggestion": [
+            "    Delivered,",
+            "    Returned,",
+            "    OutForDelivery,"
+          ]
+        },
+        {
+          "id": "returns-entity",
+          "file": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+          "match": "return Ok(shipment);",
+          "category": "design",
+          "accept": [
+            "security",
+            "bug"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+              "match": ".Include(s => s.Customer)"
+            }
+          ],
+          "title": "Returning the EF entity makes the database schema the public API",
+          "why": [
+            "The response is now whatever columns the `Shipment` entity has, including the customer loaded by the new `Include`: internal ids, the customer's email and anything added to those tables later is published without anyone deciding to. It also drops the `ShipmentResponse` shape this very pull request edits (so `state` and `estimatedDelivery` are not what callers get), and `Status` goes out as a number instead of a name.",
+            "",
+            "A mapping that \"keeps getting out of date\" is the feature: the response changes only when someone changes it on purpose. Keep the DTO."
+          ],
+          "suggestion": [
+            "        return Ok(new ShipmentResponse(shipment.Id, shipment.Reference, shipment.Status.ToString(),",
+            "            shipment.EstimatedDelivery, shipment.WeightGrams));"
+          ]
+        },
+        {
+          "id": "required-service-level",
+          "file": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+          "match": "[property: Required] string ServiceLevel);",
+          "category": "design",
+          "accept": [
+            "bug"
+          ],
+          "severity": "should-fix",
+          "title": "A field that was optional is now required",
+          "why": "Every existing client that omits `serviceLevel` starts getting 400 on create. If the goal is that every shipment has a service level, keep the field optional and default it on the server (`request.ServiceLevel ?? \"standard\"`), which gives the same data without breaking a caller.",
+          "suggestion": "    string? ServiceLevel);"
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Api/ShipmentResponse.cs",
+          "match": "DateOnly? EstimatedDelivery,",
+          "why": "Adding a new, nullable field to a response is the compatible kind of change: old clients ignore what they do not know. This is how the API should grow."
+        },
+        {
+          "file": "src/Parcelo.Orders/Api/ShipmentsController.cs",
+          "match": ".SingleOrDefaultAsync(s => s.Id == id && s.CustomerId == _currentUser.Id, ct);",
+          "why": "Unchanged, and worth noticing as you pass: the ownership check is part of the query, so someone else's shipment is a 404."
+        }
+      ],
+      "explain": "The contract check that passed only covers the web app, the one client that changed in the same pull request. \"Who else calls this?\" was the whole review. Three of the four changes can still be made, compatibly: add beside, append at the end, default on the server."
+    }
+  ]
+}
