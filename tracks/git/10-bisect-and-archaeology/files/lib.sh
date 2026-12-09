@@ -129,6 +129,17 @@ grow() {
   done
 }
 
+# cloned_parcel N: the parcel history (6 + N commits) lives on origin "parcel", and ~/parcel is the learner's
+# clone of it, so its reflog starts with "clone: from ..." like a real working copy. Leaves you in ~/parcel.
+cloned_parcel() {
+  parcel_repo /opt/dojo/seed
+  grow "$1"
+  publish parcel
+  rm -rf ~/parcel
+  git clone -q /srv/git/parcel.git ~/parcel
+  cd ~/parcel
+}
+
 # Git's editor for scenarios that practise `git rebase -i` and `git commit` without -m. In the dojo's terminal it
 # opens the file (the todo list, the commit message) in the editor on the page and waits, as a real editor would:
 # Git carries on when the file is saved, or when Enter is pressed in the terminal. Anywhere else (the checks,
