@@ -219,6 +219,8 @@ Flashcards.Map(app, content, json);
 Katas.Map(app, new Katas(root), checker, langs, json);
 ErrorKb.Map(app, new ErrorKb(Path.Combine(root, "content", "errors")), json);
 Tutor.Map(app, stateDir, json);
+// "Review my solution": a reviewer's critique of passing code (static analysis offline, optional AI), and the reference diff (CodeReview.cs).
+CodeReview.Map(app, content, runner, checker, langs, stateDir, json);
 app.Lifetime.ApplicationStopping.Register(apps.Dispose);
 
 app.Lifetime.ApplicationStarted.Register(() =>

@@ -46,6 +46,11 @@ public static class Tutor
         }
     }
 
+    /// <summary>Is a key saved? (For features that offer the AI only when there is one, such as CodeReview.)</summary>
+    public static bool HasKey(string stateDir) => ReadKey(stateDir) is not null;
+    /// <summary>The saved key, for server-side callers only. Never send it to the browser or put it in a message.</summary>
+    internal static string? KeyOf(string stateDir) => ReadKey(stateDir);
+
     /// <summary>The system prompt: a tutor, not an answer machine.</summary>
     public static string SystemPrompt(bool graded) =>
         "You are the tutor inside code-dojo, a local app where people learn to program by writing real code that is graded by hidden tests. " +
@@ -90,10 +95,11 @@ public static class Tutor
     /// The Messages API request (beta endpoint, for server-side fallback). No sampling parameters and no
     /// <c>thinking</c>: Opus 5.5 always thinks adaptively, and effort "low" keeps it short.
     /// </summary>
-    public static MessageCreateParams Params(AskRequest req, bool fallbacks)
+    public static MessageCreateParams Params(AskRequest req, bool fallbacks) => Params(SystemPrompt(req.Graded), UserMessage(req), fallbacks);
+
+    /// <summary>The same request for any system prompt and user message (the AI code review uses it, CodeReview.Ai.cs).</summary>
+    public static MessageCreateParams Params(string system, string user, bool fallbacks)
     {
-        var system = SystemPrompt(req.Graded);
-        var user = UserMessage(req);
         if (!fallbacks)
             return new MessageCreateParams
             {
@@ -150,18 +156,22 @@ public static class Tutor
 
     /// <summary>Calls the Messages API. Errors come back as a sentence for the learner; the key never appears in them.</summary>
     /// <param name="http">Tests pass an HttpClient over a fake handler; the app uses the shared one.</param>
-    public static async Task<(string? Text, string? Error)> Ask(string key, AskRequest req, HttpClient? http = null)
+    public static Task<(string? Text, string? Error)> Ask(string key, AskRequest req, HttpClient? http = null) =>
+        Ask(key, SystemPrompt(req.Graded), UserMessage(req), http);
+
+    /// <summary>The same call for any system prompt and user message: same model, same settings, same error handling.</summary>
+    public static async Task<(string? Text, string? Error)> Ask(string key, string system, string user, HttpClient? http = null)
     {
         var client = Client(key, http ?? Http);
         try
         {
             BetaMessage message;
-            try { message = await client.Beta.Messages.Create(Params(req, fallbacks: true)); }
+            try { message = await client.Beta.Messages.Create(Params(system, user, fallbacks: true)); }
             catch (AnthropicBadRequestException)
             {
                 // An account without the fallback beta gets a 400 (not billed): ask once more without it.
                 // Any other 400 comes back again from this call and is reported below.
-                message = await client.Beta.Messages.Create(Params(req, fallbacks: false));
+                message = await client.Beta.Messages.Create(Params(system, user, fallbacks: false));
             }
             return Read(message);
         }

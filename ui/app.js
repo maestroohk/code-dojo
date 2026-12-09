@@ -1225,7 +1225,7 @@ async function playground() {
     try {
       const r = await api('run', { track: 'csharp', language: lang.id, code: editor.value, stdin: stdin.value });
       if (lang.id === 'csharp') editor.mark(r.diagnostics);
-      renderRunOutput(panel, r);
+      renderRunOutput(panel, r, { review: { free: true, language: lang.id, code: editor.value } });   // review.js: "Review this code"
     } catch {
       panel.hidden = false;
       panel.replaceChildren(h('div.diag.error', 'Could not reach the dojo server. Is it still running?'));

@@ -15,6 +15,7 @@ import { aiViz, aiResult } from './aiviz.js';
 const runLang = () => document.documentElement.dataset.codeLang || undefined;
 import { sqlGrid } from './sqlgrid.js';
 import { attachExplain } from './explain.js';
+import { attachReview } from './review.js';   // "Review my solution" under a passing check
 import { overTime, clock } from './pacing.js';
 // "terminal" (a real shell in a container) and "lab" (a visual or live lab challenge): labsteps.js.
 import { EXTRA_STEPS, EXTRA_LABELS } from './labsteps.js';
@@ -609,10 +610,14 @@ function sort(step, ctx) {
 
 // ---------------------------------------------------------------- code
 
-/** Draws a run or check result; with an error in it, adds "Explain this error" (explain.js). opts: { stdin, code, task, graded, lang } */
+/**
+ * Draws a run or check result; with an error in it, adds "Explain this error" (explain.js); with opts.review and a
+ * pass, adds "Review my solution" (review.js). opts: { stdin, code, task, graded, lang, review }
+ */
 export function renderRunOutput(panel, r, opts = {}) {
   drawRunOutput(panel, r, opts);
   attachExplain(panel, r, opts);
+  attachReview(panel, r, opts);
 }
 
 function drawRunOutput(panel, r, { stdin } = {}) {
@@ -791,7 +796,7 @@ function code(step, ctx) {
       try {
         const r = await api('check', { track: ctx.track, module: ctx.module, lesson: ctx.lesson, step: ctx.idx, code: editor.value, dream: step.variant, uses: ctx.uses?.(step) });
         editor.mark(r.diagnostics);
-        renderRunOutput(panel, r, { code: editor.value, task: step.prompt });
+        renderRunOutput(panel, r, { code: editor.value, task: step.prompt, review: { track: ctx.track, module: ctx.module, lesson: ctx.lesson, step: ctx.idx, dream: step.variant, uses: ctx.uses?.(step) } });
         passed = r.passed;
         const ms = Date.now() - started;
         const late = cold && overTime(ms, step.timeLimit);
