@@ -87,7 +87,7 @@ SearchIndex.Map(app, new SearchIndex(root, content));
 // ?dream= serves each step's variant for the learner's chosen dream (see Builds.cs, "dreams").
 app.MapGet("/api/lesson/{track}/{module}/{lesson}", (string track, string module, string lesson, string? dream) =>
     content.Lesson(track, module, lesson, dream) is { } l
-        ? Results.Text(Pacing.ForLearner(l).ToJsonString(), "application/json")   // cold steps lose starter, hints and solution
+        ? Results.Text(ReviewSteps.ForLearner(Pacing.ForLearner(l)).ToJsonString(), "application/json")   // cold steps lose starter, hints and solution; review steps their issues
         : Results.NotFound());
 
 // Progress, the welcome profile, export / import and the sync folder (ProgressSync.cs, merge rules in ProgressMerge.cs).
@@ -181,6 +181,8 @@ SqlViz.Map(app, json);  // SQL visuals: rows through a query, EXPLAIN QUERY PLAN
 
 // Regular expressions: the regex lab and graded "regex" steps, run by System.Text.RegularExpressions with a match timeout.
 RegexLab.Map(app, content);
+// Code review practice: "review" steps and the review lab, graded here (ReviewSteps.cs).
+ReviewSteps.Map(app, content, json);
 
 // Code intelligence for the editors: type-aware completion, go to definition, references, hover.
 app.MapPost("/api/intel", async (CodeIntel.Request req) => Results.Json(await CodeIntel.RunAny(runner, req), json));

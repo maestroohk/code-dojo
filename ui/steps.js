@@ -19,6 +19,7 @@ import { overTime, clock } from './pacing.js';
 // "terminal" (a real shell in a container) and "lab" (a visual or live lab challenge): labsteps.js.
 import { EXTRA_STEPS, EXTRA_LABELS } from './labsteps.js';
 import { regexStep } from './regexstep.js';
+import { reviewStep, prDiffCard } from './reviewstep.js';   // "review": a pull request to review; "prdiff" on learn cards
 import { regexCard } from './regex-ui.js';
 import { pipeViz } from './pspipe.js';
 import { tfPlan } from './tfplan.js';
@@ -32,7 +33,7 @@ export const DRAG_TYPES = new Set(['order', 'blanks', 'match', 'sort']);
 
 export const TYPE_LABEL = {
   learn: 'Learn', mcq: 'Quiz', predict: 'Predict the output', order: 'Put in order',
-  blanks: 'Fill the gaps', match: 'Match', sort: 'Sort', code: 'Code', regex: 'Regex',
+  blanks: 'Fill the gaps', match: 'Match', sort: 'Sort', code: 'Code', regex: 'Regex', review: 'Code review',
 };
 Object.assign(TYPE_LABEL, EXTRA_LABELS);
 
@@ -41,7 +42,7 @@ const prompt = step => h('div.prompt', { html: md(step.prompt || '') });
 
 export function renderStep(step, ctx) {
   if (EXTRA_STEPS[step.type]) return EXTRA_STEPS[step.type](step, ctx);
-  const make = { learn, mcq, predict, order, blanks, match, sort, code, regex: regexStep }[step.type];
+  const make = { learn, mcq, predict, order, blanks, match, sort, code, regex: regexStep, review: reviewStep }[step.type];
   if (!make) return { el: h('div.callout.warn', `Unknown step type "${step.type}".`), ready: () => true, check: async () => ({ correct: true }), reveal() {}, lock() {} };
   return withSqlVisuals(make(step, ctx), step);
 }
@@ -230,6 +231,7 @@ function learn(step, ctx) {
       step.pspipe && pipeViz(step.pspipe),
       step.otelviz && otelViz(step.otelviz),
       step.tfplan && tfPlan(step.tfplan),
+      step.prdiff && prDiffCard(step.prdiff),
       archVisuals(step),
       step.azviz && azViz(step.azviz),
       step.aiviz && aiViz(step.aiviz),

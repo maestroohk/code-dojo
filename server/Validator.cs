@@ -17,6 +17,7 @@ public static class Validator
         void Error(string where, string msg) { errors++; Console.WriteLine($"  ERROR {where}: {msg}"); }
         void Warn(string where, string msg) { warnings++; Console.WriteLine($"  warn  {where}: {msg}"); }
         var problemIds = new HashSet<string>();   // interview problems (Interview.cs): ids are unique
+        var reviewIds = new HashSet<string>();    // review exercises (ReviewSteps.cs): ids are unique
 
         // Artifacts ("Your builds") and the build markers on code steps: checked per track.
         var allTracks = content.Tracks();
@@ -79,6 +80,7 @@ public static class Validator
                     foreach (var msg in ArchGraph.Check(runner, step)) Error(where, msg);   // "archgraph" dependency graphs (ArchViz.cs)
                     foreach (var msg in DddViz.Check(step)) Error(where, msg);      // "dddviz" context maps, event storming, aggregates
                     foreach (var msg in AiViz.Check(step)) Error(where, msg);       // "aiviz" learn-card visuals
+                    foreach (var msg in ReviewSteps.CheckCard(step)) Error(where, msg);   // "prdiff" annotated diffs on learn cards
                     foreach (var msg in await RpcViz.Validate(runner, step)) Error(where, msg);   // "rpcviz" gRPC/GraphQL visuals, run for real
                     if (step["build"] is { } build)
                     {
@@ -246,6 +248,11 @@ public static class Validator
                             // Graded by .NET's Regex (RegexLab.cs): the reference passes, an empty or naive pattern does not.
                             code++;
                             foreach (var (isError, message) in RegexLab.Validate(step))
+                                if (isError) Error(where, message); else Warn(where, message);
+                            break;
+                        case "review":
+                            // A pull request to review (ReviewSteps.cs): diffs parse, issues point at real lines, the verdict fits.
+                            foreach (var (isError, message) in ReviewSteps.Validate(step, reviewIds))
                                 if (isError) Error(where, message); else Warn(where, message);
                             break;
                         default:
