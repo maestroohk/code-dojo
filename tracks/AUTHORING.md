@@ -516,6 +516,68 @@ learner has done it there.
   references depend on.
 - `dojo validate` checks that the lab, the challenge or the task exist (and that a challenge is not a sandbox).
 
+### review — review a pull request
+
+The learner sees a pull request (title, description, author, ticket, checks, files with unified or split diffs), comments on
+lines or ranges with a category, picks a verdict and submits. The server grades it (`server/ReviewSteps.cs`, the only place the
+grading lives) and the step then shows what a senior reviewer flags. Every review step is also listed in
+**Labs → Code review practice**. `tracks/code-review/` is the reference content.
+
+```json
+{ "type": "review", "id": "free-shipping-threshold",          // unique slug across all tracks; progress is saved under it
+  "title": "Review: free shipping", "prompt": ["What to look for, in a sentence or two."],
+  "reviewer": "Ingrid Solberg",                                // optional name on the reveal cards
+  "pr": { "number": 431, "title": "...", "author": "Priya Raman", "branch": "feature/x", "base": "main",
+          "ticket": "PRC-398 ...", "checks": [ { "name": "build", "status": "pass" } ],   // pass | fail | pending | skipped
+          "body": ["Markdown description."] },
+  "files": [ { "path": "src/A.cs", "status": "modified",       // modified (default) | added | deleted | renamed (+ "oldPath")
+               "lang": "csharp",                               // optional; guessed from the extension
+               "diff": ["@@ -12,6 +12,7 @@ class A", " context", "-removed", "+added", " context"] } ],
+  "issues": [ { "id": "off-by-one", "file": "src/A.cs",
+                "match": "if (total > Threshold)",             // text that occurs in exactly one line of that side, or "line": 14
+                "side": "new",                                 // new (default) | old (a removed line)
+                "lines": 2,                                    // optional: the anchor covers this many lines; or "through": "text of the last line"
+                "also": [ { "file": "tests/ATests.cs", "match": "..." } ],   // other places where the same finding counts
+                "category": "bug",                             // bug | security | performance | design | tests | readability
+                "accept": ["design"],                          // other categories that also count in full
+                "severity": "blocking",                        // blocking | should-fix | nit
+                "title": "Short name of the finding", "why": ["Markdown: what breaks, for whom, what instead."],
+                "suggestion": ["    if (total >= Threshold)"] } ],        // optional replacement for the anchored new-side lines
+  "fine": [ { "file": "src/A.cs", "match": "...", "why": ["Why this line is fine although it looks suspicious."] } ],
+  "explain": ["Shown after a pass."] }
+```
+
+- **Diffs** are ordinary unified diffs, one string per line, without the `diff --git`/`---`/`+++` headers. Every line starts
+  with a space, `+` or `-` (an empty string is an empty context line). The counts in `@@ -a,b +c,d @@` must match the lines
+  below it and hunks may not overlap; `dojo validate` checks both. Keep a diff to roughly 30 to 150 changed lines.
+- **An issue without `file`** is about the whole pull request (a missing test, a three-word description). It is found by a
+  general comment (the box above the verdict) in its category.
+- **Grading.** A comment finds an issue when it touches the anchored lines, or is within 2 rows of them in the same hunk;
+  the wrong category still counts, for a little less. A comment on a `fine` line is answered with its `why`. That and any other comment
+  that matches nothing is a false alarm: the first costs nothing, later ones a few points, and readability comments never cost anything. The step passes
+  when the verdict fits and every blocking issue is found (without blockers: at least half of the should-fix weight).
+- **The verdict is derived**: any blocking issue means Request changes; only should-fix issues accept Comment or Approve; only
+  nits, or none, means Approve. Set `"verdict": ["comment"]` only to narrow that, and expect a validation error if it contradicts
+  the severities.
+- **A pull request that is fine**: `"clean": true` with `"issues": []`. Give it several `fine` spots on the lines a nervous
+  reviewer would pick at.
+- `dojo validate` checks that ids are unique, diffs parse, every anchor names exactly one existing line on its side, a `fine` spot
+  does not overlap an issue, a suggestion sits on new-side lines, categories and severities are valid, there is an issue or
+  `clean`, and that the reference review (a comment on every issue plus the derived verdict) passes with full marks.
+- Write 2 to 6 issues and at least two `fine` spots. Distractors matter as much as the issues: a line that looks wrong and is
+  not is what teaches a learner to trace before commenting. Never put anything shaped like a real credential in a diff; use
+  values such as `example-password-not-real`.
+
+**`"prdiff"` on a learn card** draws a small annotated diff with the same viewer, for showing a comment in place:
+
+```json
+"prdiff": { "title": "Three comments on one line",
+  "files": [ { "path": "src/A.cs", "diff": ["@@ -22,3 +22,3 @@", " ...", "-old", "+new"] } ],
+  "notes": [ { "file": "src/A.cs", "match": "new", "kind": "good",      // good | bad | info
+               "label": "What, why, what instead", "author": "Ingrid Solberg",
+               "category": "bug", "severity": "blocking", "text": "Markdown comment." } ] }
+```
+
 ## Topics in the learning center
 
 Every track is a topic card on the home page. `category` (e.g. "Programming", "Security") is shown above

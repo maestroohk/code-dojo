@@ -1,0 +1,422 @@
+{
+  "title": "Stage 2: the second round",
+  "summary": "Tomás has pushed his fixes. Review what changed since your first look, check each of your comments against it, and decide whether the block can be lifted.",
+  "minutes": 20,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "What came back",
+      "body": [
+        "Two hours after your review, Tomás pushed three commits and replied to every comment. The second round is a different job from the first:",
+        "",
+        "- **Review the changes since your last look**, not the whole pull request again. The diff in this stage is exactly that: `main` is no longer the left-hand side; your first review is.",
+        "- **Go through your comments one by one.** For each: is it fixed, and is the fix itself right? A fix is new code, written quickly, and it gets the same care as any other.",
+        "- **Look at what a fix touches.** A change in one place often needs a matching change somewhere else.",
+        "- **Do not raise new demands** about code that has not changed, unless you missed something serious.",
+        "",
+        "His replies:",
+        "",
+        "| Your comment | Reply |",
+        "|---|---|",
+        "| Refund amount comes from the client | \"Done. Removed from the request; the service uses `order.Total`.\" |",
+        "| `GET /returns/{id}` returns anyone's return | \"Done, applied your suggestion.\" |",
+        "| Carrier failure swallowed | \"Done. It now logs and rethrows, so nothing is saved and the customer can retry.\" |",
+        "| Undelivered order crashes | \"Done, applied your suggestion.\" |",
+        "| Once per order needs a constraint | \"Done. Added `UNIQUE` on `order_id`.\" |",
+        "| `real` for money | \"Done. `numeric(10,2)`.\" |",
+        "| Web client ignores errors | \"Done, applied your suggestion.\" |",
+        "| Test gaps | \"Added a theory for the window and a test for an undelivered order. Also tidied the window check while I was there.\" |"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "The author replied \"Done\" to all eight comments. What does a careful reviewer do?",
+      "options": [
+        "Read the new diff and check each fix against its comment, including what else each fix affects",
+        "Approve: every comment is marked done",
+        "Review the entire pull request again from the first line",
+        "Add the design ideas they have had since the first round"
+      ],
+      "answer": 0,
+      "explain": "\"Done\" is a claim, and the diff is the evidence. Most fixes will be exactly right. The ones written in a hurry, and the ones that \"tidied something while I was there\", are where a second round earns its keep."
+    },
+    {
+      "type": "review",
+      "id": "returns-feature-round-two",
+      "title": "Review: the fixes",
+      "prompt": "This diff shows only what changed since your first review. Check each fix against the comment it answers (the ticket still says: delivered, at most 30 days ago, **day 30 counts**, once per order). Then decide: can your Request changes be lifted?",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 601,
+        "title": "Customers can request a return: changes since your review",
+        "author": "Tomás Ferreira",
+        "branch": "feature/returns",
+        "base": "your first review",
+        "ticket": "PRC-510 Customers can request a return within 30 days",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          },
+          {
+            "name": "migration-dry-run",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "**Changes since the first review** (3 commits):",
+          "",
+          "- Refund is `order.Total`; removed `refundAmount` from the request and the web client.",
+          "- `GET /returns/{id}` checks the owner.",
+          "- Carrier failure is logged and rethrown; nothing is saved.",
+          "- Undelivered orders are refused.",
+          "- `UNIQUE (order_id)` on `returns`; `refund_amount` is `numeric(10,2)`.",
+          "- Web client checks `res.ok`.",
+          "- Tests: window theory, undelivered order. Tidied the window check."
+        ]
+      },
+      "files": [
+        {
+          "path": "db/migrations/0052_returns.sql",
+          "lang": "sql",
+          "diff": [
+            "@@ -4,10 +4,10 @@",
+            " CREATE TABLE returns (",
+            "     id              uuid PRIMARY KEY,",
+            "-    order_id        uuid NOT NULL REFERENCES orders (id),",
+            "+    order_id        uuid NOT NULL UNIQUE REFERENCES orders (id),",
+            "     customer_id     uuid NOT NULL REFERENCES customers (id),",
+            "     reason          text NOT NULL,",
+            "-    refund_amount   real NOT NULL,",
+            "+    refund_amount   numeric(10,2) NOT NULL,",
+            "     tracking_number text,",
+            "     status          text NOT NULL,",
+            "     requested_at    timestamptz NOT NULL",
+            " );"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "diff": [
+            "@@ -6,50 +6,57 @@ public sealed class ReturnService",
+            "     private readonly OrdersDb _db;",
+            "     private readonly ICarrierClient _carrier;",
+            "     private readonly TimeProvider _clock;",
+            "+    private readonly ILogger<ReturnService> _log;",
+            "",
+            "-    public ReturnService(OrdersDb db, ICarrierClient carrier, TimeProvider clock)",
+            "+    public ReturnService(OrdersDb db, ICarrierClient carrier, TimeProvider clock, ILogger<ReturnService> log)",
+            "     {",
+            "         _db = db;",
+            "         _carrier = carrier;",
+            "         _clock = clock;",
+            "+        _log = log;",
+            "     }",
+            "",
+            "-    public async Task<Return?> RequestAsync(Guid customerId, Guid orderId, string reason, decimal refundAmount, CancellationToken ct)",
+            "+    public async Task<Return?> RequestAsync(Guid customerId, Guid orderId, string reason, CancellationToken ct)",
+            "     {",
+            "         var order = await _db.Orders",
+            "             .SingleOrDefaultAsync(o => o.Id == orderId && o.CustomerId == customerId, ct);",
+            "         if (order is null)",
+            "             return null;",
+            "",
+            "+        if (order.Status != OrderStatus.Delivered || order.DeliveredOn is null)",
+            "+            return null;",
+            "+",
+            "         var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);",
+            "-        var daysSinceDelivery = today.DayNumber - order.DeliveredOn!.Value.DayNumber;",
+            "-        if (daysSinceDelivery > WindowDays)",
+            "+        var daysSinceDelivery = today.DayNumber - order.DeliveredOn.Value.DayNumber;",
+            "+        if (daysSinceDelivery >= WindowDays)",
+            "             return null;",
+            "",
+            "         if (await _db.Returns.AnyAsync(r => r.OrderId == orderId, ct))",
+            "             return null;",
+            "",
+            "         var ret = new Return",
+            "         {",
+            "             Id = Guid.NewGuid(),",
+            "             OrderId = order.Id,",
+            "             CustomerId = customerId,",
+            "             Reason = reason,",
+            "-            RefundAmount = refundAmount,",
+            "+            RefundAmount = order.Total,",
+            "             RequestedAt = _clock.GetUtcNow(),",
+            "             Status = ReturnStatus.LabelSent,",
+            "         };",
+            "",
+            "         try",
+            "         {",
+            "             ret.TrackingNumber = await _carrier.BookReturnAsync(order.Reference, ct);",
+            "         }",
+            "-        catch (Exception)",
+            "+        catch (Exception ex)",
+            "         {",
+            "+            _log.LogError(ex, \"Booking a return label failed for order {OrderId}\", order.Id);",
+            "+            throw;",
+            "         }",
+            "",
+            "         _db.Returns.Add(ret);",
+            "         await _db.SaveChangesAsync(ct);",
+            "         return ret;",
+            "     }",
+            " }"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "diff": [
+            "@@ -19,15 +19,16 @@ public sealed class ReturnsController : ControllerBase",
+            "     [HttpPost]",
+            "     public async Task<IActionResult> Create(RequestReturn request, CancellationToken ct)",
+            "     {",
+            "-        var result = await _returns.RequestAsync(_currentUser.Id, request.OrderId, request.Reason, request.RefundAmount, ct);",
+            "+        var result = await _returns.RequestAsync(_currentUser.Id, request.OrderId, request.Reason, ct);",
+            "         return result is null",
+            "             ? Problem(title: \"This order cannot be returned\", statusCode: 409)",
+            "             : CreatedAtAction(nameof(Get), new { id = result.Id }, ReturnResponse.From(result));",
+            "     }",
+            "",
+            "     [HttpGet(\"{id:guid}\")]",
+            "     public async Task<IActionResult> Get(Guid id, CancellationToken ct)",
+            "     {",
+            "-        var ret = await _db.Returns.FindAsync([id], ct);",
+            "+        var ret = await _db.Returns",
+            "+            .SingleOrDefaultAsync(r => r.Id == id && r.CustomerId == _currentUser.Id, ct);",
+            "         return ret is null ? NotFound() : Ok(ReturnResponse.From(ret));",
+            "     }",
+            "@@ -47,3 +48,3 @@ public sealed class ReturnsController : ControllerBase",
+            " }",
+            "",
+            "-public sealed record RequestReturn(Guid OrderId, string Reason, decimal RefundAmount);",
+            "+public sealed record RequestReturn(Guid OrderId, string Reason);"
+          ]
+        },
+        {
+          "path": "web/src/returns/requestReturn.ts",
+          "diff": [
+            "@@ -4,10 +4,11 @@",
+            "-export async function requestReturn(orderId: string, reason: string, orderTotal: number): Promise<string> {",
+            "+export async function requestReturn(orderId: string, reason: string): Promise<string> {",
+            "   const res = await fetch(`${apiBase}/returns`, {",
+            "     method: \"POST\",",
+            "     headers: { \"Content-Type\": \"application/json\", ...authHeaders() },",
+            "-    body: JSON.stringify({ orderId, reason, refundAmount: orderTotal }),",
+            "+    body: JSON.stringify({ orderId, reason }),",
+            "   });",
+            "",
+            "   const body = await res.json();",
+            "+  if (!res.ok) throw new Error(body.title ?? \"The return could not be requested\");",
+            "   return `Return requested. Your label number is ${body.trackingNumber}.`;",
+            " }"
+          ]
+        },
+        {
+          "path": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+          "diff": [
+            "@@ -31,6 +31,32 @@ public class ReturnServiceTests : IClassFixture<OrdersDbFixture>",
+            "         Assert.Null(ret);",
+            "     }",
+            "",
+            "+    [Theory]",
+            "+    [InlineData(1, true)]",
+            "+    [InlineData(29, true)]",
+            "+    [InlineData(31, false)]",
+            "+    [InlineData(90, false)]",
+            "+    public async Task Return_window(int daysAgo, bool allowed)",
+            "+    {",
+            "+        var service = _fx.CreateReturnService(Today, carrierTracking: \"RET-80\");",
+            "+        var orderId = await _fx.AddOrderAsync(_fx.CustomerId, deliveredOn: Today.AddDays(-daysAgo));",
+            "+",
+            "+        var ret = await service.RequestAsync(_fx.CustomerId, orderId, \"Too small\", TestContext.Current.CancellationToken);",
+            "+",
+            "+        Assert.Equal(allowed, ret is not null);",
+            "+    }",
+            "+",
+            "+    [Fact]",
+            "+    public async Task Order_in_transit_cannot_be_returned()",
+            "+    {",
+            "+        var service = _fx.CreateReturnService(Today, carrierTracking: \"RET-81\");",
+            "+        var orderId = await _fx.AddOrderAsync(_fx.CustomerId, deliveredOn: null);",
+            "+",
+            "+        var ret = await service.RequestAsync(_fx.CustomerId, orderId, \"Too small\", TestContext.Current.CancellationToken);",
+            "+",
+            "+        Assert.Null(ret);",
+            "+    }",
+            "+",
+            "     [Fact]",
+            "     public async Task Someone_elses_order_cannot_be_returned()",
+            "     {"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "window-regression",
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "if (daysSinceDelivery >= WindowDays)",
+          "side": "new",
+          "category": "bug",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+              "match": "if (daysSinceDelivery > WindowDays)",
+              "side": "old"
+            }
+          ],
+          "title": "The \"tidied\" window check now refuses returns on day 30",
+          "why": [
+            "In the first round this line was `>` and it was right: on day 30, `30 > 30` is false, so the return was allowed. Now `30 >= 30` is true and day 30 is refused. The ticket says day 30 counts. Nobody asked for this change; it arrived with \"tidied the window check while I was there\".",
+            "",
+            "This is why the second round reads every changed line and not only the ones your comments pointed at."
+          ],
+          "suggestion": "        if (daysSinceDelivery > WindowDays)"
+        },
+        {
+          "id": "theory-skips-30",
+          "file": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+          "match": "[InlineData(29, true)]",
+          "lines": 2,
+          "category": "tests",
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+              "match": "public async Task Return_window(int daysAgo, bool allowed)"
+            },
+            {
+              "file": "tests/Parcelo.Orders.Tests/ReturnServiceTests.cs",
+              "match": "[Theory]"
+            }
+          ],
+          "title": "The window theory jumps from day 29 to day 31",
+          "why": "The first-round comment asked for day 30 and day 31. The theory has 29 and 31, so the one value where `>` and `>=` differ is still untested, which is how the regression above passed with a green build.",
+          "suggestion": [
+            "    [InlineData(29, true)]",
+            "    [InlineData(30, true)]",
+            "    [InlineData(31, false)]"
+          ]
+        },
+        {
+          "id": "unique-violation-unhandled",
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "if (await _db.Returns.AnyAsync(r => r.OrderId == orderId, ct))",
+          "lines": 2,
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+              "match": "await _db.SaveChangesAsync(ct);"
+            },
+            {
+              "file": "db/migrations/0052_returns.sql",
+              "match": "order_id        uuid NOT NULL UNIQUE REFERENCES orders (id),",
+              "side": "new"
+            }
+          ],
+          "title": "The unique constraint is there, but the service does not handle it",
+          "why": [
+            "The constraint stops the duplicate row, which was the dangerous part. But the service is unchanged around it: two simultaneous requests still both pass the `AnyAsync` check and both book a label with the carrier; then the second `SaveChangesAsync` throws `DbUpdateException` and the customer gets a 500, with a paid-for label nobody will use.",
+            "",
+            "Catch the unique violation and return `null` (the same 409), and ideally save the row before booking the label so the loser never reaches the carrier."
+          ]
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "_log.LogError(ex, \"Booking a return label failed for order {OrderId}\", order.Id);",
+          "lines": 2,
+          "why": "A good fix: the exception is passed to the logger with the order id, and `throw;` keeps the stack trace. Nothing is saved, so the customer can try again. Exactly what was asked."
+        },
+        {
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "if (order.Status != OrderStatus.Delivered || order.DeliveredOn is null)",
+          "lines": 2,
+          "why": "Fixed as suggested, and the `!` on `DeliveredOn` is gone from the line below because the compiler can now see it is not null."
+        },
+        {
+          "file": "db/migrations/0052_returns.sql",
+          "match": "refund_amount   numeric(10,2) NOT NULL,",
+          "side": "new",
+          "why": "Editing a migration is normally forbidden, because it has already run somewhere. This one has not been merged or applied anywhere, so changing it in place is right, and tidier than a second migration that corrects the first."
+        },
+        {
+          "file": "src/Parcelo.Orders/Api/ReturnsController.cs",
+          "match": ".SingleOrDefaultAsync(r => r.Id == id && r.CustomerId == _currentUser.Id, ct);",
+          "why": "The owner is now part of the query. Fixed."
+        },
+        {
+          "file": "web/src/returns/requestReturn.ts",
+          "match": "if (!res.ok) throw new Error(body.title ?? \"The return could not be requested\");",
+          "why": "Fixed as suggested. The body is read before the check so that the server's `title` can be shown."
+        },
+        {
+          "file": "src/Parcelo.Orders/Returns/ReturnService.cs",
+          "match": "RefundAmount = order.Total,",
+          "side": "new",
+          "why": "The refund now comes from the order the server loaded, and the field is gone from the request record and from the web client. Fixed in all three places."
+        }
+      ],
+      "explain": "Six of eight fixes are exactly right, and saying so is part of the review. One is half-finished (the constraint without the handling), one test still skips the boundary, and one new bug came in with an unrequested \"tidy\". The block stays for the day-30 regression; it is a one-character fix, so the third round should take minutes."
+    },
+    {
+      "type": "learn",
+      "title": "The second summary",
+      "body": [
+        "A second-round summary is short. Thank the author for what is done, name what is left, and be clear about how close it is:",
+        "",
+        "> Thanks for the quick turnaround. The refund, the ownership check, the carrier failure, the undelivered case, the column type and the web client are all fixed as I would have hoped.",
+        ">",
+        "> One thing still blocks: the window check changed from `>` to `>=` in this push, which refuses returns on day 30. The original was right. Adding `[InlineData(30, true)]` to the theory would have caught it, and is the case I was after in round one.",
+        ">",
+        "> Not blocking, but please look: with the unique constraint in place, a simultaneous second request now ends in a 500 after booking a label. Inline comment has a suggestion.",
+        ">",
+        "> Change the operator and add the test case and I will approve straight away.",
+        "",
+        "Then do what it says. When the next push arrives, look at it the same day and **change your verdict**: a Request changes that outlives its reason blocks a finished pull request for nothing."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Tomás pushes again: `>` is restored and `[InlineData(30, true)]` is added. He says the unique-violation handling will be a follow-up, PRC-512, since it needs a design decision about booking order. What do you do?",
+      "options": [
+        "Approve: the blocker is fixed, and the remaining item is tracked, not dangerous to data, and honestly scoped",
+        "Keep Request changes until PRC-512 is done in this pull request",
+        "Approve, and quietly open a pull request of your own that rewrites the service",
+        "Ask a third reviewer to decide"
+      ],
+      "answer": 0,
+      "explain": "The constraint already protects the data; what is left is an ugly error in a rare race, with a ticket. Holding a correct, valuable feature hostage for a non-blocking follow-up is how pull requests grow until nobody can review them."
+    },
+    {
+      "type": "learn",
+      "title": "What you can do now",
+      "body": [
+        "You have taken one pull request from first read to approval, which is the whole job:",
+        "",
+        "- **Read in an order**: description, data, logic, edges, tests.",
+        "- **Trace real values** through boundaries, empties and failures.",
+        "- **Follow input** to where it lands, and find the line that ties each record to its caller.",
+        "- **Ask \"how many?\"** of queries, rows and loops, and what a migration does to a table that is in use.",
+        "- **Ask who else depends on it** before a shape changes.",
+        "- **Ask of every test** whether it could fail.",
+        "- **Write comments** with what, why and what instead, labelled by how much they matter.",
+        "- **Choose the verdict** the findings deserve, approve what is fine, and lift a block the moment its reason is gone.",
+        "- **As an author**: describe, keep it small, and review your own diff first.",
+        "",
+        "Every exercise in this track is also in **Labs → Code review practice**, where you can redo any of them from scratch. The fastest way to get better from here is the real thing: ask to be added as a reviewer on your team's pull requests, read the comments senior colleagues leave on other people's, and notice what they caught that you did not."
+      ]
+    }
+  ]
+}
