@@ -1,0 +1,347 @@
+{
+  "title": "Leaked resources and swallowed errors",
+  "summary": "Things that are opened and never closed, and failures that are caught and thrown away. The senior's toolkit for checking a suspicion, and a label downloader that does both.",
+  "minutes": 14,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Whatever is opened must be closed",
+      "body": [
+        "Files, network connections, database connections, timers and locks are **resources**: the operating system has a limited number, and the garbage collector does not hand them back in time. In C# they implement `IDisposable`, and the rule is one word: `using`.",
+        "",
+        "```csharp",
+        "// leaks the file handle if anything below throws (and until the GC gets round to it if nothing does)",
+        "var file = File.Create(path);",
+        "await source.CopyToAsync(file);",
+        "",
+        "// closed and flushed on every path out of the block",
+        "await using var file = File.Create(path);",
+        "await source.CopyToAsync(file);",
+        "```",
+        "",
+        "In a diff, look at every `new` and every `Open`, `Create` or `Begin` and find its `using`. The usual suspects:",
+        "",
+        "- `FileStream`, `StreamReader`, `StreamWriter`: a leaked one keeps the file locked and may never flush its last bytes.",
+        "- `HttpResponseMessage`, `SqlConnection`, `DbContext` created by hand.",
+        "- `new HttpClient()` **per call**: each one opens its own connections, and disposing them leaves sockets in `TIME_WAIT`. Under load the machine runs out of ports. Use `IHttpClientFactory` (`AddHttpClient`) or one shared client.",
+        "- `CancellationTokenSource`, `Timer`, event subscriptions (`+=` without a `-=`).",
+        "",
+        "The symptom arrives days later and far away: \"The process cannot access the file because it is being used by another process\", `SocketException: Only one usage of each socket address`, a connection pool timeout."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "A method does `var response = await _http.GetAsync(url, ct);`, reads a header, and returns. The response is never disposed. Why does a reviewer care?",
+      "options": [
+        "The connection stays tied up until the garbage collector runs, so under load the client runs out of connections",
+        "It is a compile error",
+        "The header value will be wrong",
+        "They should not: `HttpClient` disposes responses automatically"
+      ],
+      "answer": 0,
+      "explain": "`using var response = ...` hands the connection back as soon as you are done. It matters most when the body is not read to the end, as here."
+    },
+    {
+      "type": "learn",
+      "title": "Errors that vanish",
+      "body": [
+        "The second family: code that makes a failure disappear. It always looks tidy.",
+        "",
+        "```csharp",
+        "try { await _carrier.BookAsync(shipment, ct); }",
+        "catch (Exception) { }          // the booking failed; nobody will ever know",
+        "```",
+        "",
+        "Variations to look for:",
+        "",
+        "| In the diff | Why it is a problem |",
+        "|---|---|",
+        "| `catch { }` or `catch (Exception) { return null; }` | The caller cannot tell \"no result\" from \"it broke\". It also swallows cancellation. |",
+        "| `catch (Exception ex) { _log.LogError(ex.Message); }` and carry on | Logged without the stack trace, then continues with half-finished state. |",
+        "| `throw ex;` | Rethrows, but resets the stack trace to this line. Use `throw;`. |",
+        "| `_log.LogError(\"Failed: \" + ex.Message)` | Pass the exception itself: `_log.LogError(ex, \"Booking {Id} failed\", id)`. |",
+        "| A status code that is never checked | `GetAsync` does not throw for a 404 or a 500. An error page gets saved as if it were the answer. |",
+        "",
+        "The review question is: **when this fails, who finds out, and how?** If the answer is \"nobody\", it is a bug, however clean the happy path looks."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Which `catch` block keeps the original stack trace and records the failure properly?",
+      "options": [
+        "`catch (Exception ex) { _log.LogError(ex, \"Label {Id} failed\", id); throw; }`",
+        "`catch (Exception ex) { _log.LogError(ex.Message); throw ex; }`",
+        "`catch (Exception ex) { throw new Exception(ex.Message); }`",
+        "`catch { return null; }`"
+      ],
+      "answer": 0,
+      "explain": "`throw;` rethrows the same exception with its trace intact, and passing `ex` as the first argument logs the type, message and stack. `throw ex;` restarts the trace here; `new Exception(ex.Message)` throws away the type and the trace."
+    },
+    {
+      "type": "learn",
+      "title": "Senior's toolkit: check your suspicion",
+      "body": "A suspicion in a review is worth more with evidence. These turn \"I think this leaks\" into \"it does, here\".",
+      "toolkit": [
+        {
+          "cmd": "rg -n \"new HttpClient\\(|File\\.(Open|Create)|new (FileStream|StreamReader|StreamWriter)\" --glob \"*.cs\"",
+          "what": "Every place a resource is opened by hand. Check each one for its `using`.",
+          "flags": [
+            [
+              "-n",
+              "line numbers"
+            ],
+            [
+              "--glob",
+              "restrict to C# files"
+            ]
+          ]
+        },
+        {
+          "cmd": "rg -n -U \"catch[^{]*\\{\\s*\\}\" --glob \"*.cs\"",
+          "what": "Empty `catch` blocks, including ones that span lines.",
+          "flags": [
+            [
+              "-U",
+              "multiline: let the pattern match across line breaks"
+            ]
+          ]
+        },
+        {
+          "cmd": "rg -n \"\\.Result\\b|\\.Wait\\(\\)|GetAwaiter\\(\\)\\.GetResult\\(\\)|async void\" --glob \"*.cs\"",
+          "what": "Blocking on async code, and `async void`."
+        },
+        {
+          "cmd": "dotnet build -warnaserror",
+          "what": "Build the branch with warnings as errors. The compiler already reports an unawaited call (CS4014), an `async` method with no `await` (CS1998) and possible null dereferences (CS8602).",
+          "when": "you checked the branch out and want the compiler's opinion before your own",
+          "lang": "bash"
+        },
+        {
+          "cmd": "dotnet test --filter \"FullyQualifiedName~LabelDownloader\"",
+          "what": "Run only the tests for the class under review, while you try the input you are worried about.",
+          "flags": [
+            [
+              "--filter",
+              "a test selection expression; `~` means contains"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "type": "match",
+      "prompt": "Match each symptom from production to the review finding that would have prevented it.",
+      "pairs": [
+        [
+          "`IOException: The process cannot access the file because it is being used by another process`",
+          "A `FileStream` without `using`"
+        ],
+        [
+          "`SocketException: Only one usage of each socket address is normally permitted`",
+          "`new HttpClient()` for every request"
+        ],
+        [
+          "A support ticket: \"the PDF is 2 KB and will not open\"",
+          "An HTTP status that is never checked"
+        ],
+        [
+          "An error in the log with a one-line stack trace that starts in a `catch`",
+          "`throw ex;` instead of `throw;`"
+        ],
+        [
+          "Nothing in the logs at all, and the job \"succeeded\"",
+          "An empty `catch`"
+        ]
+      ]
+    },
+    {
+      "type": "review",
+      "id": "label-downloader",
+      "title": "Review: download carrier labels",
+      "prompt": "Yusuf has written the service that fetches shipping label PDFs from the carrier and stores them on disk for the warehouse printers. Review it by asking, for each line that can fail: what is left open, and who finds out?",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 489,
+        "title": "Download carrier labels to the print folder",
+        "author": "Yusuf Demir",
+        "branch": "feature/label-downloader",
+        "base": "main",
+        "ticket": "PRC-444 Warehouse prints labels from a local folder",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "The warehouse printers read PDFs from a folder. `LabelDownloader` fetches each shipment's label from the carrier (`carrier.example.com`) and saves it there.",
+          "",
+          "`DownloadAllAsync` is called by the hourly job with the shipments booked since the last run and returns how many labels were saved.",
+          "",
+          "A failed download returns `null` so the job keeps going with the rest."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,52 @@",
+            "+namespace Parcelo.Orders.Labels;",
+            "+",
+            "+public sealed class LabelDownloader",
+            "+{",
+            "+    private readonly ILogger<LabelDownloader> _log;",
+            "+    private readonly string _folder;",
+            "+",
+            "+    public LabelDownloader(ILogger<LabelDownloader> log, IOptions<LabelOptions> options)",
+            "+    {",
+            "+        _log = log;",
+            "+        _folder = options.Value.PrintFolder;",
+            "+    }",
+            "+",
+            "+    public async Task<string?> DownloadAsync(Shipment shipment, CancellationToken ct)",
+            "+    {",
+            "+        try",
+            "+        {",
+            "+            var http = new HttpClient { BaseAddress = new Uri(\"https://carrier.example.com/\") };",
+            "+            var response = await http.GetAsync($\"labels/{shipment.TrackingNumber}.pdf\", ct);",
+            "+",
+            "+            var path = Path.Combine(_folder, shipment.TrackingNumber + \".pdf\");",
+            "+            var file = File.Create(path);",
+            "+            await response.Content.CopyToAsync(file, ct);",
+            "+",
+            "+            return path;",
+            "+        }",
+            "+        catch (Exception)",
+            "+        {",
+            "+            return null;",
+            "+        }",
+            "+    }",
+            "+",
+            "+    public async Task<int> DownloadAllAsync(IEnumerable<Shipment> shipments, CancellationToken ct)",
+            "+    {",
+            "+        var done = 0;",
+            "+        foreach (var shipment in shipments)",
+            "+        {",
+            "+            try",
+            "+            {",
+            "+                if (await DownloadAsync(shipment, ct) is not null)",
+            "+                    done++;",
+            "+            }",
+            "+            catch (Exception ex)",
+            "+            {",
+            "+                _log.LogError(\"Label download failed: \" + ex.Message);",
+            "+                throw ex;",
+            "+            }",
+            "+        }",
+            "+",
+            "+        return done;",
+            "+    }",
+            "+}"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "file-not-disposed",
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "var file = File.Create(path);",
+          "category": "bug",
+          "severity": "blocking",
+          "title": "The file stream is never closed",
+          "why": "Nothing disposes `file`. The handle stays open until the garbage collector finalises it, so the PDF stays locked (the printer service gets \"being used by another process\") and its last buffered bytes may not be on disk when the printer reads it. An hourly job that saves hundreds of labels also piles up open handles.",
+          "suggestion": "            await using var file = File.Create(path);"
+        },
+        {
+          "id": "status-not-checked",
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "var response = await http.GetAsync($\"labels/{shipment.TrackingNumber}.pdf\", ct);",
+          "category": "bug",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+              "match": "await response.Content.CopyToAsync(file, ct);"
+            }
+          ],
+          "title": "A 404 or 500 from the carrier is saved as the label",
+          "why": "`GetAsync` does not throw for an error status. When the carrier answers 404 (label not ready yet) or 503, the error body is written to `<tracking>.pdf`, the method returns the path, the count goes up, and the warehouse prints a broken file. Check the status before saving anything.",
+          "suggestion": [
+            "            using var response = await http.GetAsync($\"labels/{shipment.TrackingNumber}.pdf\", ct);",
+            "            response.EnsureSuccessStatusCode();"
+          ]
+        },
+        {
+          "id": "swallow-all",
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "catch (Exception)",
+          "through": "return null;",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "title": "Every failure becomes a silent null",
+          "why": [
+            "Disk full, folder missing, DNS failure, a bug in this method: all return `null` with nothing logged. The job reports \"saved 0 of 300\" and nobody can say why. It also swallows `OperationCanceledException`, so a shutdown is treated as 300 failed downloads.",
+            "",
+            "Keeping the job going is a fair goal. Catch what you expect (`HttpRequestException`, `IOException`), log it with the tracking number, and let the rest through."
+          ]
+        },
+        {
+          "id": "http-client-per-call",
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "var http = new HttpClient",
+          "category": "performance",
+          "accept": [
+            "bug",
+            "design"
+          ],
+          "severity": "should-fix",
+          "title": "A new `HttpClient` for every label",
+          "why": "Each client opens its own connections and is never disposed here. A run of a few hundred labels opens a few hundred TLS connections to the carrier and can run the machine out of ports. Register a typed client with `AddHttpClient<LabelDownloader>` and take `HttpClient` in the constructor: connections are pooled, and the base address and timeout live in one place."
+        },
+        {
+          "id": "throw-ex",
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "_log.LogError(\"Label download failed: \" + ex.Message);",
+          "lines": 2,
+          "category": "bug",
+          "accept": [
+            "readability",
+            "design"
+          ],
+          "severity": "should-fix",
+          "title": "`throw ex;` resets the stack trace, and the log has no exception",
+          "why": [
+            "`throw ex;` makes the trace start on this line, hiding where the failure came from; `throw;` keeps it. And the log line has the message only: pass the exception so its type and stack are recorded.",
+            "",
+            "As written this `catch` cannot be reached anyway, because `DownloadAsync` catches everything. Once that is narrowed, this is where the unexpected failures arrive."
+          ],
+          "suggestion": [
+            "                _log.LogError(ex, \"Label download failed for {TrackingNumber}\", shipment.TrackingNumber);",
+            "                throw;"
+          ]
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "foreach (var shipment in shipments)",
+          "why": "One download at a time is a reasonable choice for an hourly job: it is simple and it is polite to the carrier. Downloading in parallel would need a limit, and nothing in the ticket asks for speed."
+        },
+        {
+          "file": "src/Parcelo.Orders/Labels/LabelDownloader.cs",
+          "match": "if (await DownloadAsync(shipment, ct) is not null)",
+          "why": "`is not null` on the awaited result reads fine, and the token is passed on. The questionable part is that `null` is the only way a failure is reported, which is the comment on the `catch`."
+        }
+      ],
+      "explain": "Read the description again: \"a failed download returns null so the job keeps going\". The intent is good, and it is the reason every failure in this class is invisible. A reviewer's job is often to keep the intent and change how it is done: catch what you expect, log it, count it, and let the unexpected fail loudly."
+    }
+  ]
+}

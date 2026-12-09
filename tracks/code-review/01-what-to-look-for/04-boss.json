@@ -1,0 +1,230 @@
+{
+  "title": "Boss: the cancel endpoint",
+  "summary": "A new endpoint with something wrong at every level of the checklist. Find the problems in order of cost.",
+  "minutes": 15,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "One endpoint, five questions",
+      "body": [
+        "This pull request adds one endpoint and one test. It is short, the pipeline is green, and it has a problem for most of the five questions.",
+        "",
+        "Work down the list: **correctness, security, design, tests, readability**. Use the unchanged lines above the new method: they show how the rest of this controller does things."
+      ]
+    },
+    {
+      "type": "review",
+      "id": "cancel-order-endpoint",
+      "title": "Review: cancel an order",
+      "prompt": "Kwame has added `POST /orders/{id}/cancel`. Review it as if you will be on call for it next week.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 447,
+        "title": "Let customers cancel an order",
+        "author": "Kwame Mensah",
+        "branch": "feature/cancel-order",
+        "base": "main",
+        "ticket": "PRC-415 Customers can cancel an order that has not shipped",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          },
+          {
+            "name": "integration-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Adds `POST /orders/{id}/cancel` for PRC-415.",
+          "",
+          "> A customer can cancel **their own** order as long as it has not shipped. Cancelling an order that has shipped or was delivered must be refused.",
+          "",
+          "Sets the status to `Cancelled` and stamps the time. Refunds are handled by the nightly job, which picks up cancelled orders.",
+          "",
+          "Tested with a new integration test."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "diff": [
+            "@@ -28,13 +28,31 @@ public sealed class OrdersController : ControllerBase",
+            "     [HttpGet(\"{id:guid}\")]",
+            "     public async Task<IActionResult> Get(Guid id, CancellationToken ct)",
+            "     {",
+            "         var order = await _db.Orders.FindAsync([id], ct);",
+            "         if (order is null || order.CustomerId != _currentUser.Id)",
+            "             return NotFound();",
+            "",
+            "         return Ok(OrderDto.From(order));",
+            "     }",
+            "",
+            "+    // cancels the order",
+            "+    [HttpPost(\"{id:guid}/cancel\")]",
+            "+    public async Task<IActionResult> Cancel(Guid id, CancellationToken ct)",
+            "+    {",
+            "+        var order = await _db.Orders.FindAsync([id], ct);",
+            "+        if (order is null)",
+            "+            return NotFound();",
+            "+",
+            "+        if (order.Status != OrderStatus.Shipped || order.Status != OrderStatus.Delivered)",
+            "+        {",
+            "+            order.Status = OrderStatus.Cancelled;",
+            "+            order.CancelledAt = DateTime.Now;",
+            "+            await _db.SaveChangesAsync(ct);",
+            "+        }",
+            "+",
+            "+        return NoContent();",
+            "+    }",
+            "+",
+            "     [HttpGet]",
+            "     public async Task<IActionResult> List([FromQuery] int page = 1, CancellationToken ct = default)",
+            "     {"
+          ]
+        },
+        {
+          "path": "tests/Parcelo.Orders.IntegrationTests/OrdersControllerTests.cs",
+          "diff": [
+            "@@ -58,5 +58,16 @@ public class OrdersControllerTests : IClassFixture<OrdersApi>",
+            "         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);",
+            "     }",
+            "",
+            "+    [Fact]",
+            "+    public async Task Cancel_marks_the_order_cancelled()",
+            "+    {",
+            "+        var order = await SeedOrder(OrderStatus.Paid);",
+            "+",
+            "+        var response = await _client.PostAsync($\"/orders/{order.Id}/cancel\", null);",
+            "+",
+            "+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);",
+            "+        Assert.Equal(OrderStatus.Cancelled, (await Reload(order)).Status);",
+            "+    }",
+            "+",
+            "     private async Task<Order> SeedOrder(OrderStatus status)",
+            "     {"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "always-true",
+          "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "match": "order.Status != OrderStatus.Shipped || order.Status != OrderStatus.Delivered",
+          "category": "bug",
+          "severity": "blocking",
+          "title": "This condition is always true, so shipped orders get cancelled",
+          "why": [
+            "A status cannot be both `Shipped` and `Delivered`, so at least one of the two `!=` comparisons is always true, and `||` makes the whole condition true for every order. A parcel already on the van is marked cancelled, and the nightly job refunds it.",
+            "",
+            "\"Not A **or** not B\" when you mean \"neither A nor B\" is one of the most common bugs in review. Read every negated `||` twice."
+          ],
+          "suggestion": "        if (order.Status is not (OrderStatus.Shipped or OrderStatus.Delivered))"
+        },
+        {
+          "id": "no-owner-check",
+          "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "match": "        if (order is null)",
+          "lines": 2,
+          "category": "security",
+          "accept": [
+            "bug"
+          ],
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+              "match": "public async Task<IActionResult> Cancel"
+            },
+            {
+              "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+              "match": "[HttpPost(\"{id:guid}/cancel\")]"
+            }
+          ],
+          "title": "Any signed-in customer can cancel anyone's order",
+          "why": [
+            "`Get`, ten lines up, returns 404 unless `order.CustomerId == _currentUser.Id`. `Cancel` loads the order by id and never checks whose it is, so a customer who knows or guesses an order id can cancel a stranger's order. The ticket says \"their own\".",
+            "",
+            "For every new endpoint that takes an id, ask: **who is allowed to do this to that id, and where is it checked?**"
+          ],
+          "suggestion": [
+            "        if (order is null || order.CustomerId != _currentUser.Id)",
+            "            return NotFound();"
+          ]
+        },
+        {
+          "id": "silent-no-op",
+          "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "match": "return NoContent();",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "title": "Refusing to cancel looks exactly like cancelling",
+          "why": "Once the condition is fixed, a shipped order skips the `if` and still gets `204 No Content`. The client shows \"your order was cancelled\" and the parcel arrives anyway. The ticket says the request \"must be refused\": return `409 Conflict` with a reason the app can show."
+        },
+        {
+          "id": "local-time",
+          "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "match": "order.CancelledAt = DateTime.Now;",
+          "category": "bug",
+          "accept": [
+            "design",
+            "tests"
+          ],
+          "severity": "should-fix",
+          "title": "`DateTime.Now` is the server's local time",
+          "why": "The stored value depends on which time zone the server happens to run in, and it jumps an hour twice a year. Store UTC: `DateTime.UtcNow`, or better an injected `TimeProvider`, which also lets a test control the clock.",
+          "suggestion": "            order.CancelledAt = DateTime.UtcNow;"
+        },
+        {
+          "id": "only-happy-path",
+          "file": "tests/Parcelo.Orders.IntegrationTests/OrdersControllerTests.cs",
+          "match": "public async Task Cancel_marks_the_order_cancelled()",
+          "category": "tests",
+          "severity": "should-fix",
+          "also": [
+            {
+              "file": "tests/Parcelo.Orders.IntegrationTests/OrdersControllerTests.cs",
+              "match": "var order = await SeedOrder(OrderStatus.Paid);"
+            },
+            {
+              "file": "tests/Parcelo.Orders.IntegrationTests/OrdersControllerTests.cs",
+              "match": "Assert.Equal(OrderStatus.Cancelled, (await Reload(order)).Status);"
+            }
+          ],
+          "title": "Only the happy path is tested",
+          "why": "The ticket has two refusals in it: an order that has shipped, and an order that is not yours. Neither has a test, and both are broken. Ask for `Cancel_refuses_a_shipped_order` and `Cancel_returns_404_for_someone_elses_order`; the first would have failed on this code."
+        },
+        {
+          "id": "noise-comment",
+          "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "match": "// cancels the order",
+          "category": "readability",
+          "severity": "nit",
+          "title": "nit: this comment repeats the method name",
+          "why": "A comment earns its place by saying *why*, or something the code cannot. `Cancel` already says this one. Optional."
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Api/OrdersController.cs",
+          "match": "await _db.SaveChangesAsync(ct);",
+          "why": "One entity, one `SaveChangesAsync`, with the cancellation token passed on. EF Core wraps a single save in a transaction by itself, so nothing more is needed here."
+        },
+        {
+          "file": "tests/Parcelo.Orders.IntegrationTests/OrdersControllerTests.cs",
+          "match": "await _client.PostAsync($\"/orders/{order.Id}/cancel\", null);",
+          "why": "A POST without a body is right for an action like cancel: everything the server needs is in the URL."
+        }
+      ],
+      "explain": "Two problems here must not ship: the always-true condition and the missing owner check. The rest should be fixed in the same round. Notice that the description quotes the ticket correctly; the code just does not do what it says."
+    }
+  ]
+}

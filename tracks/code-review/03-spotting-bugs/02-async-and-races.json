@@ -1,0 +1,308 @@
+{
+  "title": "Async mistakes and races",
+  "summary": "The await that is missing, the .Result that blocks, async void, and check-then-act on shared state. Bugs that pass every test and fail under load.",
+  "minutes": 15,
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Four async mistakes you can see in a diff",
+      "body": [
+        "Async bugs rarely fail a test. They fail on a busy Tuesday. All four of these can be spotted by reading:",
+        "",
+        "| In the diff | What goes wrong |",
+        "|---|---|",
+        "| A call to an `...Async` method with **no `await`** | The method carries on before the work is done. If the work fails, nobody ever finds out. |",
+        "| `.Result`, `.Wait()`, `.GetAwaiter().GetResult()` | A thread sits blocked waiting for I/O. Under load the thread pool runs out and every request slows down; in some hosts it deadlocks. |",
+        "| `async void` | The caller cannot await it, and an exception inside it crashes the process instead of reaching a `catch`. Only event handlers may be `async void`. |",
+        "| A `CancellationToken` that is accepted and **not passed on** | The request was abandoned, the query keeps running. |",
+        "",
+        "The fix is the same word each time: `await` it, return `Task`, pass the token.",
+        "",
+        "```csharp",
+        "// before: starts the email and forgets it",
+        "_email.SendReceiptAsync(order);",
+        "",
+        "// after: finished, or failed where we can see it",
+        "await _email.SendReceiptAsync(order, ct);",
+        "```"
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "What is the most serious problem with this handler?",
+      "code": [
+        "public async void Handle(OrderPlaced message)",
+        "{",
+        "    var order = await _db.Orders.FindAsync(message.OrderId);",
+        "    await _warehouse.ReserveAsync(order!.Sku, order.Quantity);",
+        "}"
+      ],
+      "options": [
+        "`async void`: if `ReserveAsync` throws, the exception cannot be caught by the caller and takes the process down",
+        "`FindAsync` should be `Find`",
+        "The method name should end in `Async`",
+        "It awaits twice, which is slow"
+      ],
+      "answer": 0,
+      "explain": "Make it `async Task`. The caller (here the message dispatcher) can then await it, retry it and log the failure. The `!` after `order` is worth a second comment: a message can arrive for an order that has since been deleted."
+    },
+    {
+      "type": "learn",
+      "title": "Check, then act",
+      "body": [
+        "A web server handles many requests at once. Anything shared between them (a `static` field, a singleton service's field, a row in the database) can change between two lines of your code.",
+        "",
+        "The pattern to look for is **check-then-act**: read a value, decide, then write, with nothing stopping another request from doing the same in between.",
+        "",
+        "Below, two requests buy the last parcel slot. Press **Try every interleaving**: in some orders both pass the check before either one decrements, and one slot is sold twice.",
+        "",
+        "In review, for every new `static`, every singleton with a mutable field and every read-modify-write on a database row, ask: **what if two requests are on these lines at the same moment?**"
+      ],
+      "interleave": {
+        "setup": [
+          "int slots = 1;",
+          "int sold = 0;"
+        ],
+        "threads": [
+          {
+            "name": "Request A",
+            "code": [
+              "if (slots > 0)",
+              "{",
+              "    slots--;",
+              "    sold++;",
+              "}"
+            ]
+          },
+          {
+            "name": "Request B",
+            "code": [
+              "if (slots > 0)",
+              "{",
+              "    slots--;",
+              "    sold++;",
+              "}"
+            ]
+          }
+        ],
+        "watch": [
+          "slots",
+          "sold"
+        ],
+        "result": "sold",
+        "expect": "1",
+        "resultLabel": "slots sold"
+      }
+    },
+    {
+      "type": "mcq",
+      "prompt": "A singleton service keeps `private readonly Dictionary<string, Rate> _cache = new();` and fills it on demand inside request handlers. What is the review comment?",
+      "options": [
+        "`Dictionary` is not safe for concurrent writes: use `ConcurrentDictionary` (or `IMemoryCache`), because two requests can add at the same time",
+        "The field should be `static`",
+        "Dictionaries are slow; use a `List`",
+        "Nothing: `readonly` makes it thread-safe"
+      ],
+      "answer": 0,
+      "explain": "`readonly` only stops the field from being reassigned. The dictionary behind it is still mutated by several threads, which can lose entries or corrupt it so that a lookup spins forever."
+    },
+    {
+      "type": "sort",
+      "prompt": "Is the shared state safe when two requests run this at the same time?",
+      "buckets": [
+        "Race",
+        "Safe"
+      ],
+      "items": [
+        [
+          "`if (!_seen.Contains(id)) _seen.Add(id);` on a shared `HashSet`",
+          0
+        ],
+        [
+          "`Interlocked.Increment(ref _count);`",
+          1
+        ],
+        [
+          "`_count++;` on a field of a singleton",
+          0
+        ],
+        [
+          "`_cache.GetOrAdd(key, Load)` on a `ConcurrentDictionary`",
+          1
+        ],
+        [
+          "`var total = items.Sum(i => i.Price);` on a local list",
+          1
+        ],
+        [
+          "Read `Stock` from the database, subtract in C#, save, with no concurrency token",
+          0
+        ]
+      ],
+      "explain": "Local variables belong to one request. Fields of singletons, statics and database rows are shared: they need an atomic operation, a lock, or (for rows) a concurrency token or a single `UPDATE ... WHERE stock >= @n`."
+    },
+    {
+      "type": "review",
+      "id": "stock-reservations",
+      "title": "Review: reserve stock when an order is placed",
+      "prompt": "Sofia has added an in-memory view of stock so that checkout does not call the warehouse for every item. It is registered as a singleton, so every request shares one instance. Review it with two simultaneous requests in mind.",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 481,
+        "title": "Reserve stock at checkout",
+        "author": "Sofia Marchetti",
+        "branch": "feature/stock-reservations",
+        "base": "main",
+        "ticket": "PRC-440 Checkout oversells when the warehouse API is slow",
+        "checks": [
+          {
+            "name": "build",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "pass"
+          }
+        ],
+        "body": [
+          "Checkout asked the warehouse for stock on every request and oversold when it was slow. `StockReservations` keeps the available quantity per SKU in memory after the first lookup and reserves against that.",
+          "",
+          "Registered as a singleton so the numbers are shared by all requests. Releases (cancelled checkouts) put the quantity back."
+        ]
+      },
+      "files": [
+        {
+          "path": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "status": "added",
+          "diff": [
+            "@@ -0,0 +1,34 @@",
+            "+namespace Parcelo.Orders.Stock;",
+            "+",
+            "+public sealed class StockReservations",
+            "+{",
+            "+    private static readonly Dictionary<string, int> _available = new();",
+            "+    private readonly IWarehouseClient _warehouse;",
+            "+    private readonly ILogger<StockReservations> _log;",
+            "+",
+            "+    public StockReservations(IWarehouseClient warehouse, ILogger<StockReservations> log)",
+            "+    {",
+            "+        _warehouse = warehouse;",
+            "+        _log = log;",
+            "+    }",
+            "+",
+            "+    public async Task<bool> TryReserveAsync(string sku, int quantity, CancellationToken ct)",
+            "+    {",
+            "+        if (!_available.ContainsKey(sku))",
+            "+            _available[sku] = _warehouse.GetStockAsync(sku, ct).Result;",
+            "+",
+            "+        if (_available[sku] < quantity)",
+            "+            return false;",
+            "+",
+            "+        _available[sku] -= quantity;",
+            "+        _warehouse.ReserveAsync(sku, quantity, ct);",
+            "+        return true;",
+            "+    }",
+            "+",
+            "+    public async void ReleaseAsync(string sku, int quantity)",
+            "+    {",
+            "+        _available[sku] += quantity;",
+            "+        await _warehouse.ReleaseAsync(sku, quantity, CancellationToken.None);",
+            "+        _log.LogInformation(\"Released {Quantity} of {Sku}\", quantity, sku);",
+            "+    }",
+            "+}"
+          ]
+        },
+        {
+          "path": "src/Parcelo.Orders/Program.cs",
+          "diff": [
+            "@@ -31,2 +31,3 @@ builder.Services.AddScoped<ShipmentQueries>();",
+            " builder.Services.AddScoped<DeliveryEstimator>();",
+            "+builder.Services.AddSingleton<StockReservations>();",
+            " builder.Services.AddHttpClient<IWarehouseClient, WarehouseClient>();"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "check-then-act",
+          "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "match": "if (_available[sku] < quantity)",
+          "through": "_available[sku] -= quantity;",
+          "category": "bug",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+              "match": "private static readonly Dictionary<string, int> _available = new();"
+            },
+            {
+              "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+              "match": "if (!_available.ContainsKey(sku))"
+            },
+            {
+              "file": "src/Parcelo.Orders/Program.cs",
+              "match": "AddSingleton<StockReservations>"
+            }
+          ],
+          "title": "Two requests can both pass the check and both take the last item",
+          "why": [
+            "Every request shares this dictionary. Request A reads 1, request B reads 1, both see enough stock, both subtract: the quantity goes to -1 and the item is sold twice. That is the overselling this pull request is meant to stop.",
+            "",
+            "`Dictionary` is also not safe for concurrent writes at all; two simultaneous adds can corrupt it.",
+            "",
+            "The check and the subtraction have to be one atomic step: a `lock` around them, or a `ConcurrentDictionary` with a compare-and-update loop. And with more than one server instance an in-memory count is wrong by design; the reservation has to be decided where the truth lives, in the warehouse or the database."
+          ]
+        },
+        {
+          "id": "reserve-not-awaited",
+          "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "match": "_warehouse.ReserveAsync(sku, quantity, ct);",
+          "category": "bug",
+          "severity": "blocking",
+          "title": "The reservation is started and never awaited",
+          "why": "The method returns `true` while the warehouse call is still in flight. If the call fails, the exception goes nowhere: checkout tells the customer the item is reserved, the warehouse never heard of it, and the in-memory count is now wrong for good.",
+          "suggestion": "        await _warehouse.ReserveAsync(sku, quantity, ct);"
+        },
+        {
+          "id": "dot-result",
+          "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "match": "_warehouse.GetStockAsync(sku, ct).Result;",
+          "category": "bug",
+          "accept": [
+            "performance"
+          ],
+          "severity": "should-fix",
+          "title": "`.Result` blocks a thread on the slow call this was written to avoid",
+          "why": "The ticket says the warehouse API is slow. `.Result` parks a thread-pool thread for as long as it takes; a burst of first lookups ties up the pool and stalls every other request. The method is already `async`: await it. `.Result` also wraps a failure in an `AggregateException`.",
+          "suggestion": "            _available[sku] = await _warehouse.GetStockAsync(sku, ct);"
+        },
+        {
+          "id": "async-void",
+          "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "match": "public async void ReleaseAsync(string sku, int quantity)",
+          "category": "bug",
+          "accept": [
+            "design"
+          ],
+          "severity": "should-fix",
+          "title": "`async void`: a failed release crashes the process",
+          "why": "The caller cannot await this, so it cannot know when or whether the release happened, and an exception from `_warehouse.ReleaseAsync` is thrown on the thread pool with no caller to catch it, which terminates the application. Return `Task`.",
+          "suggestion": "    public async Task ReleaseAsync(string sku, int quantity)"
+        }
+      ],
+      "fine": [
+        {
+          "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "match": "await _warehouse.ReleaseAsync(sku, quantity, CancellationToken.None);",
+          "why": "Deliberately not cancellable: a release often runs because the request was abandoned, and it has to complete anyway. `CancellationToken.None` says that out loud."
+        },
+        {
+          "file": "src/Parcelo.Orders/Stock/StockReservations.cs",
+          "match": "_log.LogInformation(\"Released {Quantity} of {Sku}\", quantity, sku);",
+          "why": "This is a message template, not a string missing its `$`. The logger keeps `Quantity` and `Sku` as searchable fields. Writing it as an interpolated string would be the mistake."
+        }
+      ],
+      "explain": "None of this fails a unit test: one test thread, one fake warehouse that answers instantly. That is why concurrency and async problems have to be found in review, by asking what two requests do at the same moment and what happens when the awaited thing is slow or fails."
+    }
+  ]
+}

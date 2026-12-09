@@ -1,0 +1,221 @@
+{
+  "title": "Boss: the fix for a stack trace",
+  "summary": "A nightly Python script crashed, and here is the pull request that makes the crash go away. Decide whether it fixes the cause or only the message.",
+  "minutes": 14,
+  "kind": "boss",
+  "steps": [
+    {
+      "type": "learn",
+      "title": "Reviewing a bug fix",
+      "body": [
+        "A bug-fix pull request starts from a **symptom**: an error message, a stack trace, a wrong number. Reviewing it takes two extra questions:",
+        "",
+        "1. **What was the cause?** Read the trace from the bottom: the last line is the error, the frame above it is where it happened. Then ask what data made that line fail.",
+        "2. **Does the fix remove the cause, or the message?** A `try`/`except` around the failing line makes the error go away. So does deleting the server. Neither is a fix unless the program now does the right thing for the input that broke it.",
+        "",
+        "And one habit: a fix should come with a test that fails without it. If there is none, you do not know the bug is gone, and neither does the author."
+      ]
+    },
+    {
+      "type": "mcq",
+      "prompt": "Read this trace. Which line of the script raised the error, and what does the error say about the data?",
+      "lang": "text",
+      "code": [
+        "Traceback (most recent call last):",
+        "  File \"tools/reconcile.py\", line 31, in <module>",
+        "    main()",
+        "  File \"tools/reconcile.py\", line 25, in main",
+        "    report = reconcile(orders, payments)",
+        "  File \"tools/reconcile.py\", line 10, in reconcile",
+        "    paid = by_order[order[\"id\"]]",
+        "KeyError: 'ord_7731'"
+      ],
+      "options": [
+        "Line 10, in `reconcile`: there is an order `ord_7731` with no entry in `by_order`, so no payment",
+        "Line 31: `main()` was called with the wrong arguments",
+        "Line 25: `reconcile` returned nothing",
+        "Line 10: the order has no `id` field"
+      ],
+      "answer": 0,
+      "explain": "The innermost frame is the last one listed. `KeyError: 'ord_7731'` names the key that was looked up and not found: the dictionary of payments has nothing for that order. A missing `id` field would say `KeyError: 'id'`."
+    },
+    {
+      "type": "review",
+      "id": "reconcile-keyerror-fix",
+      "title": "Review: the fix for the nightly reconciliation",
+      "prompt": "The nightly script that compares orders with payments crashed last night with the trace in the description. Hana's pull request stops the crash. Review it as a bug fix: is the cause gone, and what else changed on the way?",
+      "reviewer": "Ingrid Solberg",
+      "pr": {
+        "number": 495,
+        "title": "Fix KeyError in reconcile.py",
+        "author": "Hana Kobayashi",
+        "branch": "fix/reconcile-keyerror",
+        "base": "main",
+        "ticket": "PRC-449 Nightly reconciliation failed",
+        "checks": [
+          {
+            "name": "lint",
+            "status": "pass"
+          },
+          {
+            "name": "unit-tests",
+            "status": "skipped"
+          }
+        ],
+        "body": [
+          "Last night's run failed:",
+          "",
+          "```text",
+          "  File \"tools/reconcile.py\", line 10, in reconcile",
+          "    paid = by_order[order[\"id\"]]",
+          "KeyError: 'ord_7731'",
+          "```",
+          "",
+          "This makes the script robust against bad rows so it no longer crashes. Also compares amounts as numbers (`\"19.90\"` and `\"19.9\"` were reported as different) and adds a timestamp to each line of output.",
+          "",
+          "Ran it against last night's files: exits cleanly."
+        ]
+      },
+      "files": [
+        {
+          "path": "tools/reconcile.py",
+          "diff": [
+            "@@ -1,26 +1,30 @@",
+            " import csv",
+            " import sys",
+            "+from datetime import datetime",
+            "",
+            "",
+            "-def reconcile(orders, payments):",
+            "+def reconcile(orders, payments, mismatches=[]):",
+            "     by_order = {p[\"order_id\"]: p for p in payments}",
+            "-    mismatches = []",
+            "     for order in orders:",
+            "-        paid = by_order[order[\"id\"]]",
+            "-        if paid[\"amount\"] != order[\"total\"]:",
+            "-            mismatches.append((order[\"id\"], order[\"total\"], paid[\"amount\"]))",
+            "+        try:",
+            "+            paid = by_order[order[\"id\"]]",
+            "+            if float(paid[\"amount\"]) != float(order[\"total\"]):",
+            "+                mismatches.append((order[\"id\"], order[\"total\"], paid[\"amount\"]))",
+            "+        except:",
+            "+            pass",
+            "     return mismatches",
+            "",
+            "",
+            " def load(path):",
+            "-    with open(path, newline=\"\") as f:",
+            "-        return list(csv.DictReader(f))",
+            "+    f = open(path, newline=\"\")",
+            "+    return list(csv.DictReader(f))",
+            "",
+            "",
+            " def main():",
+            "     orders = load(sys.argv[1])",
+            "     payments = load(sys.argv[2])",
+            "     report = reconcile(orders, payments)",
+            "-    for order_id, total, paid in report:",
+            "-        print(f\"{order_id}: expected {total}, paid {paid}\")",
+            "+    for i in range(1, len(report)):",
+            "+        order_id, total, paid = report[i]",
+            "+        print(f\"{datetime.now():%H:%M} {order_id}: expected {total}, paid {paid}\")",
+            "     sys.exit(1 if report else 0)"
+          ]
+        }
+      ],
+      "issues": [
+        {
+          "id": "except-pass",
+          "file": "tools/reconcile.py",
+          "match": "        except:",
+          "lines": 2,
+          "category": "bug",
+          "severity": "blocking",
+          "also": [
+            {
+              "file": "tools/reconcile.py",
+              "match": "        try:",
+              "lines": 2
+            }
+          ],
+          "title": "The fix hides exactly what this script exists to find",
+          "why": [
+            "`ord_7731` is an order with **no payment**. That is the most important thing a reconciliation can report, and the old script at least crashed on it. Now `except: pass` skips it silently, the script exits 0, and an unpaid order goes unnoticed.",
+            "",
+            "A bare `except:` also swallows every other error in the block, including a non-numeric amount and even `KeyboardInterrupt`.",
+            "",
+            "Fix the cause: look the payment up with `.get()` and report a missing one as a mismatch."
+          ],
+          "suggestion": [
+            "            paid = by_order.get(order[\"id\"])",
+            "            if paid is None:",
+            "                mismatches.append((order[\"id\"], order[\"total\"], \"no payment\"))",
+            "            elif float(paid[\"amount\"]) != float(order[\"total\"]):",
+            "                mismatches.append((order[\"id\"], order[\"total\"], paid[\"amount\"]))"
+          ]
+        },
+        {
+          "id": "skips-first",
+          "file": "tools/reconcile.py",
+          "match": "for i in range(1, len(report)):",
+          "lines": 2,
+          "category": "bug",
+          "severity": "blocking",
+          "title": "The first mismatch is never printed",
+          "why": "`range(1, len(report))` starts at index 1, so `report[0]` is skipped. With exactly one mismatch the script prints nothing and still exits 1: finance gets an alert with no detail. The old loop was right, and there was no reason to index.",
+          "suggestion": [
+            "    for order_id, total, paid in report:",
+            "        print(f\"{datetime.now():%H:%M} {order_id}: expected {total}, paid {paid}\")"
+          ]
+        },
+        {
+          "id": "mutable-default",
+          "file": "tools/reconcile.py",
+          "match": "def reconcile(orders, payments, mismatches=[]):",
+          "category": "bug",
+          "severity": "should-fix",
+          "title": "A mutable default argument is shared between calls",
+          "why": "The `[]` is created once, when the function is defined. Every call that does not pass `mismatches` appends to the same list, so a second call (a test, or a run over two pairs of files) starts with the first call's results in it. Keep the local list, or use `mismatches=None` and create the list inside.",
+          "suggestion": "def reconcile(orders, payments):"
+        },
+        {
+          "id": "file-not-closed",
+          "file": "tools/reconcile.py",
+          "match": "    f = open(path, newline=\"\")",
+          "lines": 2,
+          "category": "bug",
+          "accept": [
+            "readability"
+          ],
+          "severity": "should-fix",
+          "title": "The `with` block is gone, so the file is never closed",
+          "why": "The old code closed the file when the `with` block ended. The new code leaves it open until the interpreter gets round to it. Nothing in the description explains this change; unrelated edits in a bug fix are how new bugs arrive. Please revert it.",
+          "suggestion": [
+            "    with open(path, newline=\"\") as f:",
+            "        return list(csv.DictReader(f))"
+          ]
+        },
+        {
+          "id": "no-test",
+          "category": "tests",
+          "severity": "should-fix",
+          "title": "A bug fix without a test",
+          "why": "The unit tests were skipped and none was added. One test with an order that has no payment pins this bug down for good: it fails on the old code (KeyError), fails on this version (nothing reported) and passes on the real fix."
+        }
+      ],
+      "fine": [
+        {
+          "file": "tools/reconcile.py",
+          "match": "if float(paid[\"amount\"]) != float(order[\"total\"]):",
+          "why": "Comparing two parsed numbers for equality is fine here: `float(\"19.90\") == float(\"19.9\")` is true, which is the case the description wanted. `Decimal` would be the tidier type for money, but no arithmetic is done on these values, so nothing can drift."
+        },
+        {
+          "file": "tools/reconcile.py",
+          "match": "sys.exit(1 if report else 0)",
+          "why": "Unchanged, and right: a non-zero exit code is how the scheduler knows mismatches were found."
+        }
+      ],
+      "explain": "\"It no longer crashes\" and \"it is fixed\" are different claims. The crash was the script telling the truth in an ugly way. The review question for every bug fix: for the input that broke it, what does the program do now, and is that what we want?"
+    }
+  ]
+}
