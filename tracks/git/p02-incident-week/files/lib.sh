@@ -129,6 +129,35 @@ grow() {
   done
 }
 
+# Pull requests. merge_pr BRANCH "Author Name" "Title" merges the branch into main the way a hosting platform
+# does (a merge commit by the maintainer) and deletes the branch (KEEP=1 keeps it). zone_pr makes and merges a
+# three-commit pull request by the next teammate. The numbers count up from $pr.
+pr=230
+merge_pr() {
+  pr=$((pr + 1))
+  git switch -q main
+  tick
+  as "Lena Fischer" merge -q --no-ff -m "Merge pull request #$pr from $(echo "$2" | tr 'A-Z ' 'a-z-')/$1" -m "$3" "$1"
+  [ -n "${KEEP:-}" ] || git branch -q -d "$1"
+}
+zone_pr() {
+  local n code name rest who
+  n=$(cat /opt/dojo/state/.grown)
+  read -r code name rest <<< "${ZONES[$(( (n / 3) % ${#ZONES[@]} ))]}"
+  who="${TEAM[$(( (n / 3) % ${#TEAM[@]} ))]}"
+  git switch -q -c "zone-$(echo "$code" | tr 'A-Z' 'a-z')"
+  GROW_AS="$who" grow 3
+  merge_pr "zone-$(echo "$code" | tr 'A-Z' 'a-z')" "$who" "Add shipping zone $name"
+}
+
+# clone_for_learner: publish the current repository as origin "parcel" and make ~/parcel the learner's clone of it.
+clone_for_learner() {
+  publish parcel
+  rm -rf ~/parcel
+  git clone -q /srv/git/parcel.git ~/parcel
+  cd ~/parcel
+}
+
 # cloned_parcel N: the parcel history (6 + N commits) lives on origin "parcel", and ~/parcel is the learner's
 # clone of it, so its reflog starts with "clone: from ..." like a real working copy. Leaves you in ~/parcel.
 cloned_parcel() {

@@ -7,25 +7,6 @@ parcel_repo ~/parcel
 ZONES=("${ZONES[6]}" "${ZONES[@]:0:6}" "${ZONES[@]:7}")   # Denmark first
 grow 6
 tick; git tag -a v1.5.0 -m "Release 1.5.0"
-pr=230
-
-merge_pr() {   # merge_pr BRANCH "Author Name" "Title": merge it the way the hosting platform does, and delete the branch
-  pr=$((pr + 1))
-  git switch -q main
-  tick
-  as "Lena Fischer" merge -q --no-ff -m "Merge pull request #$pr from $(echo "$2" | tr 'A-Z ' 'a-z-')/$1" -m "$3" "$1"
-  git branch -q -d "$1"
-}
-
-zone_pr() {
-  local n code name rest who
-  n=$(cat /opt/dojo/state/.grown)
-  read -r code name rest <<< "${ZONES[$(( (n / 3) % ${#ZONES[@]} ))]}"
-  who="${TEAM[$(( (n / 3) % ${#TEAM[@]} ))]}"
-  git switch -q -c "zone-$(echo "$code" | tr 'A-Z' 'a-z')"
-  GROW_AS="$who" grow 3
-  merge_pr "zone-$(echo "$code" | tr 'A-Z' 'a-z')" "$who" "Add shipping zone $name"
-}
 
 for i in 1 2 3 4 5 6 7 8 9 10; do zone_pr; done
 
